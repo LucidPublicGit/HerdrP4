@@ -55,7 +55,23 @@ banner "8. Shelve & Review Workspace Handoff (non-destructive worker shelve + un
 banner "9. Unified Diff Preview (px diff --cl $CL_COMBAT)"
 (cd "$DEMO_RUNTIME/workspaces/agent-combat" && "$PX_BIN" --db "$PX_DB" diff --cl "$CL_COMBAT")
 
-banner "10. Multi-Workspace Status & Prompt Segments (px status --all & px prompt)"
+banner "10. Active-Agent Recent & Last-Turn Changes (px recent & px file-diff --since-turn)"
+"$PX_BIN" --db "$PX_DB" --workspace ws-agent-combat recent --window last-turn
+if [[ -n "${TURN_COMBAT_1:-}" ]]; then
+  echo ""
+  echo "Earlier Turn (#$TURN_COMBAT_1) in agent-combat:"
+  "$PX_BIN" --db "$PX_DB" --workspace ws-agent-combat recent --turn-id "$TURN_COMBAT_1"
+fi
+echo ""
+echo "Rolling 15m window across all workspaces:"
+"$PX_BIN" --db "$PX_DB" recent --window 15m
+if [[ -n "${TURN_COMBAT_2:-}" ]]; then
+  echo ""
+  echo "Isolated Turn #$TURN_COMBAT_2 delta diff for PlayerCharacter.h (vs full P4 Have diff above):"
+  "$PX_BIN" --db "$PX_DB" --workspace ws-agent-combat file-diff --rel-path Game/Source/Player/PlayerCharacter.h --since-turn "$TURN_COMBAT_2"
+fi
+
+banner "11. Multi-Workspace Status & Prompt Segments (px status --all & px prompt)"
 "$PX_BIN" --db "$PX_DB" status --all
 echo ""
 echo "Terminal prompt segments:"
@@ -63,6 +79,6 @@ for ws in agent-combat agent-weapons lighting review-lead; do
   printf "  %-15s -> %s\n" "$ws" "$(cd "$DEMO_RUNTIME/workspaces/$ws" && "$PX_BIN" --db "$PX_DB" prompt)"
 done
 
-banner "11. Generating Live Companion Dashboard HTML Snapshot"
+banner "12. Generating Live Companion Dashboard HTML Snapshot"
 "$PX_BIN" --db "$PX_DB" snapshot-html --refresh --diff-cl "$CL_COMBAT" -o "$DEMO_RUNTIME/dashboard.html"
 echo "   Open: $DEMO_RUNTIME/dashboard.html"

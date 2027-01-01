@@ -1,6 +1,7 @@
 # Spins up a real local Helix Core (p4d 2026.2) demo environment on Windows with 4 workspaces,
 # seed game code + binary (+l) map asset, pending CLs, cross-workspace overlaps,
-# exclusive locks, shelved handoff, generated build artifacts, and px SQLite state.
+# exclusive locks, shelved handoff, tracked multi-turn agent checkpoints/edits,
+# generated build artifacts, and px SQLite state.
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -422,13 +423,23 @@ $ClLighting = ($lightingJson | ConvertFrom-Json).cl_number
 
 Write-Host "   Claimed CLs: combat=#$ClCombat, weapons=#$ClWeapons, lighting=#$ClLighting"
 
-# 1) agent-combat edits PlayerCharacter.h, adds DashAbility.cpp, AND touches shared Weapon.cpp
+Write-Host "==> Recording tracked multi-turn agent edits (px checkpoint + px record-edit)"
+
+# 1) agent-combat: Turn 1 (initial dash scaffold) + Turn 2 (cooldown/stamina polish + unopened DashTuning.h)
+#    Inside the same long-lived CL ($ClCombat) to showcase isolated per-turn diffs vs full P4 Have diffs.
+$turnCombat1Json = Invoke-Px -WorkingDirectory $WsCombat `
+    -Arguments @("--db", $DbPath, "checkpoint", "--event", "start", "--turn", "1", "--terminal", "t1", "--agent", "claude-code", "--json") `
+    -CaptureOutput
+$TurnCombat1 = ($turnCombat1Json | ConvertFrom-Json).turn.id
+
 [void](Invoke-P4 -WorkingDirectory $WsCombat -Arguments @(
     "-p", $Port, "-u", "alex", "-c", "dev_game_agent_combat", "edit", "-c", "$ClCombat",
     "Game/Source/Player/PlayerCharacter.h",
-    "Game/Source/Weapons/Weapon.cpp"
+    "Game/Source/Weapons/Weapon.cpp",
+    "Game/Source/Player/PlayerCharacter.cpp"
 ))
 
+[void](Invoke-Px -WorkingDirectory $WsCombat -Arguments @("--db", $DbPath, "record-edit", "--phase", "pre", "--path", "Game/Source/Player/PlayerCharacter.h", "--terminal", "t1", "--agent", "claude-code", "--tool", "Edit") -CaptureOutput)
 Write-WorkspaceText -Path (Join-Path $WsCombat "Game\Source\Player\PlayerCharacter.h") -Content @"
 #pragma once
 class APlayerCharacter {
@@ -442,79 +453,151 @@ public:
     float SprintSpeed = 950.f;
     float MaxHealth = 100.f;
     float DashStrength = 1400.f;
-    float DashCooldown = 1.25f;
+    float DashCooldown = 1.50f;
     float Health = 100.f;
     float LastDashTime = -10.f;
 };
 "@
+[void](Invoke-Px -WorkingDirectory $WsCombat -Arguments @("--db", $DbPath, "record-edit", "--phase", "post", "--path", "Game/Source/Player/PlayerCharacter.h", "--terminal", "t1", "--agent", "claude-code", "--tool", "Edit") -CaptureOutput)
 
+[void](Invoke-Px -WorkingDirectory $WsCombat -Arguments @("--db", $DbPath, "record-edit", "--phase", "pre", "--path", "Game/Source/Player/Abilities/DashAbility.cpp", "--terminal", "t1", "--agent", "claude-code", "--tool", "Write") -CaptureOutput)
 Write-WorkspaceText -Path (Join-Path $WsCombat "Game\Source\Player\Abilities\DashAbility.cpp") -Content @"
 #include "../PlayerCharacter.h"
 void APlayerCharacter::Dash() {
-    // Impulse burst with cooldown guard
+    // Initial dash impulse
     LastDashTime = 0.f;
 }
 "@
+[void](Invoke-Px -WorkingDirectory $WsCombat -Arguments @("--db", $DbPath, "record-edit", "--phase", "post", "--path", "Game/Source/Player/Abilities/DashAbility.cpp", "--terminal", "t1", "--agent", "claude-code", "--tool", "Write") -CaptureOutput)
 
 [void](Invoke-P4 -WorkingDirectory $WsCombat -Arguments @(
     "-p", $Port, "-u", "alex", "-c", "dev_game_agent_combat", "add", "-c", "$ClCombat",
     "Game/Source/Player/Abilities/DashAbility.cpp"
 ))
 
-# Unchanged opened file to showcase revert-unchanged
-[void](Invoke-P4 -WorkingDirectory $WsCombat -Arguments @(
-    "-p", $Port, "-u", "alex", "-c", "dev_game_agent_combat", "edit", "-c", "$ClCombat",
-    "Game/Source/Player/PlayerCharacter.cpp"
-))
+[void](Invoke-Px -WorkingDirectory $WsCombat -Arguments @("--db", $DbPath, "checkpoint", "--event", "end", "--turn", "1", "--terminal", "t1", "--agent", "claude-code", "--state", "done") -CaptureOutput)
 
-# Untracked source + generated build artifacts for reconcile-preview demo
+$turnCombat2Json = Invoke-Px -WorkingDirectory $WsCombat `
+    -Arguments @("--db", $DbPath, "checkpoint", "--event", "start", "--turn", "2", "--terminal", "t1", "--agent", "claude-code", "--json") `
+    -CaptureOutput
+$TurnCombat2 = ($turnCombat2Json | ConvertFrom-Json).turn.id
+
+[void](Invoke-Px -WorkingDirectory $WsCombat -Arguments @("--db", $DbPath, "record-edit", "--phase", "pre", "--path", "Game/Source/Player/PlayerCharacter.h", "--terminal", "t1", "--agent", "claude-code", "--tool", "Edit") -CaptureOutput)
+Write-WorkspaceText -Path (Join-Path $WsCombat "Game\Source\Player\PlayerCharacter.h") -Content @"
+#pragma once
+class APlayerCharacter {
+public:
+    virtual void SetupPlayerInputComponent();
+    void StartSprint();
+    void StopSprint();
+    void Dash();
+    bool CanDash(float CurrentTime) const;
+
+    float WalkSpeed = 600.f;
+    float SprintSpeed = 950.f;
+    float MaxHealth = 100.f;
+    float DashStrength = 1400.f;
+    float DashCooldown = 1.25f;
+    float DashStaminaCost = 25.f;
+    float Health = 100.f;
+    float LastDashTime = -10.f;
+};
+"@
+[void](Invoke-Px -WorkingDirectory $WsCombat -Arguments @("--db", $DbPath, "record-edit", "--phase", "post", "--path", "Game/Source/Player/PlayerCharacter.h", "--terminal", "t1", "--agent", "claude-code", "--tool", "Edit") -CaptureOutput)
+
+[void](Invoke-Px -WorkingDirectory $WsCombat -Arguments @("--db", $DbPath, "record-edit", "--phase", "pre", "--path", "Game/Source/Player/Abilities/DashAbility.cpp", "--terminal", "t1", "--agent", "claude-code", "--tool", "Edit") -CaptureOutput)
+Write-WorkspaceText -Path (Join-Path $WsCombat "Game\Source\Player\Abilities\DashAbility.cpp") -Content @"
+#include "../PlayerCharacter.h"
+
+bool APlayerCharacter::CanDash(float CurrentTime) const {
+    return (CurrentTime - LastDashTime) >= DashCooldown;
+}
+
+void APlayerCharacter::Dash() {
+    // Impulse burst with cooldown guard
+    LastDashTime = 0.f;
+}
+"@
+[void](Invoke-Px -WorkingDirectory $WsCombat -Arguments @("--db", $DbPath, "record-edit", "--phase", "post", "--path", "Game/Source/Player/Abilities/DashAbility.cpp", "--terminal", "t1", "--agent", "claude-code", "--tool", "Edit") -CaptureOutput)
+
+# Untracked source (tracked via record-edit even before p4 add!) + generated build artifacts for reconcile-preview demo
+[void](Invoke-Px -WorkingDirectory $WsCombat -Arguments @("--db", $DbPath, "record-edit", "--phase", "pre", "--path", "Game/Source/Player/DashTuning.h", "--terminal", "t1", "--agent", "claude-code", "--tool", "Write") -CaptureOutput)
 Write-WorkspaceText -Path (Join-Path $WsCombat "Game\Source\Player\DashTuning.h") -Content @"
 #pragma once
 constexpr float kDashStaminaCost = 25.f;
+constexpr float kDashCooldownSeconds = 1.25f;
 "@
+[void](Invoke-Px -WorkingDirectory $WsCombat -Arguments @("--db", $DbPath, "record-edit", "--phase", "post", "--path", "Game/Source/Player/DashTuning.h", "--terminal", "t1", "--agent", "claude-code", "--tool", "Write") -CaptureOutput)
 
 Write-Utf8NoBom -Path (Join-Path $WsCombat "Game\Intermediate\Build\Win64\Game.obj") -Content "obj-bytes`n"
 Write-Utf8NoBom -Path (Join-Path $WsCombat "Game\Binaries\Win64\GameEditor.pdb")     -Content "pdb-bytes`n"
 Write-Utf8NoBom -Path (Join-Path $WsCombat "Game\Saved\Logs\Game.log")               -Content "runtime-log`n"
 
-# 2) agent-weapons edits Weapon.cpp (CREATES REAL CROSS-WORKSPACE OVERLAP!) & DefaultGame.ini
+[void](Invoke-Px -WorkingDirectory $WsCombat -Arguments @("--db", $DbPath, "checkpoint", "--event", "end", "--turn", "2", "--terminal", "t1", "--agent", "claude-code", "--state", "done") -CaptureOutput)
+
+# 2) agent-weapons edits Weapon.cpp (CREATES REAL CROSS-WORKSPACE OVERLAP!) & DefaultGame.ini inside Turn 1
+$turnWeapons1Json = Invoke-Px -WorkingDirectory $WsWeapons `
+    -Arguments @("--db", $DbPath, "checkpoint", "--event", "start", "--turn", "1", "--terminal", "t2", "--agent", "codex", "--json") `
+    -CaptureOutput
+$TurnWeapons1 = ($turnWeapons1Json | ConvertFrom-Json).turn.id
+
 [void](Invoke-P4 -WorkingDirectory $WsWeapons -Arguments @(
     "-p", $Port, "-u", "alex", "-c", "dev_game_agent_weapons", "edit", "-c", "$ClWeapons",
     "Game/Source/Weapons/Weapon.cpp",
     "Game/Config/DefaultGame.ini"
 ))
 
+[void](Invoke-Px -WorkingDirectory $WsWeapons -Arguments @("--db", $DbPath, "record-edit", "--phase", "pre", "--path", "Game/Source/Weapons/Weapon.cpp", "--terminal", "t2", "--agent", "codex", "--tool", "Edit") -CaptureOutput)
 Append-WorkspaceText -Path (Join-Path $WsWeapons "Game\Source\Weapons\Weapon.cpp") -Content @"
 
 // Prevent wasting partial magazine when cancelling reload early
 static constexpr bool kPreservePartialMag = true;
 "@
+[void](Invoke-Px -WorkingDirectory $WsWeapons -Arguments @("--db", $DbPath, "record-edit", "--phase", "post", "--path", "Game/Source/Weapons/Weapon.cpp", "--terminal", "t2", "--agent", "codex", "--tool", "Edit") -CaptureOutput)
 
+[void](Invoke-Px -WorkingDirectory $WsWeapons -Arguments @("--db", $DbPath, "record-edit", "--phase", "pre", "--path", "Game/Config/DefaultGame.ini", "--terminal", "t2", "--agent", "codex", "--tool", "Edit") -CaptureOutput)
 Append-WorkspaceText -Path (Join-Path $WsWeapons "Game\Config\DefaultGame.ini") -Content "PreservePartialMagazine=true"
+[void](Invoke-Px -WorkingDirectory $WsWeapons -Arguments @("--db", $DbPath, "record-edit", "--phase", "post", "--path", "Game/Config/DefaultGame.ini", "--terminal", "t2", "--agent", "codex", "--tool", "Edit") -CaptureOutput)
 
-# 3) lighting checks out Arena.umap (+l EXCLUSIVE LOCK!) and shelves it
+[void](Invoke-Px -WorkingDirectory $WsWeapons -Arguments @("--db", $DbPath, "checkpoint", "--event", "end", "--turn", "1", "--terminal", "t2", "--agent", "codex", "--state", "done") -CaptureOutput)
+
+# 3) lighting checks out Arena.umap (+l EXCLUSIVE LOCK!) and shelves it inside Turn 1
+$turnLighting1Json = Invoke-Px -WorkingDirectory $WsLight `
+    -Arguments @("--db", $DbPath, "checkpoint", "--event", "start", "--turn", "1", "--terminal", "t3", "--agent", "lighting-agent", "--json") `
+    -CaptureOutput
+$TurnLighting1 = ($turnLighting1Json | ConvertFrom-Json).turn.id
+
 [void](Invoke-P4 -WorkingDirectory $WsLight -Arguments @(
     "-p", $Port, "-u", "maya", "-c", "dev_game_lighting", "edit", "-c", "$ClLighting",
     "Game/Content/Maps/Arena.umap"
 ))
+[void](Invoke-Px -WorkingDirectory $WsLight -Arguments @("--db", $DbPath, "record-edit", "--phase", "pre", "--path", "Game/Content/Maps/Arena.umap", "--terminal", "t3", "--agent", "lighting-agent", "--tool", "Write") -CaptureOutput)
 $arenaV2 = [byte[]]@(0x89) + $Utf8NoBom.GetBytes("UMAP") + [byte[]]@(0x00, 0x02) + $Utf8NoBom.GetBytes("ARENA_BAKED_GI_LIGHTING_V2`n")
 [System.IO.File]::WriteAllBytes((Join-Path $WsLight "Game\Content\Maps\Arena.umap"), $arenaV2)
+[void](Invoke-Px -WorkingDirectory $WsLight -Arguments @("--db", $DbPath, "record-edit", "--phase", "post", "--path", "Game/Content/Maps/Arena.umap", "--terminal", "t3", "--agent", "lighting-agent", "--tool", "Write") -CaptureOutput)
 
 [void](Invoke-P4 -WorkingDirectory $WsLight -Arguments @(
     "-p", $Port, "-u", "maya", "-c", "dev_game_lighting", "shelve", "-c", "$ClLighting"
 ))
+[void](Invoke-Px -WorkingDirectory $WsLight -Arguments @("--db", $DbPath, "checkpoint", "--event", "end", "--turn", "1", "--terminal", "t3", "--agent", "lighting-agent", "--state", "done") -CaptureOutput)
+
+Write-Host "   Recorded turns: combat=#$TurnCombat1,#$TurnCombat2, weapons=#$TurnWeapons1, lighting=#$TurnLighting1"
 
 # Save demo metadata for run_demo.ps1
 $DemoMeta = [ordered]@{
-    PX_DEMO_PORT = $Port
-    P4TICKETS    = $TicketsPath
-    PX_P4_BIN    = $P4Bin
-    PX_DB        = $DbPath
-    PX_BIN       = $PxBin
-    DEMO_RUNTIME = $Runtime
-    CL_COMBAT    = [int]$ClCombat
-    CL_WEAPONS   = [int]$ClWeapons
-    CL_LIGHTING  = [int]$ClLighting
+    PX_DEMO_PORT    = $Port
+    P4TICKETS       = $TicketsPath
+    PX_P4_BIN       = $P4Bin
+    PX_DB           = $DbPath
+    PX_BIN          = $PxBin
+    DEMO_RUNTIME    = $Runtime
+    CL_COMBAT       = [int]$ClCombat
+    CL_WEAPONS      = [int]$ClWeapons
+    CL_LIGHTING     = [int]$ClLighting
+    TURN_COMBAT_1   = [int]$TurnCombat1
+    TURN_COMBAT_2   = [int]$TurnCombat2
+    TURN_WEAPONS_1  = [int]$TurnWeapons1
+    TURN_LIGHTING_1 = [int]$TurnLighting1
 }
 Write-Utf8NoBom -Path (Join-Path $Runtime "demo_env.json") -Content (($DemoMeta | ConvertTo-Json -Depth 4) + "`n")
 

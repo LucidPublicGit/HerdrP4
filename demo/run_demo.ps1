@@ -40,6 +40,8 @@ $PxDb        = $Meta.PX_DB
 $DemoRuntime = $Meta.DEMO_RUNTIME
 $ClCombat    = $Meta.CL_COMBAT
 $ClWeapons   = $Meta.CL_WEAPONS
+$TurnCombat1 = $Meta.TURN_COMBAT_1
+$TurnCombat2 = $Meta.TURN_COMBAT_2
 
 $WsCombat  = Join-Path $DemoRuntime "workspaces\agent-combat"
 $WsWeapons = Join-Path $DemoRuntime "workspaces\agent-weapons"
@@ -127,7 +129,23 @@ Show-Banner "8. Shelve & Review Workspace Handoff (non-destructive worker shelve
 Show-Banner "9. Unified Diff Preview (px diff --cl $ClCombat)"
 [void](Invoke-PxStep -WorkingDirectory $WsCombat -Arguments @("--db", $PxDb, "diff", "--cl", "$ClCombat"))
 
-Show-Banner "10. Multi-Workspace Status & Prompt Segments (px status --all & px prompt)"
+Show-Banner "10. Active-Agent Recent & Last-Turn Changes (px recent & px file-diff --since-turn)"
+[void](Invoke-PxStep -Arguments @("--db", $PxDb, "--workspace", "ws-agent-combat", "recent", "--window", "last-turn"))
+if ($TurnCombat1) {
+    Write-Host ""
+    Write-Host "Earlier Turn (#$TurnCombat1) in agent-combat:"
+    [void](Invoke-PxStep -Arguments @("--db", $PxDb, "--workspace", "ws-agent-combat", "recent", "--turn-id", "$TurnCombat1"))
+}
+Write-Host ""
+Write-Host "Rolling 15m window across all workspaces:"
+[void](Invoke-PxStep -Arguments @("--db", $PxDb, "recent", "--window", "15m"))
+if ($TurnCombat2) {
+    Write-Host ""
+    Write-Host "Isolated Turn #$TurnCombat2 delta diff for PlayerCharacter.h (vs full P4 Have diff above):"
+    [void](Invoke-PxStep -Arguments @("--db", $PxDb, "--workspace", "ws-agent-combat", "file-diff", "--rel-path", "Game/Source/Player/PlayerCharacter.h", "--since-turn", "$TurnCombat2"))
+}
+
+Show-Banner "11. Multi-Workspace Status & Prompt Segments (px status --all & px prompt)"
 [void](Invoke-PxStep -Arguments @("--db", $PxDb, "status", "--all"))
 Write-Host ""
 Write-Host "Terminal prompt segments:"
@@ -148,7 +166,7 @@ foreach ($ws in @("agent-combat", "agent-weapons", "lighting", "review-lead")) {
     }
 }
 
-Show-Banner "11. Generating Live Companion Dashboard HTML Snapshot"
+Show-Banner "12. Generating Live Companion Dashboard HTML Snapshot"
 $DashboardPath = Join-Path $DemoRuntime "dashboard.html"
 [void](Invoke-PxStep -Arguments @("--db", $PxDb, "snapshot-html", "--refresh", "--diff-cl", "$ClCombat", "-o", $DashboardPath))
 Write-Host "   Open: $DashboardPath"
