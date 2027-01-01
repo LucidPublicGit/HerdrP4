@@ -20,9 +20,10 @@ use std::time::UNIX_EPOCH;
 
 pub const BLOCKED_COALESCE_MS: i64 = 60 * 60 * 1000;
 pub const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024;
-pub const MAX_TURNS_PER_WORKSPACE: usize = 200;
+pub const MAX_TURNS_PER_WORKSPACE: usize = 50;
+pub const DEFAULT_MAX_STORAGE_MB: u64 = 32;
 
-const DEFAULT_PRUNE_RETENTION_HOURS: u64 = 48;
+const DEFAULT_PRUNE_RETENTION_HOURS: u64 = 168;
 const RECENT_CANDIDATE_LOOKBACK_MS: i64 = 24 * 3600 * 1000;
 const AVAILABLE_TURNS_LIMIT: usize = 25;
 
@@ -406,11 +407,12 @@ pub fn snapshot_workspace_files(
                 let cur_len = meta.len() as i64;
 
                 // Fast-path: reuse latest revision when existed + mtime_ms + byte_len match
-                if let Some(prev) = latest {
-                    if prev.existed && prev.mtime_ms == cur_mtime && prev.byte_len == cur_len {
-                        out.push(prev);
-                        continue;
-                    }
+                if latest
+                    .as_ref()
+                    .is_some_and(|prev| prev.existed && prev.mtime_ms == cur_mtime && prev.byte_len == cur_len)
+                {
+                    out.push(latest.unwrap());
+                    continue;
                 }
 
                 let known_binary = cand
@@ -437,6 +439,28 @@ pub fn snapshot_workspace_files(
                             Err(_) => continue,
                         }
                     };
+
+                // Content-identical mtime bump: update mtime_ms in place instead of inserting a duplicate row
+                if let Some(mut prev) = latest {
+                    if prev.existed
+                        && !prev.is_binary
+                        && !is_binary
+                        && prev.blob_sha == blob_sha
+                        && prev.byte_len == actual_len
+                    {
+                        store.update_file_revision_mtime(
+                            prev.id,
+                            cur_mtime,
+                            cand.depot_path.as_deref(),
+                        )?;
+                        prev.mtime_ms = cur_mtime;
+                        if let Some(dp) = cand.depot_path {
+                            prev.depot_path = Some(dp);
+                        }
+                        out.push(prev);
+                        continue;
+                    }
+                }
 
                 let mut rec = FileRevisionRecord {
                     id: 0,
@@ -543,6 +567,31 @@ pub fn record_turn_start_with_retention(
     now_ms: i64,
     retention_hours: u64,
 ) -> Result<(AgentTurnRecord, bool)> {
+    record_turn_start_with_budget(
+        store,
+        ws,
+        ignore_patterns,
+        terminal_id,
+        agent_name,
+        raw_turn,
+        now_ms,
+        retention_hours,
+        DEFAULT_MAX_STORAGE_MB,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_turn_start_with_budget(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    ignore_patterns: &[String],
+    terminal_id: &str,
+    agent_name: &str,
+    raw_turn: i64,
+    now_ms: i64,
+    retention_hours: u64,
+    max_storage_mb: u64,
+) -> Result<(AgentTurnRecord, bool)> {
     let (turn, created) = store.begin_or_continue_turn(
         terminal_id,
         agent_name,
@@ -577,12 +626,18 @@ pub fn record_turn_start_with_retention(
         store.upsert_turn_baselines(turn.id, &baselines)?;
     }
 
-    let _ = store.prune_recent_history(retention_hours, MAX_TURNS_PER_WORKSPACE, now_ms);
+    let _ = store.maybe_prune_recent_history(
+        retention_hours,
+        MAX_TURNS_PER_WORKSPACE,
+        max_storage_mb,
+        now_ms,
+    );
 
     Ok((turn, created))
 }
 
-/// Finish an agent turn and snapshot candidate workspace files with source `"turn_end"`.
+/// Finish an agent turn, snapshot candidate workspace files with source `"turn_end"`,
+/// compact untouched baseline rows (when not `"blocked"`), and run throttled maintenance.
 #[allow(clippy::too_many_arguments)]
 pub fn record_turn_end(
     store: &Store,
@@ -594,6 +649,33 @@ pub fn record_turn_end(
     end_state: &str,
     now_ms: i64,
 ) -> Result<AgentTurnRecord> {
+    record_turn_end_with_budget(
+        store,
+        ws,
+        ignore_patterns,
+        terminal_id,
+        agent_name,
+        raw_turn,
+        end_state,
+        now_ms,
+        DEFAULT_PRUNE_RETENTION_HOURS,
+        DEFAULT_MAX_STORAGE_MB,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_turn_end_with_budget(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    ignore_patterns: &[String],
+    terminal_id: &str,
+    agent_name: &str,
+    raw_turn: i64,
+    end_state: &str,
+    now_ms: i64,
+    retention_hours: u64,
+    max_storage_mb: u64,
+) -> Result<AgentTurnRecord> {
     let turn = store.finish_turn(
         terminal_id,
         agent_name,
@@ -602,7 +684,7 @@ pub fn record_turn_end(
         end_state,
         now_ms,
     )?;
-    let _ = snapshot_workspace_files(
+    let post_revs = snapshot_workspace_files(
         store,
         ws,
         ignore_patterns,
@@ -611,6 +693,39 @@ pub fn record_turn_end(
         "turn_end",
         now_ms,
     )?;
+
+    if !end_state.eq_ignore_ascii_case("blocked") {
+        let baselines = store.list_turn_baselines(turn.id)?;
+        if !baselines.is_empty() {
+            let post_by_key: HashMap<String, &FileRevisionRecord> = post_revs
+                .iter()
+                .map(|r| (rel_key(ws, &r.rel_path), r))
+                .collect();
+            let mut unchanged_paths: Vec<String> = Vec::new();
+            for b in &baselines {
+                let k = rel_key(ws, &b.rel_path);
+                if let Some(post) = post_by_key.get(&k) {
+                    let unchanged = b.existed == post.existed
+                        && ((!post.is_binary && b.baseline_sha == post.blob_sha)
+                            || (post.is_binary && post.mtime_ms < turn.started_at_ms));
+                    if unchanged {
+                        unchanged_paths.push(b.rel_path.clone());
+                    }
+                }
+            }
+            if !unchanged_paths.is_empty() {
+                store.delete_turn_baselines_for_paths(turn.id, &unchanged_paths)?;
+            }
+        }
+    }
+
+    let _ = store.maybe_prune_recent_history(
+        retention_hours,
+        MAX_TURNS_PER_WORKSPACE,
+        max_storage_mb,
+        now_ms,
+    );
+
     Ok(turn)
 }
 
@@ -706,6 +821,46 @@ pub fn record_hook_edit(
     };
 
     let norm_phase = phase.trim().to_ascii_lowercase();
+    let latest = store.latest_file_revision(&ws.id, &rel_path)?;
+
+    if norm_phase == "post" {
+        if let Some(prev) = latest {
+            if prev.terminal_id.as_deref() == terminal_id
+                && prev.existed == existed
+                && prev.is_binary == is_binary
+                && prev.blob_sha == blob_sha
+                && prev.byte_len == byte_len
+            {
+                return Ok(Some(prev));
+            }
+        }
+    } else if norm_phase == "pre" {
+        if let Some(prev) = latest {
+            if prev.source == "hook_pre"
+                && prev.terminal_id.as_deref() == terminal_id
+                && prev.existed == existed
+                && prev.is_binary == is_binary
+                && prev.blob_sha == blob_sha
+                && prev.byte_len == byte_len
+            {
+                if let Some(ref turn) = active_turn {
+                    store.upsert_turn_baselines(
+                        turn.id,
+                        &[TurnFileBaselineRecord {
+                            turn_id: turn.id,
+                            rel_path,
+                            depot_path,
+                            local_path: disk_path_str,
+                            baseline_sha: blob_sha,
+                            existed,
+                        }],
+                    )?;
+                }
+                return Ok(Some(prev));
+            }
+        }
+    }
+
     let mut rec = FileRevisionRecord {
         id: 0,
         workspace_id: ws.id.clone(),
@@ -3003,5 +3158,189 @@ mod tests {
         assert_eq!(diff_ms.diff_basis.as_deref(), Some("window"));
         assert_eq!(diff_ms.added, 1);
         assert!(diff_ms.lines.iter().any(|l| l == "+alpha_v1"));
+    }
+
+    #[test]
+    fn test_post_turn_baseline_compaction_done_vs_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = make_ws(&dir.path().to_string_lossy());
+        store.upsert_workspace(&ws).unwrap();
+
+        let untouched = dir.path().join("Source/Untouched.cpp");
+        let edited = dir.path().join("Source/Edited.cpp");
+        let resumed_edit = dir.path().join("Source/ResumedEdit.cpp");
+        fs::create_dir_all(untouched.parent().unwrap()).unwrap();
+        fs::write(&untouched, "int untouched = 1;\n").unwrap();
+        fs::write(&edited, "int edited = 1;\n").unwrap();
+        fs::write(&resumed_edit, "int resumed = 1;\n").unwrap();
+
+        store
+            .replace_opened_files_for_client(
+                &ws.p4client,
+                &[
+                    make_opened(&ws, "Source/Untouched.cpp", "edit", "text", Some(1)),
+                    make_opened(&ws, "Source/Edited.cpp", "edit", "text", Some(1)),
+                    make_opened(&ws, "Source/ResumedEdit.cpp", "edit", "text", Some(1)),
+                ],
+            )
+            .unwrap();
+
+        let ignores = default_ignore_patterns();
+
+        // Turn 1: edits Edited.cpp, pauses as blocked -> ALL 3 baselines must remain intact!
+        let (t1, _) =
+            record_turn_start(&store, &ws, &ignores, "t1", "claude", 1, 10_000).unwrap();
+        assert_eq!(store.list_turn_baselines(t1.id).unwrap().len(), 3);
+
+        fs::write(&edited, "int edited = 2;\n").unwrap();
+        record_turn_end(&store, &ws, &ignores, "t1", "claude", 1, "blocked", 20_000).unwrap();
+        assert_eq!(
+            store.list_turn_baselines(t1.id).unwrap().len(),
+            3,
+            "blocked turn must preserve all baselines until resumed and finished"
+        );
+
+        // Resume Turn 1, also edit ResumedEdit.cpp, leave Untouched.cpp untouched, finish with "done"
+        let (t1_resumed, created) =
+            record_turn_start(&store, &ws, &ignores, "t1", "claude", 2, 25_000).unwrap();
+        assert!(!created);
+        assert_eq!(t1_resumed.id, t1.id);
+
+        fs::write(&resumed_edit, "int resumed = 2;\n").unwrap();
+        record_turn_end(&store, &ws, &ignores, "t1", "claude", 2, "done", 35_000).unwrap();
+
+        // Untouched.cpp baseline compacted away; Edited.cpp and ResumedEdit.cpp baselines preserved
+        let kept_baselines = store.list_turn_baselines(t1.id).unwrap();
+        let kept_paths: Vec<&str> = kept_baselines.iter().map(|b| b.rel_path.as_str()).collect();
+        assert_eq!(kept_paths.len(), 2);
+        assert!(kept_paths.contains(&"Source/Edited.cpp"));
+        assert!(kept_paths.contains(&"Source/ResumedEdit.cpp"));
+        assert!(!kept_paths.contains(&"Source/Untouched.cpp"));
+
+        // Verify untouched baseline blob can now be GC'd once revisions are aged out
+        let untouched_sha = store.put_content_blob(b"int untouched = 1;\n").unwrap();
+        // Force-prune old revisions while keeping turn 1 (simulate TTL > rev age or manual check)
+        // Here we verify the report still accurately sees 2 edited files and 0 false positives
+        let report = build_recent_report_at(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t1"),
+            "last-turn",
+            None,
+            168,
+            40_000,
+        )
+        .unwrap();
+        assert_eq!(report.files.len(), 2);
+        assert!(report.files.iter().all(|f| f.rel_path != "Source/Untouched.cpp"));
+        // And verify no turn_file_baselines row references untouched_sha
+        assert!(kept_baselines
+            .iter()
+            .all(|b| b.baseline_sha.as_deref() != Some(untouched_sha.as_str())));
+    }
+
+    #[test]
+    fn test_snapshot_content_identical_mtime_bump_and_noop_hook_dedup() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = make_ws(&dir.path().to_string_lossy());
+        store.upsert_workspace(&ws).unwrap();
+
+        let src_file = dir.path().join("Source/Stable.cpp");
+        fs::create_dir_all(src_file.parent().unwrap()).unwrap();
+        fs::write(&src_file, "int stable = 42;\n").unwrap();
+
+        store
+            .replace_opened_files_for_client(
+                &ws.p4client,
+                &[make_opened(&ws, "Source/Stable.cpp", "edit", "text", Some(1))],
+            )
+            .unwrap();
+
+        let ignores = default_ignore_patterns();
+        let first =
+            snapshot_workspace_files(&store, &ws, &ignores, None, None, "tree_poll", 10_000)
+                .unwrap();
+        assert_eq!(first.len(), 1);
+        let first_id = first[0].id;
+        let first_mtime = first[0].mtime_ms;
+
+        // Bump mtime without changing content
+        let bumped_time = SystemTime::now() + Duration::from_secs(10);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&src_file)
+            .unwrap()
+            .set_modified(bumped_time)
+            .unwrap();
+
+        let second =
+            snapshot_workspace_files(&store, &ws, &ignores, None, None, "tree_poll", 20_000)
+                .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            second[0].id, first_id,
+            "content-identical mtime bump must reuse existing revision row in place"
+        );
+        assert_ne!(second[0].mtime_ms, first_mtime);
+
+        let all_revs = store.list_recent_file_revisions(&ws.id, 0, None).unwrap();
+        assert_eq!(all_revs.len(), 1, "expected 0 new file_revisions rows on mtime-only bump");
+        assert_eq!(all_revs[0].mtime_ms, second[0].mtime_ms);
+
+        // Now test hook dedup: pre -> repeated identical pre -> no-op post -> real edit -> post
+        let (turn, _) =
+            record_turn_start(&store, &ws, &ignores, "t4", "claude", 1, 30_000).unwrap();
+
+        let pre1 =
+            record_hook_edit(&store, &ws, &ignores, &src_file, "pre", Some("t4"), 31_000)
+                .unwrap()
+                .unwrap();
+        assert_eq!(pre1.source, "hook_pre");
+
+        // Repeated identical hook_pre does not insert a duplicate row and ensures baseline exists
+        let pre2 =
+            record_hook_edit(&store, &ws, &ignores, &src_file, "pre", Some("t4"), 32_000)
+                .unwrap()
+                .unwrap();
+        assert_eq!(pre2.id, pre1.id);
+        assert!(store
+            .list_turn_baselines(turn.id)
+            .unwrap()
+            .iter()
+            .any(|b| b.rel_path == "Source/Stable.cpp"));
+
+        // No-op hook_post (content unchanged since pre1 from same terminal) skips inserting duplicate row
+        let noop_post =
+            record_hook_edit(&store, &ws, &ignores, &src_file, "post", Some("t4"), 33_000)
+                .unwrap()
+                .unwrap();
+        assert_eq!(noop_post.id, pre1.id);
+
+        let revs_before_edit = store.list_recent_file_revisions(&ws.id, 0, None).unwrap();
+        assert_eq!(
+            revs_before_edit.len(),
+            2,
+            "expected only initial tree_poll + single hook_pre before real edit"
+        );
+
+        // Real edit -> hook_post inserts new row, repeated post dedups
+        fs::write(&src_file, "int stable = 99;\n").unwrap();
+        let real_post =
+            record_hook_edit(&store, &ws, &ignores, &src_file, "post", Some("t4"), 34_000)
+                .unwrap()
+                .unwrap();
+        assert_eq!(real_post.source, "hook_post");
+        assert_ne!(real_post.id, pre1.id);
+
+        let dup_post =
+            record_hook_edit(&store, &ws, &ignores, &src_file, "post", Some("t4"), 35_000)
+                .unwrap()
+                .unwrap();
+        assert_eq!(dup_post.id, real_post.id);
     }
 }

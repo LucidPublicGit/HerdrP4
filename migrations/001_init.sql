@@ -1,5 +1,6 @@
 -- 001_init.sql: Initial SQLite schema for p4-herdr-sidecar (px)
 
+PRAGMA auto_vacuum = INCREMENTAL;
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
@@ -175,4 +176,9 @@ CREATE TABLE IF NOT EXISTS turn_file_baselines (
     baseline_sha TEXT REFERENCES content_blobs(sha256),
     existed INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (turn_id, rel_path)
+);
+
+CREATE TABLE IF NOT EXISTS maintenance_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );

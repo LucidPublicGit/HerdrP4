@@ -47,6 +47,8 @@ pub struct Settings {
     pub recent_tracking_enabled: bool,
     #[serde(default = "default_recent_retention_hours")]
     pub recent_retention_hours: u64,
+    #[serde(default = "default_recent_max_storage_mb")]
+    pub recent_max_storage_mb: u64,
 }
 
 impl Default for Settings {
@@ -63,6 +65,7 @@ impl Default for Settings {
             ignore_patterns: default_ignore_patterns(),
             recent_tracking_enabled: true,
             recent_retention_hours: default_recent_retention_hours(),
+            recent_max_storage_mb: default_recent_max_storage_mb(),
         }
     }
 }
@@ -126,7 +129,11 @@ fn default_p4_mcp_cmd() -> String {
 }
 
 fn default_recent_retention_hours() -> u64 {
-    48
+    168
+}
+
+fn default_recent_max_storage_mb() -> u64 {
+    32
 }
 
 pub fn default_ignore_patterns() -> Vec<String> {
@@ -481,22 +488,26 @@ mod tests {
     fn test_settings_recent_defaults_and_toml_parse() {
         let def = Settings::default();
         assert!(def.recent_tracking_enabled);
-        assert_eq!(def.recent_retention_hours, 48);
+        assert_eq!(def.recent_retention_hours, 168);
+        assert_eq!(def.recent_max_storage_mb, 32);
 
         let empty_cfg: AppConfig = toml::from_str("").unwrap();
         assert!(empty_cfg.settings.recent_tracking_enabled);
-        assert_eq!(empty_cfg.settings.recent_retention_hours, 48);
+        assert_eq!(empty_cfg.settings.recent_retention_hours, 168);
+        assert_eq!(empty_cfg.settings.recent_max_storage_mb, 32);
 
         let custom_cfg: AppConfig = toml::from_str(
             r#"
             [settings]
             recent_tracking_enabled = false
             recent_retention_hours = 72
+            recent_max_storage_mb = 64
             "#,
         )
         .unwrap();
         assert!(!custom_cfg.settings.recent_tracking_enabled);
         assert_eq!(custom_cfg.settings.recent_retention_hours, 72);
+        assert_eq!(custom_cfg.settings.recent_max_storage_mb, 64);
     }
 
     #[test]

@@ -308,6 +308,12 @@ pub fn build_tree_report_with_settings(
                     now,
                 );
             }
+            let _ = store.maybe_prune_recent_history(
+                s.recent_retention_hours,
+                crate::recent::MAX_TURNS_PER_WORKSPACE,
+                s.recent_max_storage_mb,
+                now,
+            );
         }
     }
 

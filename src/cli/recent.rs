@@ -1,8 +1,8 @@
 use crate::cli::{AppContext, EXIT_OK};
 use crate::config::{is_windows_path, HerdrContext};
 use crate::recent::{
-    build_recent_report, normalize_rel_path, now_ms, record_hook_edit, record_turn_end,
-    record_turn_start_with_retention, snapshot_workspace_files,
+    build_recent_report, normalize_rel_path, now_ms, record_hook_edit, record_turn_end_with_budget,
+    record_turn_start_with_budget, snapshot_workspace_files, MAX_TURNS_PER_WORKSPACE,
 };
 use crate::store::WorkspaceRecord;
 use anyhow::{anyhow, Result};
@@ -159,7 +159,7 @@ pub fn cmd_checkpoint(ctx: &AppContext, args: CheckpointArgs) -> Result<i32> {
     match event.as_str() {
         "start" => {
             let state = args.state.as_deref().unwrap_or("working");
-            let (turn, created) = record_turn_start_with_retention(
+            let (turn, created) = record_turn_start_with_budget(
                 &ctx.store,
                 &ws,
                 &ctx.config.settings.ignore_patterns,
@@ -168,6 +168,7 @@ pub fn cmd_checkpoint(ctx: &AppContext, args: CheckpointArgs) -> Result<i32> {
                 args.turn,
                 now,
                 ctx.config.settings.recent_retention_hours,
+                ctx.config.settings.recent_max_storage_mb,
             )?;
             if ctx.json {
                 println!(
@@ -191,7 +192,7 @@ pub fn cmd_checkpoint(ctx: &AppContext, args: CheckpointArgs) -> Result<i32> {
         }
         "end" => {
             let end_state = args.state.as_deref().unwrap_or("done");
-            let turn = record_turn_end(
+            let turn = record_turn_end_with_budget(
                 &ctx.store,
                 &ws,
                 &ctx.config.settings.ignore_patterns,
@@ -200,6 +201,8 @@ pub fn cmd_checkpoint(ctx: &AppContext, args: CheckpointArgs) -> Result<i32> {
                 args.turn,
                 end_state,
                 now,
+                ctx.config.settings.recent_retention_hours,
+                ctx.config.settings.recent_max_storage_mb,
             )?;
             if ctx.json {
                 println!(
@@ -230,6 +233,12 @@ pub fn cmd_checkpoint(ctx: &AppContext, args: CheckpointArgs) -> Result<i32> {
                 "checkpoint_tick",
                 now,
             )?;
+            let _ = ctx.store.maybe_prune_recent_history(
+                ctx.config.settings.recent_retention_hours,
+                MAX_TURNS_PER_WORKSPACE,
+                ctx.config.settings.recent_max_storage_mb,
+                now,
+            );
             if ctx.json {
                 println!(
                     "{}",
@@ -277,6 +286,7 @@ pub fn cmd_record_edit(ctx: &AppContext, args: RecordEditArgs) -> Result<i32> {
         .filter(|s| !s.trim().is_empty())
         .or(herdr.terminal_id);
 
+    let now = now_ms();
     let recorded = record_hook_edit(
         &ctx.store,
         &ws,
@@ -284,8 +294,15 @@ pub fn cmd_record_edit(ctx: &AppContext, args: RecordEditArgs) -> Result<i32> {
         &args.path,
         &phase,
         terminal_id.as_deref(),
-        now_ms(),
+        now,
     )?;
+
+    let _ = ctx.store.maybe_prune_recent_history(
+        ctx.config.settings.recent_retention_hours,
+        MAX_TURNS_PER_WORKSPACE,
+        ctx.config.settings.recent_max_storage_mb,
+        now,
+    );
 
     let Some(rev) = recorded else {
         return emit_skipped(ctx.json, "ignored_or_outside_workspace");

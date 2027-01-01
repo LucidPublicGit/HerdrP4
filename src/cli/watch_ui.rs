@@ -1,6 +1,8 @@
 use crate::cli::inspect::{compute_file_diff, derive_rel_path, is_binary_filetype};
 use crate::cli::{AppContext, EXIT_OK};
-use crate::recent::{record_turn_end, record_turn_start_with_retention};
+use crate::recent::{
+    now_ms, record_turn_end_with_budget, record_turn_start_with_budget, MAX_TURNS_PER_WORKSPACE,
+};
 use crate::store::{effective_cl_kind, Store};
 use crate::ui::{
     collect_dashboard_snapshot, dashboard_diff_key, format_prompt_segment,
@@ -55,6 +57,7 @@ fn spawn_turn_tracker(ctx: &AppContext) -> TurnListenerGuard {
     let db_path = ctx.db_path.clone();
     let ignore_patterns = ctx.config.settings.ignore_patterns.clone();
     let retention_hours = ctx.config.settings.recent_retention_hours;
+    let max_storage_mb = ctx.config.settings.recent_max_storage_mb;
 
     let mut thread_store: Option<Store> = None;
     let handle = spawn_hc_events_listener(Arc::clone(&stop), move |signal| {
@@ -89,7 +92,7 @@ fn spawn_turn_tracker(ctx: &AppContext) -> TurnListenerGuard {
                 timestamp_ms,
             } => {
                 if let Some(ws) = find_ws(&cwd) {
-                    let _ = record_turn_start_with_retention(
+                    let _ = record_turn_start_with_budget(
                         store,
                         &ws,
                         &ignore_patterns,
@@ -98,6 +101,7 @@ fn spawn_turn_tracker(ctx: &AppContext) -> TurnListenerGuard {
                         raw_turn,
                         timestamp_ms,
                         retention_hours,
+                        max_storage_mb,
                     );
                 }
             }
@@ -110,7 +114,7 @@ fn spawn_turn_tracker(ctx: &AppContext) -> TurnListenerGuard {
                 timestamp_ms,
             } => {
                 if let Some(ws) = find_ws(&cwd) {
-                    let _ = record_turn_end(
+                    let _ = record_turn_end_with_budget(
                         store,
                         &ws,
                         &ignore_patterns,
@@ -119,6 +123,8 @@ fn spawn_turn_tracker(ctx: &AppContext) -> TurnListenerGuard {
                         raw_turn,
                         &end_state,
                         timestamp_ms,
+                        retention_hours,
+                        max_storage_mb,
                     );
                 }
             }
@@ -170,6 +176,13 @@ pub fn cmd_watch(ctx: &AppContext, args: WatchArgs) -> Result<i32> {
 
     loop {
         let summary = run_watch_once(&ctx.store, ctx.runner())?;
+
+        let _ = ctx.store.maybe_prune_recent_history(
+            ctx.config.settings.recent_retention_hours,
+            MAX_TURNS_PER_WORKSPACE,
+            ctx.config.settings.recent_max_storage_mb,
+            now_ms(),
+        );
 
         if let Some(ref snap_path) = args.snapshot_out {
             let snap = collect_dashboard_snapshot(&ctx.store)?;

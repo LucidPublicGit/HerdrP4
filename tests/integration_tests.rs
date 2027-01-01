@@ -3459,3 +3459,187 @@ fn test_explicit_terminal_with_zero_turns_does_not_hijack_and_falls_back_to_15m(
         .iter()
         .any(|l| l == "+int disk_recent_edit = 1;"));
 }
+
+#[test]
+fn test_storage_lifecycle_end_to_end_compaction_dedup_budget_and_maintenance() {
+    use p4_herdr_sidecar::cli::inspect::build_tree_report_with_settings;
+    use p4_herdr_sidecar::config::Settings;
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use p4_herdr_sidecar::recent::{
+        build_recent_report_at, record_hook_edit, record_turn_end_with_budget,
+        record_turn_start_with_budget, MAX_TURNS_PER_WORKSPACE,
+    };
+    use p4_herdr_sidecar::store::PRUNE_INTERVAL_MS;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("lifecycle.db");
+    let store = Store::open(&db_path).unwrap();
+    let ws = make_ws(
+        "ws-life",
+        "agent-life",
+        &dir.path().to_string_lossy(),
+        "dev_game_life",
+        "worker",
+    );
+    store.upsert_workspace(&ws).unwrap();
+
+    let untouched = dir.path().join("Source/Untouched.cpp");
+    let active = dir.path().join("Source/Active.cpp");
+    fs::create_dir_all(untouched.parent().unwrap()).unwrap();
+    fs::write(&untouched, "int stay_same = 1;\n").unwrap();
+    fs::write(&active, "int version = 0;\n").unwrap();
+
+    let mk_open = |rel: &str, path: &std::path::Path| OpenedFile {
+        depot_file: format!("//Game/main/{rel}"),
+        client_file: Some(format!("//{}/{rel}", ws.p4client)),
+        local_path: Some(path.to_string_lossy().to_string()),
+        rev: Some(1),
+        have_rev: Some(1),
+        head_rev: Some(1),
+        action: "edit".into(),
+        change: "701".into(),
+        file_type: "text".into(),
+        user: "alex".into(),
+        client: ws.p4client.clone(),
+        our_lock: false,
+        other_lock: false,
+        exclusive: false,
+        unresolved: false,
+        other_opens: vec![],
+    };
+    store
+        .replace_opened_files_for_client(
+            &ws.p4client,
+            &[
+                mk_open("Source/Untouched.cpp", &untouched),
+                mk_open("Source/Active.cpp", &active),
+            ],
+        )
+        .unwrap();
+
+    let settings = Settings::default();
+    assert_eq!(settings.recent_retention_hours, 168);
+    assert_eq!(settings.recent_max_storage_mb, 32);
+
+    let hour_ms: i64 = 3_600_000;
+    let day_ms: i64 = 24 * hour_ms;
+    let friday_ms: i64 = 100 * day_ms;
+
+    // Friday Turn #1 edits Active.cpp only -> Untouched.cpp baseline compacted on done
+    let (friday_turn, _) = record_turn_start_with_budget(
+        &store,
+        &ws,
+        &settings.ignore_patterns,
+        "term-life",
+        "claude",
+        1,
+        friday_ms,
+        settings.recent_retention_hours,
+        settings.recent_max_storage_mb,
+    )
+    .unwrap();
+    fs::write(&active, "int version = 1;\n").unwrap();
+    record_turn_end_with_budget(
+        &store,
+        &ws,
+        &settings.ignore_patterns,
+        "term-life",
+        "claude",
+        1,
+        "done",
+        friday_ms + 5_000,
+        settings.recent_retention_hours,
+        settings.recent_max_storage_mb,
+    )
+    .unwrap();
+
+    let fri_baselines = store.list_turn_baselines(friday_turn.id).unwrap();
+    assert_eq!(fri_baselines.len(), 1);
+    assert_eq!(fri_baselines[0].rel_path, "Source/Active.cpp");
+
+    // Simulate weekend passing (3 days later = Monday) -> Friday turn survives 168h default retention!
+    let monday_ms = friday_ms + 3 * day_ms;
+    let prune_mon = store
+        .maybe_prune_recent_history(
+            settings.recent_retention_hours,
+            MAX_TURNS_PER_WORKSPACE,
+            settings.recent_max_storage_mb,
+            monday_ms,
+        )
+        .unwrap();
+    assert!(prune_mon.is_some());
+    assert!(store.get_turn_by_id(friday_turn.id).unwrap().is_some());
+
+    // Calling maybe_prune again 5 minutes later skips due to 15m throttle
+    assert!(store
+        .maybe_prune_recent_history(
+            settings.recent_retention_hours,
+            MAX_TURNS_PER_WORKSPACE,
+            settings.recent_max_storage_mb,
+            monday_ms + 5 * 60 * 1000,
+        )
+        .unwrap()
+        .is_none());
+
+    // Friday turn report still isolates Active.cpp cleanly on Monday
+    let rep_mon = build_recent_report_at(
+        &store,
+        &MockP4Runner::default(),
+        Some(&ws),
+        Some("term-life"),
+        "last-turn",
+        None,
+        settings.recent_retention_hours,
+        monday_ms + 10_000,
+    )
+    .unwrap();
+    assert_eq!(rep_mon.turn.as_ref().unwrap().id, friday_turn.id);
+    assert_eq!(rep_mon.files.len(), 1);
+    assert_eq!(rep_mon.files[0].rel_path, "Source/Active.cpp");
+
+    // No-op hook_post after hook_pre does not grow file_revisions
+    let revs_before_hook = store.list_recent_file_revisions(&ws.id, 0, None).unwrap().len();
+    let pre = record_hook_edit(
+        &store,
+        &ws,
+        &settings.ignore_patterns,
+        &active,
+        "pre",
+        Some("term-life"),
+        monday_ms + 20_000,
+    )
+    .unwrap()
+    .unwrap();
+    let post_noop = record_hook_edit(
+        &store,
+        &ws,
+        &settings.ignore_patterns,
+        &active,
+        "post",
+        Some("term-life"),
+        monday_ms + 21_000,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(pre.id, post_noop.id);
+    assert_eq!(
+        store.list_recent_file_revisions(&ws.id, 0, None).unwrap().len(),
+        revs_before_hook + 1
+    );
+
+    // Live tree report invokes throttled maintenance cleanly when >= 15m elapsed
+    store
+        .set_meta("last_prune_ms", &(monday_ms - PRUNE_INTERVAL_MS).to_string())
+        .unwrap();
+    let runner = MockP4Runner::default()
+        .with_response("changes", "")
+        .with_response("opened", "");
+    let _tree = build_tree_report_with_settings(&store, &runner, false, Some(&settings)).unwrap();
+    let updated_meta: i64 = store
+        .get_meta("last_prune_ms")
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(updated_meta > monday_ms);
+}
