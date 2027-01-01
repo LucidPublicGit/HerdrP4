@@ -4,6 +4,7 @@ use crate::store::{
 };
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,6 +17,37 @@ pub struct DashboardSnapshot {
     pub active_overlaps: Vec<OverlapEvent>,
     pub approvals: Vec<PolicyApproval>,
     pub recent_audit: Vec<AuditEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardFileDiff {
+    pub key: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub p4client: String,
+    pub role: String,
+    pub cl: String,
+    pub cl_description: String,
+    pub depot_path: String,
+    pub rel_path: String,
+    pub action: String,
+    pub file_type: String,
+    pub have_rev: Option<i64>,
+    pub head_rev: Option<i64>,
+    pub exclusive: bool,
+    pub our_lock: bool,
+    pub other_lock: bool,
+    pub overlaps: Vec<String>,
+    pub is_binary: bool,
+    pub added: usize,
+    pub deleted: usize,
+    pub truncated: bool,
+    pub note: Option<String>,
+    pub lines: Vec<String>,
+}
+
+pub fn dashboard_diff_key(workspace_id: &str, depot_path: &str) -> String {
+    format!("{workspace_id}::{depot_path}")
 }
 
 pub fn collect_dashboard_snapshot(store: &Store) -> Result<DashboardSnapshot> {
@@ -108,11 +140,106 @@ pub fn format_prompt_segment(
     format!("[{}]", parts.join(" "))
 }
 
-/// Render a self-contained HTML companion status dashboard from a `DashboardSnapshot` and optional diff preview.
+/// Render a self-contained HTML companion status dashboard (backwards-compatible entry point).
 pub fn render_dashboard_html(
     snap: &DashboardSnapshot,
     diff_title: Option<&str>,
     diff_text: Option<&str>,
+) -> String {
+    render_dashboard_html_interactive(snap, &[], None, diff_title, diff_text)
+}
+
+fn action_class_and_letter(action: &str) -> (&'static str, &'static str) {
+    match action {
+        "add" | "branch" | "import" => ("act-add", "A"),
+        "delete" | "move/delete" | "purge" => ("act-del", "D"),
+        "move/add" => ("act-move", "R"),
+        "integrate" => ("act-edit", "I"),
+        _ => ("act-edit", "M"),
+    }
+}
+
+fn split_display_path(depot_path: &str) -> (String, String) {
+    match depot_path.rsplit_once('/') {
+        Some((d, name)) => {
+            let short_dir = d
+                .strip_prefix("//depot/")
+                .or_else(|| d.strip_prefix("//"))
+                .unwrap_or(d);
+            (format!("{short_dir}/"), name.to_string())
+        }
+        None => (String::new(), depot_path.to_string()),
+    }
+}
+
+fn render_diff_lines_html(lines: &[String]) -> String {
+    let mut html = String::new();
+    let mut old_ln: usize = 0;
+    let mut new_ln: usize = 0;
+
+    for line in lines {
+        if line.starts_with("@@") {
+            if let Some((o, n)) = parse_hunk_starts(line) {
+                old_ln = o;
+                new_ln = n;
+            }
+            html.push_str(&format!(
+                "<div class='diff-row diff-hunk'><span class='diff-ln'></span><span class='diff-ln'></span><span class='diff-sign'></span><span class='diff-code'>{}</span></div>",
+                escape_html(line)
+            ));
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('+') {
+            let cur = new_ln;
+            new_ln += 1;
+            html.push_str(&format!(
+                "<div class='diff-row diff-add'><span class='diff-ln'></span><span class='diff-ln'>{cur}</span><span class='diff-sign'>+</span><span class='diff-code'>{}</span></div>",
+                escape_html(rest)
+            ));
+        } else if let Some(rest) = line.strip_prefix('-') {
+            let cur = old_ln;
+            old_ln += 1;
+            html.push_str(&format!(
+                "<div class='diff-row diff-del'><span class='diff-ln'>{cur}</span><span class='diff-ln'></span><span class='diff-sign'>-</span><span class='diff-code'>{}</span></div>",
+                escape_html(rest)
+            ));
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            let co = old_ln;
+            let cn = new_ln;
+            old_ln += 1;
+            new_ln += 1;
+            html.push_str(&format!(
+                "<div class='diff-row diff-ctx'><span class='diff-ln'>{co}</span><span class='diff-ln'>{cn}</span><span class='diff-sign'> </span><span class='diff-code'>{}</span></div>",
+                escape_html(rest)
+            ));
+        } else {
+            html.push_str(&format!(
+                "<div class='diff-row diff-ctx'><span class='diff-ln'></span><span class='diff-ln'></span><span class='diff-sign'></span><span class='diff-code'>{}</span></div>",
+                escape_html(line)
+            ));
+        }
+    }
+    html
+}
+
+fn parse_hunk_starts(hunk: &str) -> Option<(usize, usize)> {
+    // @@ -4,9 +4,13 @@
+    let after = hunk.strip_prefix("@@ -")?;
+    let (old_part, rest) = after.split_once(' ')?;
+    let new_part = rest.strip_prefix('+')?.split_whitespace().next()?;
+    let old_start = old_part.split(',').next()?.parse::<usize>().ok()?;
+    let new_start = new_part.split(',').next()?.parse::<usize>().ok()?;
+    Some((old_start, new_start))
+}
+
+/// Render a self-contained interactive multi-workspace HTML companion dashboard.
+/// Clicking any file row in any workspace card immediately switches the bottom Unified Diff Viewer.
+pub fn render_dashboard_html_interactive(
+    snap: &DashboardSnapshot,
+    file_diffs: &[DashboardFileDiff],
+    initial_key: Option<&str>,
+    fallback_diff_title: Option<&str>,
+    fallback_diff_text: Option<&str>,
 ) -> String {
     let total_ws = snap.workspaces.len();
     let total_cls = snap.changelists.len();
@@ -123,6 +250,17 @@ pub fn render_dashboard_html(
         .iter()
         .filter(|a| a.status == "pending")
         .count();
+
+    let diff_map: HashMap<&str, &DashboardFileDiff> = file_diffs
+        .iter()
+        .map(|d| (d.key.as_str(), d))
+        .collect();
+
+    let selected_diff: Option<&DashboardFileDiff> = initial_key
+        .and_then(|k| diff_map.get(k).copied())
+        .or_else(|| file_diffs.iter().find(|d| !d.lines.is_empty()))
+        .or_else(|| file_diffs.first());
+    let selected_key = selected_diff.map(|d| d.key.as_str());
 
     let mut ws_rows = String::new();
     for ws in &snap.workspaces {
@@ -150,6 +288,84 @@ pub fn render_dashboard_html(
         } else {
             "chip-ok"
         };
+        let is_reviewer = ws.role.eq_ignore_ascii_case("reviewer");
+
+        let render_file_row = |f: &CachedOpenedFile, extra_tag: &str| -> String {
+            let key = dashboard_diff_key(&ws.id, &f.depot_path);
+            let diff_entry = diff_map.get(key.as_str()).copied();
+            let is_selected = selected_key == Some(key.as_str());
+            let (act_class, act_letter) = action_class_and_letter(&f.action);
+            let lock_tag = if f.exclusive || f.our_lock || f.other_lock {
+                format!(
+                    "<span class='badge-warn'>{}</span>",
+                    if f.other_lock {
+                        "LOCKED(other)"
+                    } else if f.exclusive {
+                        "+l LOCK"
+                    } else {
+                        "LOCKED"
+                    }
+                )
+            } else {
+                String::new()
+            };
+            let has_ovl = !is_reviewer
+                && snap
+                    .active_overlaps
+                    .iter()
+                    .any(|o| o.depot_path == f.depot_path);
+            let ovl_tag = if has_ovl {
+                "<span class='badge-danger'>OVERLAP</span>"
+            } else if is_reviewer {
+                "<span class='chip chip-purple'>REVIEW</span>"
+            } else {
+                ""
+            };
+            let stat_tags = if let Some(d) = diff_entry {
+                let mut s = String::new();
+                if d.is_binary {
+                    s.push_str("<span class='chip chip-muted'>bin</span>");
+                }
+                if d.added > 0 {
+                    s.push_str(&format!("<span class='stat-add'>+{}</span>", d.added));
+                }
+                if d.deleted > 0 {
+                    s.push_str(&format!("<span class='stat-del'>-{}</span>", d.deleted));
+                }
+                s
+            } else {
+                String::new()
+            };
+            let (dir_part, file_part) = split_display_path(&f.depot_path);
+            let row_classes = if diff_entry.is_some() {
+                if is_selected {
+                    "file-row clickable selected"
+                } else {
+                    "file-row clickable"
+                }
+            } else {
+                "file-row"
+            };
+            let interactive_attrs = if diff_entry.is_some() {
+                format!(
+                    " data-diff-key='{}' role='button' tabindex='0'",
+                    escape_html(&key)
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "<div class='{row_classes}'{interactive_attrs}><span class='act {act_class}'>{act_letter}</span><span class='file-path' title='{}'><span class='file-dir'>{}</span><span class='file-name'>{}</span></span><span class='file-meta'>{} {} {} {} {}</span></div>",
+                escape_html(&f.depot_path),
+                escape_html(&dir_part),
+                escape_html(&file_part),
+                stat_tags,
+                escape_html(&f.file_type),
+                lock_tag,
+                ovl_tag,
+                extra_tag
+            )
+        };
 
         let mut cl_blocks = String::new();
         for cl in &ws_cls {
@@ -175,66 +391,12 @@ pub fn render_dashboard_html(
 
             let mut file_lis = String::new();
             for f in &cl_files {
-                let act_class = match f.action.as_str() {
-                    "add" | "branch" => "act-add",
-                    "delete" | "move/delete" => "act-del",
-                    _ => "act-edit",
-                };
-                let act_letter = match f.action.as_str() {
-                    "add" => "A",
-                    "delete" => "D",
-                    "move/add" | "move/delete" => "R",
-                    _ => "M",
-                };
-                let lock_tag = if f.exclusive || f.our_lock || f.other_lock {
-                    format!(
-                        "<span class='badge-warn'>{}</span>",
-                        if f.other_lock {
-                            "LOCKED(other)"
-                        } else if f.exclusive {
-                            "+l LOCK"
-                        } else {
-                            "LOCKED"
-                        }
-                    )
-                } else {
-                    String::new()
-                };
-                let is_reviewer = ws.role.eq_ignore_ascii_case("reviewer");
-                let has_ovl = !is_reviewer
-                    && snap
-                        .active_overlaps
-                        .iter()
-                        .any(|o| o.depot_path == f.depot_path);
-                let ovl_tag = if has_ovl {
-                    "<span class='badge-danger'>OVERLAP</span>"
-                } else if is_reviewer {
-                    "<span class='chip chip-purple'>REVIEW</span>"
-                } else {
-                    ""
-                };
-                let (dir_part, file_part) = match f.depot_path.rsplit_once('/') {
-                    Some((d, name)) => {
-                        let short_dir = d
-                            .strip_prefix("//depot/")
-                            .or_else(|| d.strip_prefix("//"))
-                            .unwrap_or(d);
-                        (format!("{short_dir}/"), name.to_string())
-                    }
-                    None => (String::new(), f.depot_path.clone()),
-                };
-                file_lis.push_str(&format!(
-                    "<div class='file-row'><span class='act {act_class}'>{act_letter}</span><span class='file-path' title='{}'><span class='file-dir'>{}</span><span class='file-name'>{}</span></span><span class='file-meta'>{} {} {}</span></div>",
-                    escape_html(&f.depot_path),
-                    escape_html(&dir_part),
-                    escape_html(&file_part),
-                    escape_html(&f.file_type),
-                    lock_tag,
-                    ovl_tag
-                ));
+                file_lis.push_str(&render_file_row(f, ""));
             }
             if cl_files.is_empty() {
-                file_lis.push_str("<div class='file-row empty'>No currently opened files (shelved or empty)</div>");
+                file_lis.push_str(
+                    "<div class='file-row empty'>No currently opened files (shelved or empty)</div>",
+                );
             }
 
             let first_line = cl.description.lines().next().unwrap_or("(no description)");
@@ -258,9 +420,9 @@ pub fn render_dashboard_html(
         if !default_files.is_empty() {
             let mut fl = String::new();
             for f in &default_files {
-                fl.push_str(&format!(
-                    "<div class='file-row'><span class='act act-edit'>M</span><span class='file-path'>{}</span><span class='badge-warn'>in default CL</span></div>",
-                    escape_html(&f.depot_path)
+                fl.push_str(&render_file_row(
+                    f,
+                    "<span class='badge-warn'>in default CL</span>",
                 ));
             }
             cl_blocks.push_str(&format!(
@@ -271,7 +433,9 @@ pub fn render_dashboard_html(
         }
 
         if cl_blocks.is_empty() {
-            cl_blocks.push_str("<div class='file-row empty'>Clean workspace — ready for task or unshelve review</div>");
+            cl_blocks.push_str(
+                "<div class='file-row empty'>Clean workspace — ready for task or unshelve review</div>",
+            );
         }
 
         ws_rows.push_str(&format!(
@@ -310,7 +474,9 @@ pub fn render_dashboard_html(
         ));
     }
     if overlap_rows.is_empty() {
-        overlap_rows.push_str("<tr><td colspan='4' class='empty'>No active cross-workspace overlaps or lock collisions.</td></tr>");
+        overlap_rows.push_str(
+            "<tr><td colspan='4' class='empty'>No active cross-workspace overlaps or lock collisions.</td></tr>",
+        );
     }
 
     let mut approval_rows = String::new();
@@ -329,10 +495,263 @@ pub fn render_dashboard_html(
         ));
     }
     if approval_rows.is_empty() {
-        approval_rows.push_str("<tr><td colspan='4' class='empty'>No policy gate approvals queued.</td></tr>");
+        approval_rows.push_str(
+            "<tr><td colspan='4' class='empty'>No policy gate approvals queued.</td></tr>",
+        );
     }
 
-    let diff_section = if let Some(dtext) = diff_text {
+    let (diff_section, inline_script) = if let Some(sel) = selected_diff {
+        let cl_label = if sel.cl == "default" {
+            "default".to_string()
+        } else {
+            format!("CL #{}", sel.cl)
+        };
+        let (act_class, act_letter) = action_class_and_letter(&sel.action);
+        let role_class = if sel.role.eq_ignore_ascii_case("reviewer") {
+            "chip-purple"
+        } else {
+            "chip-ok"
+        };
+        let mut badges = format!(
+            "<span class='chip {role_class}'>{}</span><span class='chip chip-info'>{}</span><span class='chip chip-accent'>{}</span><span class='act {act_class}'>{act_letter}</span>",
+            escape_html(&sel.workspace_name),
+            escape_html(&sel.p4client),
+            escape_html(&cl_label),
+        );
+        if sel.exclusive || sel.our_lock || sel.other_lock {
+            let lock_lbl = if sel.other_lock {
+                "LOCKED(other)"
+            } else if sel.exclusive {
+                "+l LOCK"
+            } else {
+                "LOCKED"
+            };
+            badges.push_str(&format!("<span class='badge-warn'>{lock_lbl}</span>"));
+        }
+        if !sel.overlaps.is_empty() {
+            badges.push_str(&format!(
+                "<span class='badge-danger' title='Overlaps with {}'>OVERLAP ({})</span>",
+                escape_html(&sel.overlaps.join(", ")),
+                sel.overlaps.len()
+            ));
+        }
+        if sel.added > 0 {
+            badges.push_str(&format!("<span class='stat-add'>+{}</span>", sel.added));
+        }
+        if sel.deleted > 0 {
+            badges.push_str(&format!("<span class='stat-del'>-{}</span>", sel.deleted));
+        }
+        let have_str = sel
+            .have_rev
+            .map(|r| format!("#{r}"))
+            .unwrap_or_else(|| "#-".to_string());
+        let head_str = sel
+            .head_rev
+            .map(|r| format!("#{r}"))
+            .unwrap_or_else(|| "#-".to_string());
+
+        let initial_body = if !sel.lines.is_empty() {
+            let mut b = render_diff_lines_html(&sel.lines);
+            if let Some(ref note) = sel.note {
+                b.push_str(&format!(
+                    "<div class='diff-note'>{}</div>",
+                    escape_html(note)
+                ));
+            }
+            b
+        } else {
+            format!(
+                "<div class='diff-note'>{}</div>",
+                escape_html(
+                    sel.note
+                        .as_deref()
+                        .unwrap_or("No unified diff lines available for this file")
+                )
+            )
+        };
+
+        let mut json_map: HashMap<&str, &DashboardFileDiff> = HashMap::new();
+        for d in file_diffs {
+            json_map.insert(d.key.as_str(), d);
+        }
+        let raw_json = serde_json::to_string(&json_map).unwrap_or_else(|_| "{}".to_string());
+        let safe_json = escape_json_for_html_script(&raw_json);
+
+        let section = format!(
+            "<div class='panel' id='px-diff-panel'>
+               <div class='panel-hdr diff-viewer-hdr'>
+                 <div class='diff-hdr-left'>
+                   <span>Unified Diff Viewer</span>
+                   <span id='px-diff-badges' class='diff-badges'>{badges}</span>
+                 </div>
+                 <div class='diff-hdr-right'>
+                   <code id='px-diff-path'>{}</code>
+                   <span id='px-diff-revs' class='diff-revs'>have {have_str} · head {head_str}</span>
+                 </div>
+               </div>
+               <div class='diff-subbar' id='px-diff-subbar'>{}</div>
+               <div class='diff-box' id='px-diff-body'>{initial_body}</div>
+             </div>",
+            escape_html(&sel.depot_path),
+            escape_html(
+                sel.cl_description
+                    .lines()
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Click any file in any workspace card above to inspect its diff")
+            ),
+        );
+
+        let script = format!(
+            r#"<script type='application/json' id='px-diffs-data'>{safe_json}</script>
+<script>
+(function () {{
+  var el = document.getElementById('px-diffs-data');
+  if (!el) return;
+  var diffs = {{}};
+  try {{ diffs = JSON.parse(el.textContent || '{{}}'); }} catch (_e) {{ return; }}
+
+  var badgesEl = document.getElementById('px-diff-badges');
+  var pathEl = document.getElementById('px-diff-path');
+  var revsEl = document.getElementById('px-diff-revs');
+  var subEl = document.getElementById('px-diff-subbar');
+  var bodyEl = document.getElementById('px-diff-body');
+
+  function makeSpan(cls, text, title) {{
+    var s = document.createElement('span');
+    s.className = cls;
+    s.textContent = text;
+    if (title) s.title = title;
+    return s;
+  }}
+
+  function actionMeta(action) {{
+    if (action === 'add' || action === 'branch' || action === 'import') return ['act-add', 'A'];
+    if (action === 'delete' || action === 'move/delete' || action === 'purge') return ['act-del', 'D'];
+    if (action === 'move/add') return ['act-move', 'R'];
+    if (action === 'integrate') return ['act-edit', 'I'];
+    return ['act-edit', 'M'];
+  }}
+
+  function renderDiff(key) {{
+    var d = diffs[key];
+    if (!d) return;
+
+    var rows = document.querySelectorAll('.file-row[data-diff-key]');
+    for (var i = 0; i < rows.length; i++) {{
+      if (rows[i].getAttribute('data-diff-key') === key) {{
+        rows[i].classList.add('selected');
+      }} else {{
+        rows[i].classList.remove('selected');
+      }}
+    }}
+
+    badgesEl.textContent = '';
+    var roleCls = (d.role || '').toLowerCase() === 'reviewer' ? 'chip chip-purple' : 'chip chip-ok';
+    badgesEl.appendChild(makeSpan(roleCls, d.workspace_name || d.workspace_id || ''));
+    badgesEl.appendChild(makeSpan('chip chip-info', d.p4client || ''));
+    badgesEl.appendChild(makeSpan('chip chip-accent', d.cl === 'default' ? 'default' : ('CL #' + d.cl)));
+    var act = actionMeta(d.action || 'edit');
+    badgesEl.appendChild(makeSpan('act ' + act[0], act[1], d.action || 'edit'));
+
+    if (d.exclusive || d.our_lock || d.other_lock) {{
+      var lockLbl = d.other_lock ? 'LOCKED(other)' : (d.exclusive ? '+l LOCK' : 'LOCKED');
+      badgesEl.appendChild(makeSpan('badge-warn', lockLbl));
+    }}
+    if (d.overlaps && d.overlaps.length > 0) {{
+      badgesEl.appendChild(makeSpan('badge-danger', 'OVERLAP (' + d.overlaps.length + ')', 'Overlaps with: ' + d.overlaps.join(', ')));
+    }}
+    if (d.is_binary) {{
+      badgesEl.appendChild(makeSpan('chip chip-muted', d.file_type || 'binary'));
+    }}
+    if (d.added > 0) badgesEl.appendChild(makeSpan('stat-add', '+' + d.added));
+    if (d.deleted > 0) badgesEl.appendChild(makeSpan('stat-del', '-' + d.deleted));
+
+    pathEl.textContent = d.depot_path || '';
+    var haveTxt = d.have_rev != null ? ('#' + d.have_rev) : '#-';
+    var headTxt = d.head_rev != null ? ('#' + d.head_rev) : '#-';
+    revsEl.textContent = 'have ' + haveTxt + ' · head ' + headTxt;
+
+    var descLine = ((d.cl_description || '').split(/\r?\n/)[0] || '').trim();
+    subEl.textContent = descLine || (d.action + ' · ' + (d.file_type || 'text') + ' · ' + d.rel_path);
+
+    bodyEl.textContent = '';
+    var lines = d.lines || [];
+    if (!lines.length) {{
+      var noteDiv = document.createElement('div');
+      noteDiv.className = 'diff-note';
+      noteDiv.textContent = d.note || 'No unified diff lines available for this file';
+      bodyEl.appendChild(noteDiv);
+      return;
+    }}
+
+    var frag = document.createDocumentFragment();
+    var oldLn = 0, newLn = 0;
+    for (var j = 0; j < lines.length; j++) {{
+      var line = lines[j];
+      var row = document.createElement('div');
+      if (line.indexOf('@@') === 0) {{
+        var m = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
+        if (m) {{ oldLn = parseInt(m[1], 10); newLn = parseInt(m[2], 10); }}
+        row.className = 'diff-row diff-hunk';
+        row.appendChild(makeSpan('diff-ln', ''));
+        row.appendChild(makeSpan('diff-ln', ''));
+        row.appendChild(makeSpan('diff-sign', ''));
+        row.appendChild(makeSpan('diff-code', line));
+      }} else if (line.charAt(0) === '+') {{
+        row.className = 'diff-row diff-add';
+        row.appendChild(makeSpan('diff-ln', ''));
+        row.appendChild(makeSpan('diff-ln', String(newLn++)));
+        row.appendChild(makeSpan('diff-sign', '+'));
+        row.appendChild(makeSpan('diff-code', line.slice(1)));
+      }} else if (line.charAt(0) === '-') {{
+        row.className = 'diff-row diff-del';
+        row.appendChild(makeSpan('diff-ln', String(oldLn++)));
+        row.appendChild(makeSpan('diff-ln', ''));
+        row.appendChild(makeSpan('diff-sign', '-'));
+        row.appendChild(makeSpan('diff-code', line.slice(1)));
+      }} else if (line.charAt(0) === ' ') {{
+        row.className = 'diff-row diff-ctx';
+        row.appendChild(makeSpan('diff-ln', String(oldLn++)));
+        row.appendChild(makeSpan('diff-ln', String(newLn++)));
+        row.appendChild(makeSpan('diff-sign', ' '));
+        row.appendChild(makeSpan('diff-code', line.slice(1)));
+      }} else {{
+        row.className = 'diff-row diff-ctx';
+        row.appendChild(makeSpan('diff-ln', ''));
+        row.appendChild(makeSpan('diff-ln', ''));
+        row.appendChild(makeSpan('diff-sign', ''));
+        row.appendChild(makeSpan('diff-code', line));
+      }}
+      frag.appendChild(row);
+    }}
+    if (d.note) {{
+      var tail = document.createElement('div');
+      tail.className = 'diff-note';
+      tail.textContent = d.note;
+      frag.appendChild(tail);
+    }}
+    bodyEl.appendChild(frag);
+  }}
+
+  document.addEventListener('click', function (ev) {{
+    var target = ev.target && ev.target.closest ? ev.target.closest('.file-row[data-diff-key]') : null;
+    if (!target) return;
+    renderDiff(target.getAttribute('data-diff-key'));
+  }});
+
+  document.addEventListener('keydown', function (ev) {{
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    var target = ev.target && ev.target.closest ? ev.target.closest('.file-row[data-diff-key]') : null;
+    if (!target) return;
+    ev.preventDefault();
+    renderDiff(target.getAttribute('data-diff-key'));
+  }});
+}})();
+</script>"#
+        );
+        (section, script)
+    } else if let Some(dtext) = fallback_diff_text {
         let mut lines_html = String::new();
         for line in dtext.lines().take(60) {
             let cls = if line.starts_with("@@") {
@@ -344,17 +763,20 @@ pub fn render_dashboard_html(
             } else {
                 "diff-ctx"
             };
-            lines_html.push_str(&format!("<div class='{cls}'>{}</div>", escape_html(line)));
+            lines_html.push_str(&format!("<div class='diff-row {cls}'>{}</div>", escape_html(line)));
         }
-        format!(
-            "<div class='panel'>
-               <div class='panel-hdr'><span>Unified Diff Preview</span><code>{}</code></div>
-               <div class='diff-box'>{lines_html}</div>
-             </div>",
-            escape_html(diff_title.unwrap_or("p4 diff -du"))
+        (
+            format!(
+                "<div class='panel'>
+                   <div class='panel-hdr'><span>Unified Diff Preview</span><code>{}</code></div>
+                   <div class='diff-box'>{lines_html}</div>
+                 </div>",
+                escape_html(fallback_diff_title.unwrap_or("p4 diff -du"))
+            ),
+            String::new(),
         )
     } else {
-        String::new()
+        (String::new(), String::new())
     };
 
     format!(
@@ -381,9 +803,9 @@ pub fn render_dashboard_html(
     --rad: var(--radius, 8px);
   }}
   * {{ box-sizing: border-box; }}
-  body {{ margin: 0; font-family: var(--sans); color: var(--fg); font-size: 13px; line-height: 1.45; }}
+  body {{ margin: 0; padding: 14px; background: var(--bg); font-family: var(--sans); color: var(--fg); font-size: 13px; line-height: 1.45; }}
   code {{ font-family: var(--mono); font-size: 11.5px; }}
-  .wrap {{ display: flex; flex-direction: column; gap: 14px; }}
+  .wrap {{ display: flex; flex-direction: column; gap: 14px; max-width: 1500px; margin: 0 auto; }}
   .kpis {{ display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }}
   .kpi {{ background: var(--crd); border: 1px solid var(--brd); border-radius: var(--rad); padding: 12px 14px; }}
   .kpi-label {{ font-size: 11px; color: var(--mut); text-transform: uppercase; letter-spacing: 0.04em; }}
@@ -392,7 +814,7 @@ pub fn render_dashboard_html(
   .kpi-val.err {{ color: var(--err); }}
   .kpi-val.ok {{ color: var(--ok); }}
   .panel {{ background: var(--crd); border: 1px solid var(--brd); border-radius: var(--rad); overflow: hidden; }}
-  .panel-hdr {{ display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--brd); font-weight: 600; font-size: 12.5px; }}
+  .panel-hdr {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 14px; border-bottom: 1px solid var(--brd); font-weight: 600; font-size: 12.5px; }}
   .ws-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 12px; padding: 12px; }}
   .ws-card {{ border: 1px solid var(--brd); border-radius: var(--rad); overflow: hidden; background: rgba(127,127,127,0.04); }}
   .ws-top {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--brd); }}
@@ -405,15 +827,22 @@ pub fn render_dashboard_html(
   .cl-desc {{ color: var(--mut); flex: 1; min-width: 120px; }}
   .count-pill {{ font-size: 10.5px; border: 1px solid var(--brd); border-radius: 99px; padding: 1px 6px; color: var(--mut); }}
   .file-row {{ display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-top: 1px solid rgba(127,127,127,0.12); font-size: 11.5px; }}
+  .file-row.clickable {{ cursor: pointer; transition: background 0.12s ease; }}
+  .file-row.clickable:hover {{ background: rgba(88,166,255,0.10); }}
+  .file-row.clickable:focus {{ outline: 1px solid var(--acc); outline-offset: -1px; }}
+  .file-row.selected {{ background: rgba(88,166,255,0.20); box-shadow: inset 3px 0 0 var(--acc); }}
   .file-row.empty {{ color: var(--mut); font-style: italic; }}
   .file-path {{ font-family: var(--mono); flex: 1; min-width: 0; display: flex; overflow: hidden; }}
   .file-dir {{ color: var(--mut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 1; }}
   .file-name {{ color: var(--fg); white-space: nowrap; flex-shrink: 0; font-weight: 500; }}
   .file-meta {{ display: flex; gap: 5px; align-items: center; font-size: 10.5px; color: var(--mut); white-space: nowrap; }}
-  .act {{ width: 16px; text-align: center; font-weight: 700; font-family: var(--mono); }}
+  .act {{ width: 16px; text-align: center; font-weight: 700; font-family: var(--mono); display: inline-block; }}
   .act-edit {{ color: var(--acc); }}
   .act-add {{ color: var(--ok); }}
   .act-del {{ color: var(--err); }}
+  .act-move {{ color: var(--purp); }}
+  .stat-add {{ color: var(--ok); font-family: var(--mono); font-size: 10.5px; font-weight: 600; }}
+  .stat-del {{ color: var(--err); font-family: var(--mono); font-size: 10.5px; font-weight: 600; }}
   .chip {{ display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 600; border: 1px solid transparent; white-space: nowrap; }}
   .chip-ok {{ background: rgba(63,185,80,0.16); color: var(--ok); }}
   .chip-info {{ background: rgba(88,166,255,0.16); color: var(--acc); }}
@@ -427,12 +856,22 @@ pub fn render_dashboard_html(
   th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--brd); vertical-align: top; word-break: break-word; }}
   th {{ color: var(--mut); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.03em; white-space: nowrap; }}
   td.empty {{ color: var(--mut); font-style: italic; }}
-  .diff-box {{ font-family: var(--mono); font-size: 11px; padding: 8px 0; overflow-x: auto; }}
-  .diff-box > div {{ padding: 1px 12px; white-space: pre; }}
+  .diff-viewer-hdr {{ align-items: center; }}
+  .diff-hdr-left, .diff-hdr-right, .diff-badges {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
+  .diff-revs {{ font-size: 11px; color: var(--mut); font-weight: 400; font-family: var(--mono); }}
+  .diff-subbar {{ padding: 6px 14px; font-size: 11.5px; color: var(--mut); border-bottom: 1px solid var(--brd); background: rgba(127,127,127,0.05); }}
+  .diff-box {{ font-family: var(--mono); font-size: 11.5px; padding: 6px 0; overflow-x: auto; max-height: 460px; overflow-y: auto; }}
+  .diff-row {{ display: flex; align-items: baseline; padding: 1px 12px 1px 0; white-space: pre; line-height: 1.5; }}
+  .diff-ln {{ width: 42px; flex: none; text-align: right; padding-right: 8px; color: var(--mut); user-select: none; opacity: 0.75; }}
+  .diff-sign {{ width: 18px; flex: none; text-align: center; user-select: none; }}
+  .diff-code {{ flex: 1; min-width: 0; }}
   .diff-hunk {{ background: rgba(88,166,255,0.12); color: var(--acc); font-weight: 600; }}
-  .diff-add {{ background: rgba(63,185,80,0.18); color: var(--ok); border-left: 3px solid var(--ok); }}
-  .diff-del {{ background: rgba(248,81,73,0.18); color: var(--err); border-left: 3px solid var(--err); }}
+  .diff-add {{ background: rgba(63,185,80,0.16); color: var(--fg); border-left: 3px solid var(--ok); }}
+  .diff-add .diff-sign, .diff-add .diff-ln {{ color: var(--ok); }}
+  .diff-del {{ background: rgba(248,81,73,0.16); color: var(--fg); border-left: 3px solid var(--err); }}
+  .diff-del .diff-sign, .diff-del .diff-ln {{ color: var(--err); }}
   .diff-ctx {{ color: var(--mut); border-left: 3px solid transparent; }}
+  .diff-note {{ padding: 12px 14px; color: var(--mut); font-family: var(--sans); font-style: italic; }}
 </style>
 </head>
 <body>
@@ -446,7 +885,7 @@ pub fn render_dashboard_html(
   </div>
 
   <div class="panel">
-    <div class="panel-hdr"><span>Multi-Workspace Pending Changelists &amp; Herdr Session Bindings</span><code>px status · synced {}</code></div>
+    <div class="panel-hdr"><span>Multi-Workspace Pending Changelists &amp; Herdr Session Bindings (Click any file to inspect diff)</span><code>px tree · synced {}</code></div>
     <div class="ws-grid">{ws_rows}</div>
   </div>
 
@@ -472,6 +911,7 @@ pub fn render_dashboard_html(
 
   {diff_section}
 </div>
+{inline_script}
 </body>
 </html>"#,
         escape_html(&snap.generated_at),
@@ -486,4 +926,13 @@ fn escape_html(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+/// Safely escape a serialized JSON string for embedding inside `<script type="application/json">`.
+fn escape_json_for_html_script(json: &str) -> String {
+    json.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }

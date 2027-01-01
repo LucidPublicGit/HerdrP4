@@ -1,6 +1,7 @@
 pub mod changelist;
 pub mod handoff;
 pub mod init_env;
+pub mod inspect;
 pub mod locks;
 pub mod policy;
 pub mod watch_ui;
@@ -74,6 +75,12 @@ pub enum Commands {
 
     /// Show unified diff (`p4 describe -du` / `p4 diff -du`) or launch P4V / P4Merge / IDE diff
     Diff(handoff::DiffArgs),
+
+    /// Structured multi-workspace -> pending CL -> opened file hierarchy (read-only)
+    Tree(inspect::TreeArgs),
+
+    /// Structured unified diff for a single file in any registered workspace (read-only)
+    FileDiff(inspect::FileDiffArgs),
 
     /// Shelve a worker CL without mutating active edits and print/run review workspace unshelve instructions
     ShelveHandoff(handoff::ShelveHandoffArgs),
@@ -176,6 +183,8 @@ pub fn run() -> Result<i32> {
         Commands::CheckLocks(args) => locks::cmd_check_locks(&ctx, args),
         Commands::ReconcilePreview(args) => locks::cmd_reconcile_preview(&ctx, args),
         Commands::Diff(args) => handoff::cmd_diff(&ctx, args),
+        Commands::Tree(args) => inspect::cmd_tree(&ctx, args),
+        Commands::FileDiff(args) => inspect::cmd_file_diff(&ctx, args),
         Commands::ShelveHandoff(args) => handoff::cmd_shelve_handoff(&ctx, args),
         Commands::Guard(args) => policy::cmd_guard(&ctx, args),
         Commands::Approvals(args) => policy::cmd_approvals(&ctx, args),

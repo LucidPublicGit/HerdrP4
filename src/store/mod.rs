@@ -77,6 +77,8 @@ pub struct CachedOpenedFile {
     pub exclusive: bool,
     pub unresolved: bool,
     pub local_path: Option<String>,
+    #[serde(default)]
+    pub client_file: Option<String>,
     pub updated_at: String,
 }
 
@@ -139,6 +141,20 @@ impl Store {
 
     fn migrate(&self) -> Result<()> {
         self.conn.execute_batch(INIT_SQL)?;
+        // Safe forward migration for existing DBs created before client_file was added
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(opened_files_cache)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !cols.iter().any(|c| c == "client_file") {
+            self.conn.execute(
+                "ALTER TABLE opened_files_cache ADD COLUMN client_file TEXT",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -398,8 +414,8 @@ impl Store {
             tx.execute(
                 "INSERT INTO opened_files_cache (
                     depot_path, p4client, p4user, action, cl_number, file_type,
-                    have_rev, head_rev, our_lock, other_lock, exclusive, unresolved, local_path, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    have_rev, head_rev, our_lock, other_lock, exclusive, unresolved, local_path, client_file, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     f.depot_file,
                     if f.client.is_empty() { p4client } else { &f.client },
@@ -414,6 +430,7 @@ impl Store {
                     if f.exclusive { 1 } else { 0 },
                     if f.unresolved { 1 } else { 0 },
                     f.local_path,
+                    f.client_file,
                     now
                 ],
             )?;
@@ -427,7 +444,7 @@ impl Store {
         if let Some(c) = p4client {
             let mut stmt = self.conn.prepare(
                 "SELECT depot_path, p4client, p4user, action, cl_number, file_type,
-                        have_rev, head_rev, our_lock, other_lock, exclusive, unresolved, local_path, updated_at
+                        have_rev, head_rev, our_lock, other_lock, exclusive, unresolved, local_path, client_file, updated_at
                  FROM opened_files_cache WHERE p4client = ?1 ORDER BY cl_number ASC, depot_path ASC",
             )?;
             let rows = stmt.query_map(params![c], row_to_cached_opened)?;
@@ -437,7 +454,7 @@ impl Store {
         } else {
             let mut stmt = self.conn.prepare(
                 "SELECT depot_path, p4client, p4user, action, cl_number, file_type,
-                        have_rev, head_rev, our_lock, other_lock, exclusive, unresolved, local_path, updated_at
+                        have_rev, head_rev, our_lock, other_lock, exclusive, unresolved, local_path, client_file, updated_at
                  FROM opened_files_cache ORDER BY p4client ASC, cl_number ASC, depot_path ASC",
             )?;
             let rows = stmt.query_map([], row_to_cached_opened)?;
@@ -866,7 +883,8 @@ fn row_to_cached_opened(r: &rusqlite::Row<'_>) -> rusqlite::Result<CachedOpenedF
         exclusive: r.get::<_, i64>(10)? != 0,
         unresolved: r.get::<_, i64>(11)? != 0,
         local_path: r.get(12)?,
-        updated_at: r.get(13)?,
+        client_file: r.get(13)?,
+        updated_at: r.get(14)?,
     })
 }
 

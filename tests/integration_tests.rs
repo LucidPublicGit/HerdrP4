@@ -431,3 +431,656 @@ fn test_dashboard_html_escapes_untrusted_herdr_and_task_fields() {
     assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(html.contains("&lt;img src=x onerror=alert(2)&gt;"));
 }
+
+#[test]
+fn test_px_tree_multi_workspace_hierarchy_with_default_cl_overlaps_and_stats() {
+    use p4_herdr_sidecar::cli::inspect::build_tree_report;
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use p4_herdr_sidecar::store::ChangelistRecord;
+
+    let dir = tempdir().unwrap();
+    let root_combat = dir.path().join("agent-combat");
+    let root_weapons = dir.path().join("agent-weapons");
+    let root_review = dir.path().join("review-lead");
+    fs::create_dir_all(root_combat.join("Game/Source/Player")).unwrap();
+    fs::create_dir_all(&root_weapons).unwrap();
+    fs::create_dir_all(&root_review).unwrap();
+
+    let added_file = root_combat.join("Game/Source/Player/DashAbility.cpp");
+    fs::write(&added_file, "void Dash() {\n    // burst\n}\n").unwrap();
+
+    let store = Store::open_in_memory().unwrap();
+    let ws_combat = make_ws(
+        "ws-combat",
+        "agent-combat",
+        &root_combat.to_string_lossy(),
+        "dev_combat",
+        "worker",
+    );
+    let ws_weapons = make_ws(
+        "ws-weapons",
+        "agent-weapons",
+        &root_weapons.to_string_lossy(),
+        "dev_weapons",
+        "worker",
+    );
+    let ws_review = make_ws(
+        "ws-review",
+        "review-lead",
+        &root_review.to_string_lossy(),
+        "dev_review",
+        "reviewer",
+    );
+    store.upsert_workspace(&ws_combat).unwrap();
+    store.upsert_workspace(&ws_weapons).unwrap();
+    store.upsert_workspace(&ws_review).unwrap();
+
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 10,
+            workspace_id: "ws-combat".into(),
+            session_id: None,
+            task_key: Some("feat-dash".into()),
+            status: "pending".into(),
+            description: "Dash ability".into(),
+            shelved: true,
+            shelved_count: 2,
+            opened_count: 2,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 11,
+            workspace_id: "ws-weapons".into(),
+            session_id: None,
+            task_key: None,
+            status: "pending".into(),
+            description: "Weapon reload".into(),
+            shelved: false,
+            shelved_count: 0,
+            opened_count: 1,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    store
+        .replace_opened_files_for_client(
+            "dev_combat",
+            &[
+                OpenedFile {
+                    depot_file: "//depot/Game/Source/Weapons/Weapon.cpp".into(),
+                    client_file: Some("//dev_combat/Game/Source/Weapons/Weapon.cpp".into()),
+                    local_path: Some(root_combat.join("Game/Source/Weapons/Weapon.cpp").to_string_lossy().into()),
+                    rev: Some(1),
+                    have_rev: Some(1),
+                    head_rev: Some(1),
+                    action: "edit".into(),
+                    change: "10".into(),
+                    file_type: "text".into(),
+                    user: "alex".into(),
+                    client: "dev_combat".into(),
+                    our_lock: false,
+                    other_lock: false,
+                    exclusive: false,
+                    unresolved: false,
+                    other_opens: vec![],
+                },
+                OpenedFile {
+                    depot_file: "//depot/Game/Source/Player/DashAbility.cpp".into(),
+                    client_file: Some("//dev_combat/Game/Source/Player/DashAbility.cpp".into()),
+                    local_path: Some(added_file.to_string_lossy().into()),
+                    rev: None,
+                    have_rev: None,
+                    head_rev: None,
+                    action: "add".into(),
+                    change: "10".into(),
+                    file_type: "text".into(),
+                    user: "alex".into(),
+                    client: "dev_combat".into(),
+                    our_lock: false,
+                    other_lock: false,
+                    exclusive: false,
+                    unresolved: false,
+                    other_opens: vec![],
+                },
+                OpenedFile {
+                    depot_file: "//depot/Game/Config/Unclaimed.ini".into(),
+                    client_file: Some("//dev_combat/Game/Config/Unclaimed.ini".into()),
+                    local_path: None,
+                    rev: Some(1),
+                    have_rev: Some(1),
+                    head_rev: Some(2),
+                    action: "edit".into(),
+                    change: "default".into(),
+                    file_type: "text".into(),
+                    user: "alex".into(),
+                    client: "dev_combat".into(),
+                    our_lock: false,
+                    other_lock: false,
+                    exclusive: false,
+                    unresolved: true,
+                    other_opens: vec![],
+                },
+            ],
+        )
+        .unwrap();
+
+    store
+        .replace_opened_files_for_client(
+            "dev_weapons",
+            &[OpenedFile {
+                depot_file: "//depot/Game/Source/Weapons/Weapon.cpp".into(),
+                client_file: Some("//dev_weapons/Game/Source/Weapons/Weapon.cpp".into()),
+                local_path: None,
+                rev: Some(1),
+                have_rev: Some(1),
+                head_rev: Some(1),
+                action: "edit".into(),
+                change: "11".into(),
+                file_type: "text".into(),
+                user: "alex".into(),
+                client: "dev_weapons".into(),
+                our_lock: false,
+                other_lock: false,
+                exclusive: false,
+                unresolved: false,
+                other_opens: vec![],
+            }],
+        )
+        .unwrap();
+
+    store
+        .replace_opened_files_for_client(
+            "dev_review",
+            &[OpenedFile {
+                depot_file: "//depot/Game/Source/Weapons/Weapon.cpp".into(),
+                client_file: Some("//dev_review/Game/Source/Weapons/Weapon.cpp".into()),
+                local_path: None,
+                rev: Some(1),
+                have_rev: Some(1),
+                head_rev: Some(1),
+                action: "edit".into(),
+                change: "default".into(),
+                file_type: "text".into(),
+                user: "alex".into(),
+                client: "dev_review".into(),
+                our_lock: false,
+                other_lock: false,
+                exclusive: false,
+                unresolved: false,
+                other_opens: vec![],
+            }],
+        )
+        .unwrap();
+
+    store.recompute_local_overlaps().unwrap();
+
+    let runner = MockP4Runner::default();
+    let tree = build_tree_report(&store, &runner, true).unwrap();
+    assert!(tree.cached);
+    assert_eq!(tree.workspaces.len(), 3);
+
+    let combat = tree
+        .workspaces
+        .iter()
+        .find(|w| w.workspace_id == "ws-combat")
+        .unwrap();
+    assert_eq!(combat.opened_total, 3);
+    assert_eq!(combat.changelists.len(), 2); // CL #10 + default
+    assert_eq!(combat.changelists[0].change, "10");
+    assert!(combat.changelists[0].shelved);
+    assert_eq!(combat.changelists[0].shelved_count, 2);
+    assert_eq!(combat.changelists[1].change, "default");
+    assert_eq!(combat.changelists[1].files[0].rel_path, "Game/Config/Unclaimed.ini");
+    assert!(combat.changelists[1].files[0].unresolved);
+
+    let weapon_combat = combat.changelists[0]
+        .files
+        .iter()
+        .find(|f| f.depot_path.ends_with("Weapon.cpp"))
+        .unwrap();
+    assert_eq!(weapon_combat.overlaps, vec!["dev_weapons".to_string()]);
+    assert_eq!(weapon_combat.rel_path, "Game/Source/Weapons/Weapon.cpp");
+
+    // Reviewer workspace is excluded from worker overlap alerts
+    let review = tree
+        .workspaces
+        .iter()
+        .find(|w| w.workspace_id == "ws-review")
+        .unwrap();
+    assert!(review.changelists[0].files[0].overlaps.is_empty());
+}
+
+#[test]
+fn test_file_diff_edit_no_changes_add_delete_binary_and_shelved() {
+    use p4_herdr_sidecar::cli::inspect::compute_file_diff;
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+
+    let dir = tempdir().unwrap();
+    let ws_root = dir.path().join("ws-combat");
+    fs::create_dir_all(ws_root.join("Game/Source/Player")).unwrap();
+    let added_path = ws_root.join("Game/Source/Player/DashAbility.cpp");
+    fs::write(&added_path, "#include \"Player.h\"\nvoid Dash() {}\n").unwrap();
+    let nul_path = ws_root.join("Game/Source/Player/RawBlob.dat");
+    fs::write(&nul_path, b"PNG\0\x01\x02binary").unwrap();
+
+    let store = Store::open_in_memory().unwrap();
+    let ws = make_ws(
+        "ws-combat",
+        "agent-combat",
+        &ws_root.to_string_lossy(),
+        "dev_combat",
+        "worker",
+    );
+    store.upsert_workspace(&ws).unwrap();
+
+    store
+        .replace_opened_files_for_client(
+            "dev_combat",
+            &[
+                OpenedFile {
+                    depot_file: "//depot/Game/Source/Player/PlayerCharacter.h".into(),
+                    client_file: Some("//dev_combat/Game/Source/Player/PlayerCharacter.h".into()),
+                    local_path: None,
+                    rev: Some(1),
+                    have_rev: Some(1),
+                    head_rev: Some(1),
+                    action: "edit".into(),
+                    change: "2".into(),
+                    file_type: "text".into(),
+                    user: "alex".into(),
+                    client: "dev_combat".into(),
+                    our_lock: false,
+                    other_lock: false,
+                    exclusive: false,
+                    unresolved: false,
+                    other_opens: vec![],
+                },
+                OpenedFile {
+                    depot_file: "//depot/Game/Source/Player/PlayerCharacter.cpp".into(),
+                    client_file: Some("//dev_combat/Game/Source/Player/PlayerCharacter.cpp".into()),
+                    local_path: None,
+                    rev: Some(1),
+                    have_rev: Some(1),
+                    head_rev: Some(1),
+                    action: "edit".into(),
+                    change: "2".into(),
+                    file_type: "text".into(),
+                    user: "alex".into(),
+                    client: "dev_combat".into(),
+                    our_lock: false,
+                    other_lock: false,
+                    exclusive: false,
+                    unresolved: false,
+                    other_opens: vec![],
+                },
+                OpenedFile {
+                    depot_file: "//depot/Game/Source/Player/DashAbility.cpp".into(),
+                    client_file: Some("//dev_combat/Game/Source/Player/DashAbility.cpp".into()),
+                    local_path: Some(added_path.to_string_lossy().into()),
+                    rev: None,
+                    have_rev: None,
+                    head_rev: None,
+                    action: "add".into(),
+                    change: "2".into(),
+                    file_type: "text".into(),
+                    user: "alex".into(),
+                    client: "dev_combat".into(),
+                    our_lock: false,
+                    other_lock: false,
+                    exclusive: false,
+                    unresolved: false,
+                    other_opens: vec![],
+                },
+                OpenedFile {
+                    depot_file: "//depot/Game/Source/Player/RawBlob.dat".into(),
+                    client_file: Some("//dev_combat/Game/Source/Player/RawBlob.dat".into()),
+                    local_path: Some(nul_path.to_string_lossy().into()),
+                    rev: None,
+                    have_rev: None,
+                    head_rev: None,
+                    action: "add".into(),
+                    change: "2".into(),
+                    file_type: "text".into(),
+                    user: "alex".into(),
+                    client: "dev_combat".into(),
+                    our_lock: false,
+                    other_lock: false,
+                    exclusive: false,
+                    unresolved: false,
+                    other_opens: vec![],
+                },
+                OpenedFile {
+                    depot_file: "//depot/Game/Source/Player/Legacy.cpp".into(),
+                    client_file: Some("//dev_combat/Game/Source/Player/Legacy.cpp".into()),
+                    local_path: None,
+                    rev: Some(3),
+                    have_rev: Some(3),
+                    head_rev: Some(3),
+                    action: "delete".into(),
+                    change: "2".into(),
+                    file_type: "text".into(),
+                    user: "alex".into(),
+                    client: "dev_combat".into(),
+                    our_lock: false,
+                    other_lock: false,
+                    exclusive: false,
+                    unresolved: false,
+                    other_opens: vec![],
+                },
+                OpenedFile {
+                    depot_file: "//depot/Game/Content/Maps/Arena.umap".into(),
+                    client_file: Some("//dev_combat/Game/Content/Maps/Arena.umap".into()),
+                    local_path: None,
+                    rev: Some(1),
+                    have_rev: Some(1),
+                    head_rev: Some(2),
+                    action: "edit".into(),
+                    change: "4".into(),
+                    file_type: "binary+l".into(),
+                    user: "maya".into(),
+                    client: "dev_combat".into(),
+                    our_lock: true,
+                    other_lock: false,
+                    exclusive: true,
+                    unresolved: false,
+                    other_opens: vec![],
+                },
+            ],
+        )
+        .unwrap();
+
+    let runner = MockP4Runner::default()
+        .with_response(
+            "diff -du //depot/Game/Source/Player/PlayerCharacter.h",
+            "--- //depot/Game/Source/Player/PlayerCharacter.h\n+++ /ws/PlayerCharacter.h\n@@ -1,3 +1,5 @@\n class A {\n-    int oldVal;\n+    int newVal;\n+    void Dash();\n };\n",
+        )
+        .with_response(
+            "diff -du //depot/Game/Source/Player/PlayerCharacter.cpp",
+            "--- //depot/Game/Source/Player/PlayerCharacter.cpp\n+++ /ws/PlayerCharacter.cpp\n",
+        )
+        .with_response(
+            "print -q //depot/Game/Source/Player/Legacy.cpp#3",
+            "int legacy_a = 1;\nint legacy_b = 2;\n",
+        )
+        .with_response(
+            "describe -du -S 42",
+            "Change 42 by alex@dev_combat *pending*\n\nDifferences ...\n\n==== //depot/Game/Source/Player/PlayerCharacter.h#1 (text) ====\n\n@@ -1,2 +1,3 @@\n class A {\n+    void ShelvedDash();\n };\n\n==== //depot/Game/Content/Maps/Arena.umap#1 (binary+l) ====\n",
+        );
+
+    // 1. Edit with hunks
+    let edit_diff = compute_file_diff(
+        &store,
+        &runner,
+        &ws,
+        "//depot/Game/Source/Player/PlayerCharacter.h",
+        None,
+        1500,
+    )
+    .unwrap();
+    assert!(!edit_diff.is_binary);
+    assert_eq!(edit_diff.added, 2);
+    assert_eq!(edit_diff.deleted, 1);
+    assert_eq!(edit_diff.lines[0], "@@ -1,3 +1,5 @@");
+    assert!(edit_diff.note.is_none());
+
+    // 2. Edit with no content changes
+    let unchanged = compute_file_diff(
+        &store,
+        &runner,
+        &ws,
+        "//depot/Game/Source/Player/PlayerCharacter.cpp",
+        None,
+        1500,
+    )
+    .unwrap();
+    assert!(unchanged.lines.is_empty());
+    assert!(unchanged
+        .note
+        .as_deref()
+        .unwrap_or("")
+        .contains("No content changes"));
+
+    // 3. Add from disk (UTF-8)
+    let add_diff = compute_file_diff(
+        &store,
+        &runner,
+        &ws,
+        "//depot/Game/Source/Player/DashAbility.cpp",
+        None,
+        1500,
+    )
+    .unwrap();
+    assert!(!add_diff.is_binary);
+    assert_eq!(add_diff.added, 2);
+    assert_eq!(add_diff.deleted, 0);
+    assert_eq!(add_diff.lines[0], "@@ -0,0 +1,2 @@");
+    assert_eq!(add_diff.lines[1], "+#include \"Player.h\"");
+
+    // 4. Add containing NUL bytes -> detected as binary
+    let nul_diff = compute_file_diff(
+        &store,
+        &runner,
+        &ws,
+        "//depot/Game/Source/Player/RawBlob.dat",
+        None,
+        1500,
+    )
+    .unwrap();
+    assert!(nul_diff.is_binary);
+    assert!(nul_diff.lines.is_empty());
+
+    // 5. Delete via `p4 print -q <depot>#<have_rev>`
+    let del_diff = compute_file_diff(
+        &store,
+        &runner,
+        &ws,
+        "//depot/Game/Source/Player/Legacy.cpp",
+        None,
+        1500,
+    )
+    .unwrap();
+    assert!(!del_diff.is_binary);
+    assert_eq!(del_diff.added, 0);
+    assert_eq!(del_diff.deleted, 2);
+    assert_eq!(del_diff.lines[0], "@@ -1,2 +0,0 @@");
+    assert_eq!(del_diff.lines[1], "-int legacy_a = 1;");
+
+    // 6. Binary +l file returns informative note
+    let bin_diff = compute_file_diff(
+        &store,
+        &runner,
+        &ws,
+        "//depot/Game/Content/Maps/Arena.umap",
+        None,
+        1500,
+    )
+    .unwrap();
+    assert!(bin_diff.is_binary);
+    assert!(bin_diff.lines.is_empty());
+    let bin_note = bin_diff.note.unwrap();
+    assert!(bin_note.contains("binary+l"));
+    assert!(bin_note.contains("have #1"));
+    assert!(bin_note.contains("head #2"));
+
+    // 7. Shelved diff extracts only the requested depot section
+    let shelved_text = compute_file_diff(
+        &store,
+        &runner,
+        &ws,
+        "//depot/Game/Source/Player/PlayerCharacter.h",
+        Some(42),
+        1500,
+    )
+    .unwrap();
+    assert!(!shelved_text.is_binary);
+    assert_eq!(shelved_text.added, 1);
+    assert!(shelved_text.lines.iter().any(|l| l.contains("ShelvedDash")));
+
+    let shelved_bin = compute_file_diff(
+        &store,
+        &runner,
+        &ws,
+        "//depot/Game/Content/Maps/Arena.umap",
+        Some(42),
+        1500,
+    )
+    .unwrap();
+    assert!(shelved_bin.is_binary);
+    assert!(shelved_bin.lines.is_empty());
+}
+
+#[test]
+fn test_interactive_dashboard_html_multi_file_diffs_and_xss_escaping() {
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use p4_herdr_sidecar::store::ChangelistRecord;
+    use p4_herdr_sidecar::ui::{
+        collect_dashboard_snapshot, dashboard_diff_key, render_dashboard_html_interactive,
+        DashboardFileDiff,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    let ws1 = make_ws("ws-1", "agent-one", "/tmp/ws1", "dev_one", "worker");
+    let ws2 = make_ws("ws-2", "agent-two", "/tmp/ws2", "dev_two", "worker");
+    store.upsert_workspace(&ws1).unwrap();
+    store.upsert_workspace(&ws2).unwrap();
+
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 20,
+            workspace_id: "ws-1".into(),
+            session_id: None,
+            task_key: None,
+            status: "pending".into(),
+            description: "CL </script><script>alert(9)</script>".into(),
+            shelved: false,
+            shelved_count: 0,
+            opened_count: 1,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    store
+        .replace_opened_files_for_client(
+            "dev_one",
+            &[OpenedFile {
+                depot_file: "//depot/Game/Foo.cpp".into(),
+                client_file: None,
+                local_path: None,
+                rev: Some(1),
+                have_rev: Some(1),
+                head_rev: Some(1),
+                action: "edit".into(),
+                change: "20".into(),
+                file_type: "text".into(),
+                user: "alex".into(),
+                client: "dev_one".into(),
+                our_lock: false,
+                other_lock: false,
+                exclusive: false,
+                unresolved: false,
+                other_opens: vec![],
+            }],
+        )
+        .unwrap();
+    store
+        .replace_opened_files_for_client(
+            "dev_two",
+            &[OpenedFile {
+                depot_file: "//depot/Game/Arena.umap".into(),
+                client_file: None,
+                local_path: None,
+                rev: Some(1),
+                have_rev: Some(1),
+                head_rev: Some(1),
+                action: "edit".into(),
+                change: "default".into(),
+                file_type: "binary+l".into(),
+                user: "maya".into(),
+                client: "dev_two".into(),
+                our_lock: true,
+                other_lock: false,
+                exclusive: true,
+                unresolved: false,
+                other_opens: vec![],
+            }],
+        )
+        .unwrap();
+
+    let snap = collect_dashboard_snapshot(&store).unwrap();
+    let k1 = dashboard_diff_key("ws-1", "//depot/Game/Foo.cpp");
+    let k2 = dashboard_diff_key("ws-2", "//depot/Game/Arena.umap");
+    let diffs = vec![
+        DashboardFileDiff {
+            key: k1.clone(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "agent-one".into(),
+            p4client: "dev_one".into(),
+            role: "worker".into(),
+            cl: "20".into(),
+            cl_description: "CL </script><script>alert(9)</script>".into(),
+            depot_path: "//depot/Game/Foo.cpp".into(),
+            rel_path: "Game/Foo.cpp".into(),
+            action: "edit".into(),
+            file_type: "text".into(),
+            have_rev: Some(1),
+            head_rev: Some(1),
+            exclusive: false,
+            our_lock: false,
+            other_lock: false,
+            overlaps: vec!["dev_two".into()],
+            is_binary: false,
+            added: 1,
+            deleted: 0,
+            truncated: false,
+            note: None,
+            lines: vec![
+                "@@ -1,1 +1,2 @@".into(),
+                " int x = 1;".into(),
+                "+const char* s = \"</script><img src=x onerror=alert(1)>\";".into(),
+            ],
+        },
+        DashboardFileDiff {
+            key: k2.clone(),
+            workspace_id: "ws-2".into(),
+            workspace_name: "agent-two".into(),
+            p4client: "dev_two".into(),
+            role: "worker".into(),
+            cl: "default".into(),
+            cl_description: String::new(),
+            depot_path: "//depot/Game/Arena.umap".into(),
+            rel_path: "Game/Arena.umap".into(),
+            action: "edit".into(),
+            file_type: "binary+l".into(),
+            have_rev: Some(1),
+            head_rev: Some(1),
+            exclusive: true,
+            our_lock: true,
+            other_lock: false,
+            overlaps: vec![],
+            is_binary: true,
+            added: 0,
+            deleted: 0,
+            truncated: false,
+            note: Some("Binary file (binary+l) · edit · locked by you · have #1 · head #1".into()),
+            lines: vec![],
+        },
+    ];
+
+    let html = render_dashboard_html_interactive(&snap, &diffs, Some(&k1), None, None);
+
+    // Clickable rows for BOTH workspaces (including default CL)
+    assert!(html.contains(&format!("data-diff-key='{k1}'")));
+    assert!(html.contains(&format!("data-diff-key='{k2}'")));
+    assert!(html.contains("id='px-diffs-data'"));
+    assert!(html.contains("Unified Diff Viewer"));
+
+    // XSS safety: no unescaped </script> or <img> anywhere in HTML or embedded JSON!
+    assert!(!html.contains("</script><script>alert(9)</script>"));
+    assert!(!html.contains("<img src=x onerror=alert(1)>"));
+    assert!(html.contains("\\u003c/script\\u003e"));
+    // Self-contained: zero external CDN links
+    assert!(!html.contains("https://"));
+    assert!(!html.contains("http://"));
+}

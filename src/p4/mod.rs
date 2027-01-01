@@ -412,6 +412,45 @@ impl<'a> P4Client<'a> {
         Ok(out.stdout)
     }
 
+    pub fn print_file(&self, rev_spec: &str) -> Result<String> {
+        let args = vec!["print".to_string(), "-q".to_string(), rev_spec.to_string()];
+        let out = self
+            .runner
+            .run_raw(&self.scope, &args, None, CommandTier::Read)?;
+        if !out.success() && out.stdout.is_empty() {
+            let msg = out.stderr.trim();
+            if is_benign_empty_message(msg) {
+                return Ok(String::new());
+            }
+            return Err(anyhow!("p4 print -q {rev_spec} failed: {msg}"));
+        }
+        Ok(out.stdout)
+    }
+
+    /// Compute `(added, deleted)` line counts via read-only `p4 diff -ds` in batches of 40.
+    pub fn diff_summary_stats(&self, paths: &[String]) -> Result<HashMap<String, (usize, usize)>> {
+        let mut stats = HashMap::new();
+        for chunk in paths.chunks(40) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let mut args = vec!["diff".to_string(), "-ds".to_string()];
+            args.extend(chunk.iter().cloned());
+            let out = self
+                .runner
+                .run_raw(&self.scope, &args, None, CommandTier::Read)?;
+            if !out.success() && out.stdout.trim().is_empty() {
+                let msg = out.stderr.trim();
+                if is_benign_empty_message(msg) {
+                    continue;
+                }
+                return Err(anyhow!("p4 diff -ds failed: {msg}"));
+            }
+            parse_diff_summary_stats(&out.stdout, &mut stats);
+        }
+        Ok(stats)
+    }
+
     pub fn where_path(&self, local_or_depot: &Path) -> Result<Option<String>> {
         let p_str = local_or_depot.to_string_lossy().to_string();
         let recs = self.run_ztag(&["where", &p_str], CommandTier::Read)?;
@@ -428,6 +467,57 @@ pub fn is_benign_empty_message(msg: &str) -> bool {
         || lower.contains("no file(s) to revert")
         || lower.contains("no such file(s)")
         || lower.contains("not in client view")
+}
+
+/// Parse `p4 diff -ds` plain output into `(added, deleted)` per depot path.
+pub fn parse_diff_summary_stats(output: &str, out: &mut HashMap<String, (usize, usize)>) {
+    let mut current_depot: Option<String> = None;
+    for raw in output.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("==== ") {
+            let body = rest.strip_suffix(" ====").unwrap_or(rest);
+            let depot_rev = body.split(" - ").next().unwrap_or(body).trim();
+            let depot = depot_rev
+                .rsplit_once('#')
+                .map(|(d, _)| d)
+                .unwrap_or(depot_rev)
+                .to_string();
+            if !depot.is_empty() {
+                out.entry(depot.clone()).or_insert((0, 0));
+                current_depot = Some(depot);
+            }
+            continue;
+        }
+        let Some(ref depot) = current_depot else {
+            continue;
+        };
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        // Formats:
+        // "add 3 chunks 4 lines"
+        // "deleted 1 chunks 2 lines"
+        // "changed 2 chunks 3 / 5 lines"  (3 deleted, 5 added)
+        if parts.len() >= 4 && parts[0] == "add" && parts[2].starts_with("chunk") {
+            if let Ok(added) = parts[3].parse::<usize>() {
+                let entry = out.entry(depot.clone()).or_insert((0, 0));
+                entry.0 += added;
+            }
+        } else if parts.len() >= 4 && parts[0] == "deleted" && parts[2].starts_with("chunk") {
+            if let Ok(deleted) = parts[3].parse::<usize>() {
+                let entry = out.entry(depot.clone()).or_insert((0, 0));
+                entry.1 += deleted;
+            }
+        } else if parts.len() >= 6
+            && parts[0] == "changed"
+            && parts[2].starts_with("chunk")
+            && parts[4] == "/"
+        {
+            let del = parts[3].parse::<usize>().unwrap_or(0);
+            let add = parts[5].parse::<usize>().unwrap_or(0);
+            let entry = out.entry(depot.clone()).or_insert((0, 0));
+            entry.0 += add;
+            entry.1 += del;
+        }
+    }
 }
 
 /// Classify an arbitrary `p4` command's args into a safety tier.

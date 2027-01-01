@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS opened_files_cache (
     exclusive INTEGER NOT NULL DEFAULT 0,
     unresolved INTEGER NOT NULL DEFAULT 0,
     local_path TEXT,
+    client_file TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (depot_path, p4client)
 );

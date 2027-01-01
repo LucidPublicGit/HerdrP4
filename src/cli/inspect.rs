@@ -1,0 +1,1025 @@
+use crate::cli::{AppContext, EXIT_OK};
+use crate::config::is_windows_path;
+use crate::p4::{P4Client, P4Runner, P4Scope};
+use crate::store::{
+    CachedOpenedFile, OverlapEvent, PolicyApproval, Store, WorkspaceRecord,
+};
+use anyhow::Result;
+use chrono::Utc;
+use clap::Args;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const MAX_LOCAL_PREVIEW_BYTES: u64 = 1024 * 1024; // 1 MiB
+const MAX_LINE_CHARS: usize = 4000;
+
+#[derive(Args, Debug)]
+pub struct TreeArgs {
+    /// Skip live Helix Core refresh and read from local SQLite cache only
+    #[arg(long)]
+    pub cached: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct FileDiffArgs {
+    /// Depot path of the file to inspect (e.g. //depot/Game/Source/Player/PlayerCharacter.h)
+    #[arg(long)]
+    pub depot: String,
+
+    /// Inspect shelved diff from a specific changelist (`p4 describe -S -du <cl>`)
+    #[arg(long)]
+    pub shelved: Option<i64>,
+
+    /// Maximum number of diff lines to emit (default: 1500)
+    #[arg(long, default_value_t = 1500)]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeReport {
+    pub generated_at: String,
+    pub cached: bool,
+    pub workspaces: Vec<TreeWorkspace>,
+    pub active_overlaps: Vec<OverlapEvent>,
+    pub pending_approvals: Vec<PolicyApproval>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeWorkspace {
+    pub workspace_id: String,
+    pub name: String,
+    pub p4client: String,
+    pub p4port: String,
+    pub p4user: String,
+    pub root_path: String,
+    pub stream_or_depot: String,
+    pub role: String,
+    pub active_cl: Option<i64>,
+    pub herdr_ref: Option<String>,
+    pub opened_total: usize,
+    pub changelists: Vec<TreeChangelist>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeChangelist {
+    pub change: String,
+    pub cl_number: Option<i64>,
+    pub description: String,
+    pub task_key: Option<String>,
+    pub status: String,
+    pub shelved: bool,
+    pub shelved_count: i64,
+    pub files: Vec<TreeFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeFile {
+    pub depot_path: String,
+    pub client_file: Option<String>,
+    pub local_path: Option<String>,
+    pub rel_path: String,
+    pub action: String,
+    pub file_type: String,
+    pub have_rev: Option<i64>,
+    pub head_rev: Option<i64>,
+    pub exclusive: bool,
+    pub our_lock: bool,
+    pub other_lock: bool,
+    pub unresolved: bool,
+    pub overlaps: Vec<String>,
+    pub added: Option<usize>,
+    pub deleted: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileDiffResult {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub p4client: String,
+    pub depot_path: String,
+    pub rel_path: String,
+    pub change: String,
+    pub action: String,
+    pub file_type: String,
+    pub have_rev: Option<i64>,
+    pub head_rev: Option<i64>,
+    pub exclusive: bool,
+    pub our_lock: bool,
+    pub other_lock: bool,
+    pub is_binary: bool,
+    pub added: usize,
+    pub deleted: usize,
+    pub truncated: bool,
+    pub note: Option<String>,
+    pub lines: Vec<String>,
+}
+
+pub fn is_binary_filetype(file_type: &str) -> bool {
+    let lower = file_type.to_ascii_lowercase();
+    lower.contains("binary") || lower.contains("apple") || lower.contains("resource")
+}
+
+fn is_no_have_action(action: &str) -> bool {
+    matches!(action, "add" | "branch" | "import")
+}
+
+fn is_delete_action(action: &str) -> bool {
+    matches!(action, "delete" | "move/delete" | "purge" | "archive")
+}
+
+pub fn derive_rel_path(
+    ws: &WorkspaceRecord,
+    depot_path: &str,
+    client_file: Option<&str>,
+    local_path: Option<&str>,
+) -> String {
+    if let Some(cf) = client_file {
+        let prefix = format!("//{}/", ws.p4client);
+        if let Some(rest) = cf.strip_prefix(&prefix) {
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    if let Some(lp) = local_path {
+        if !ws.root_path.is_empty() {
+            if is_windows_path(&ws.root_path) {
+                let norm_lp = lp.replace('/', "\\");
+                let norm_root = ws.root_path.replace('/', "\\");
+                let trimmed_root = norm_root.trim_end_matches('\\');
+                if norm_lp
+                    .to_ascii_lowercase()
+                    .starts_with(&(trimmed_root.to_ascii_lowercase() + "\\"))
+                {
+                    let rel = &norm_lp[trimmed_root.len() + 1..];
+                    if !rel.is_empty() {
+                        return rel.replace('\\', "/");
+                    }
+                }
+            } else {
+                let trimmed_root = ws.root_path.trim_end_matches('/');
+                if let Some(rest) = lp.strip_prefix(trimmed_root) {
+                    let rel = rest.trim_start_matches('/');
+                    if !rel.is_empty() {
+                        return rel.to_string();
+                    }
+                }
+            }
+        }
+    }
+    if !ws.stream_or_depot.is_empty() {
+        let stream_prefix = format!("{}/", ws.stream_or_depot.trim_end_matches('/'));
+        if let Some(rest) = depot_path.strip_prefix(&stream_prefix) {
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    depot_path
+        .strip_prefix("//depot/")
+        .or_else(|| depot_path.strip_prefix("//"))
+        .unwrap_or(depot_path)
+        .to_string()
+}
+
+fn scope_for_ws(ws: &WorkspaceRecord) -> P4Scope {
+    P4Scope {
+        p4port: Some(ws.p4port.clone()),
+        p4user: Some(ws.p4user.clone()),
+        p4client: Some(ws.p4client.clone()),
+        cwd: Some(PathBuf::from(&ws.root_path)),
+    }
+}
+
+fn split_text_lines(text: &str) -> Vec<&str> {
+    let clean = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let trimmed = clean
+        .strip_suffix("\r\n")
+        .or_else(|| clean.strip_suffix('\n'))
+        .unwrap_or(clean);
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    trimmed
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect()
+}
+
+fn sanitize_diff_line(line: &str) -> String {
+    let s = line.trim_end_matches('\r');
+    if s.chars().count() > MAX_LINE_CHARS {
+        let truncated: String = s.chars().take(MAX_LINE_CHARS).collect();
+        format!("{truncated}… (line truncated)")
+    } else {
+        s.to_string()
+    }
+}
+
+fn count_local_text_lines(path: &Path) -> Option<usize> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_LOCAL_PREVIEW_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.contains(&0u8) {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    Some(split_text_lines(text).len())
+}
+
+fn resolve_local_disk_path(
+    ws: &WorkspaceRecord,
+    rel_path: &str,
+    local_path: Option<&str>,
+) -> PathBuf {
+    if let Some(lp) = local_path {
+        if !lp.is_empty() {
+            return PathBuf::from(lp);
+        }
+    }
+    Path::new(&ws.root_path).join(rel_path)
+}
+
+pub fn build_tree_report(
+    store: &Store,
+    runner: &dyn P4Runner,
+    cached: bool,
+) -> Result<TreeReport> {
+    let workspaces = store.list_workspaces()?;
+    let mut poll_errors: HashMap<String, String> = HashMap::new();
+
+    if !cached {
+        for ws in &workspaces {
+            let res = crate::watcher::poll_workspace(store, runner, ws);
+            if let Some(err) = res.error {
+                poll_errors.insert(ws.id.clone(), err);
+            }
+        }
+        let _ = store.recompute_local_overlaps();
+    }
+
+    let sessions = store.list_sessions()?;
+    let all_opened = store.list_cached_opened_files(None)?;
+    let active_overlaps = store.list_active_overlaps()?;
+    let pending_approvals = store.list_approvals(Some("pending"))?;
+
+    // Map worker clients per depot path (excluding reviewer workspaces)
+    let reviewer_clients: BTreeSet<String> = workspaces
+        .iter()
+        .filter(|w| w.role.eq_ignore_ascii_case("reviewer"))
+        .map(|w| w.p4client.to_ascii_lowercase())
+        .collect();
+
+    let mut worker_opens_by_depot: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for f in &all_opened {
+        if reviewer_clients.contains(&f.p4client.to_ascii_lowercase()) {
+            continue;
+        }
+        worker_opens_by_depot
+            .entry(f.depot_path.to_ascii_lowercase())
+            .or_default()
+            .insert(f.p4client.clone());
+    }
+
+    let mut tree_workspaces = Vec::with_capacity(workspaces.len());
+    for ws in &workspaces {
+        let ws_files: Vec<&CachedOpenedFile> = all_opened
+            .iter()
+            .filter(|f| f.p4client.eq_ignore_ascii_case(&ws.p4client))
+            .collect();
+        let ws_cls = store.list_changelists(Some(&ws.id))?;
+        let ws_sess = sessions.iter().find(|s| s.workspace_id == ws.id);
+        let is_reviewer = ws.role.eq_ignore_ascii_case("reviewer");
+
+        // Optionally collect +added / -deleted stats when live
+        let mut diff_stats: HashMap<String, (usize, usize)> = HashMap::new();
+        if !cached {
+            let p4 = P4Client::new(runner, scope_for_ws(ws));
+            let stat_paths: Vec<String> = ws_files
+                .iter()
+                .filter(|f| {
+                    !is_binary_filetype(&f.file_type)
+                        && f.have_rev.is_some()
+                        && !is_no_have_action(&f.action)
+                        && !is_delete_action(&f.action)
+                })
+                .map(|f| f.depot_path.clone())
+                .collect();
+            if !stat_paths.is_empty() {
+                if let Ok(map) = p4.diff_summary_stats(&stat_paths) {
+                    diff_stats = map;
+                }
+            }
+            // Local line count for newly added text files
+            for f in &ws_files {
+                if !is_binary_filetype(&f.file_type)
+                    && !is_delete_action(&f.action)
+                    && (is_no_have_action(&f.action) || f.have_rev.is_none())
+                {
+                    let rel = derive_rel_path(
+                        ws,
+                        &f.depot_path,
+                        f.client_file.as_deref(),
+                        f.local_path.as_deref(),
+                    );
+                    let disk_path = resolve_local_disk_path(ws, &rel, f.local_path.as_deref());
+                    if let Some(n) = count_local_text_lines(&disk_path) {
+                        diff_stats.insert(f.depot_path.clone(), (n, 0));
+                    }
+                }
+            }
+        }
+
+        // Group opened files by changelist key ("default" or numeric string)
+        let mut files_by_cl: BTreeMap<String, Vec<TreeFile>> = BTreeMap::new();
+        for f in &ws_files {
+            let rel_path = derive_rel_path(
+                ws,
+                &f.depot_path,
+                f.client_file.as_deref(),
+                f.local_path.as_deref(),
+            );
+            let client_file = f
+                .client_file
+                .clone()
+                .or_else(|| Some(format!("//{}/{}", ws.p4client, rel_path)));
+
+            let mut overlaps_set: BTreeSet<String> = BTreeSet::new();
+            if !is_reviewer {
+                if let Some(clients) = worker_opens_by_depot.get(&f.depot_path.to_ascii_lowercase())
+                {
+                    for c in clients {
+                        if !c.eq_ignore_ascii_case(&ws.p4client) {
+                            overlaps_set.insert(c.clone());
+                        }
+                    }
+                }
+                for ov in &active_overlaps {
+                    if ov.depot_path.eq_ignore_ascii_case(&f.depot_path) {
+                        if ov.primary_client.eq_ignore_ascii_case(&ws.p4client)
+                            && !ov.conflicting_client.eq_ignore_ascii_case(&ws.p4client)
+                        {
+                            overlaps_set.insert(ov.conflicting_client.clone());
+                        } else if ov.conflicting_client.eq_ignore_ascii_case(&ws.p4client)
+                            && !ov.primary_client.eq_ignore_ascii_case(&ws.p4client)
+                        {
+                            overlaps_set.insert(ov.primary_client.clone());
+                        }
+                    }
+                }
+            }
+
+            let stat = diff_stats.get(&f.depot_path).copied();
+            let tf = TreeFile {
+                depot_path: f.depot_path.clone(),
+                client_file,
+                local_path: f.local_path.clone(),
+                rel_path,
+                action: f.action.clone(),
+                file_type: f.file_type.clone(),
+                have_rev: f.have_rev,
+                head_rev: f.head_rev,
+                exclusive: f.exclusive,
+                our_lock: f.our_lock,
+                other_lock: f.other_lock,
+                unresolved: f.unresolved,
+                overlaps: overlaps_set.into_iter().collect(),
+                added: stat.map(|(a, _)| a),
+                deleted: stat.map(|(_, d)| d),
+            };
+            files_by_cl
+                .entry(f.cl_number.clone())
+                .or_default()
+                .push(tf);
+        }
+
+        for list in files_by_cl.values_mut() {
+            list.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        }
+
+        let mut changelists = Vec::new();
+        let mut seen_cl_keys: BTreeSet<String> = BTreeSet::new();
+
+        // Numbered pending CLs from SQLite (already sorted DESC)
+        for cl in &ws_cls {
+            let key = cl.cl_number.to_string();
+            seen_cl_keys.insert(key.clone());
+            let files = files_by_cl.remove(&key).unwrap_or_default();
+            changelists.push(TreeChangelist {
+                change: key,
+                cl_number: Some(cl.cl_number),
+                description: cl.description.clone(),
+                task_key: cl.task_key.clone(),
+                status: cl.status.clone(),
+                shelved: cl.shelved,
+                shelved_count: cl.shelved_count,
+                files,
+            });
+        }
+
+        // Any numeric CLs referenced by opened files but not yet in changelists table
+        let extra_numeric: Vec<(i64, String)> = files_by_cl
+            .keys()
+            .filter_map(|k| k.parse::<i64>().ok().map(|n| (n, k.clone())))
+            .collect();
+        for (cl_num, key) in extra_numeric {
+            if seen_cl_keys.insert(key.clone()) {
+                let files = files_by_cl.remove(&key).unwrap_or_default();
+                changelists.push(TreeChangelist {
+                    change: key,
+                    cl_number: Some(cl_num),
+                    description: String::new(),
+                    task_key: None,
+                    status: "pending".to_string(),
+                    shelved: false,
+                    shelved_count: 0,
+                    files,
+                });
+            }
+        }
+
+        // Default CL only if files are opened in default
+        if let Some(default_files) = files_by_cl.remove("default") {
+            if !default_files.is_empty() {
+                changelists.push(TreeChangelist {
+                    change: "default".to_string(),
+                    cl_number: None,
+                    description: "Default changelist".to_string(),
+                    task_key: None,
+                    status: "pending".to_string(),
+                    shelved: false,
+                    shelved_count: 0,
+                    files: default_files,
+                });
+            }
+        }
+
+        tree_workspaces.push(TreeWorkspace {
+            workspace_id: ws.id.clone(),
+            name: ws.name.clone(),
+            p4client: ws.p4client.clone(),
+            p4port: ws.p4port.clone(),
+            p4user: ws.p4user.clone(),
+            root_path: ws.root_path.clone(),
+            stream_or_depot: ws.stream_or_depot.clone(),
+            role: ws.role.clone(),
+            active_cl: ws_sess.and_then(|s| s.active_cl),
+            herdr_ref: ws_sess.and_then(|s| s.herdr_ref.clone()),
+            opened_total: ws_files.len(),
+            changelists,
+            error: poll_errors.remove(&ws.id),
+        });
+    }
+
+    Ok(TreeReport {
+        generated_at: Utc::now().to_rfc3339(),
+        cached,
+        workspaces: tree_workspaces,
+        active_overlaps,
+        pending_approvals,
+    })
+}
+
+pub fn cmd_tree(ctx: &AppContext, args: TreeArgs) -> Result<i32> {
+    let report = build_tree_report(&ctx.store, ctx.runner(), args.cached)?;
+
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(EXIT_OK);
+    }
+
+    if report.workspaces.is_empty() {
+        println!("No workspaces registered in px yet. Run `px init` inside a P4 client root.");
+        return Ok(EXIT_OK);
+    }
+
+    for ws in &report.workspaces {
+        let active = ws
+            .active_cl
+            .map(|c| format!(" CL#{c}"))
+            .unwrap_or_default();
+        println!(
+            "[{}] ({}, client={}, {}f{})",
+            ws.name, ws.role, ws.p4client, ws.opened_total, active
+        );
+        if let Some(ref err) = ws.error {
+            println!("  ! poll error: {err}");
+        }
+        if ws.changelists.is_empty() {
+            println!("  (clean)");
+            continue;
+        }
+        for cl in &ws.changelists {
+            let label = match cl.cl_number {
+                Some(n) => format!("CL #{n}"),
+                None => "default".to_string(),
+            };
+            let first_line = cl.description.lines().next().unwrap_or("");
+            let shelf = if cl.shelved {
+                format!(" [{} shelved]", cl.shelved_count.max(1))
+            } else {
+                String::new()
+            };
+            println!(
+                "  ├── {label}{shelf} ({} files) {}",
+                cl.files.len(),
+                first_line
+            );
+            for f in &cl.files {
+                let mut tags = Vec::new();
+                if f.exclusive {
+                    tags.push("+l".to_string());
+                }
+                if f.our_lock {
+                    tags.push("LOCKED".to_string());
+                }
+                if f.other_lock {
+                    tags.push("LOCKED(other)".to_string());
+                }
+                if !f.overlaps.is_empty() {
+                    tags.push(format!("OVERLAP({})", f.overlaps.join(",")));
+                }
+                if let (Some(a), Some(d)) = (f.added, f.deleted) {
+                    if a > 0 || d > 0 {
+                        tags.push(format!("+{a}/-{d}"));
+                    }
+                }
+                let tag_str = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", tags.join(" "))
+                };
+                println!(
+                    "  │   ├── {:11} {} ({}){}",
+                    f.action, f.rel_path, f.file_type, tag_str
+                );
+            }
+        }
+    }
+
+    if !report.active_overlaps.is_empty() {
+        println!(
+            "\n! {} active cross-workspace overlap / lock alert(s)",
+            report.active_overlaps.len()
+        );
+    }
+    if !report.pending_approvals.is_empty() {
+        println!(
+            "! {} pending policy gate approval(s) (run `px approvals`)",
+            report.pending_approvals.len()
+        );
+    }
+
+    Ok(EXIT_OK)
+}
+
+/// Extract the unified diff section for a single `depot_path` from `p4 describe -S -du <cl>`.
+/// Returns `(Option<header_filetype>, Vec<diff_lines_starting_at_hunk>)`.
+fn extract_shelved_depot_section(describe_out: &str, depot_path: &str) -> (Option<String>, Vec<String>) {
+    let lines: Vec<&str> = describe_out.lines().collect();
+    let mut in_target = false;
+    let mut header_type: Option<String> = None;
+    let mut section_lines: Vec<&str> = Vec::new();
+
+    for line in &lines {
+        if let Some(rest) = line.strip_prefix("==== ") {
+            if in_target {
+                break;
+            }
+            let body = rest.strip_suffix(" ====").unwrap_or(rest);
+            // Format: "//depot/Game/Path/File.cpp#1 (text)" or "//depot/Path#1 (binary+l)"
+            let (before_paren, ftype) = match body.rsplit_once(" (") {
+                Some((left, right)) => (left, Some(right.trim_end_matches(')').to_string())),
+                None => (body, None),
+            };
+            let depot_only = before_paren
+                .rsplit_once('#')
+                .map(|(d, _)| d)
+                .unwrap_or(before_paren)
+                .trim();
+            if depot_only.eq_ignore_ascii_case(depot_path) {
+                in_target = true;
+                header_type = ftype;
+            }
+            continue;
+        }
+        if in_target {
+            section_lines.push(*line);
+        }
+    }
+
+    let first_hunk = section_lines.iter().position(|l| l.starts_with("@@"));
+    let diff_lines = match first_hunk {
+        Some(idx) => section_lines[idx..].iter().map(|s| (*s).to_string()).collect(),
+        None => Vec::new(),
+    };
+    (header_type, diff_lines)
+}
+
+fn format_binary_note(
+    file_type: &str,
+    action: &str,
+    exclusive: bool,
+    our_lock: bool,
+    other_lock: bool,
+    have_rev: Option<i64>,
+    head_rev: Option<i64>,
+) -> String {
+    let lock_desc = if other_lock {
+        "locked by another user"
+    } else if our_lock {
+        "locked by you"
+    } else if exclusive {
+        "exclusive checkout (+l)"
+    } else {
+        "unlocked"
+    };
+    let have = have_rev
+        .map(|r| format!("#{r}"))
+        .unwrap_or_else(|| "#-".to_string());
+    let head = head_rev
+        .map(|r| format!("#{r}"))
+        .unwrap_or_else(|| "#-".to_string());
+    let ft = if file_type.is_empty() {
+        "binary"
+    } else {
+        file_type
+    };
+    format!("Binary file ({ft}) · {action} · {lock_desc} · have {have} · head {head}")
+}
+
+/// Core read-only per-file unified diff computation shared by `px file-diff` and `px snapshot-html`.
+pub fn compute_file_diff(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws: &WorkspaceRecord,
+    depot_path: &str,
+    shelved_cl: Option<i64>,
+    limit: usize,
+) -> Result<FileDiffResult> {
+    let p4 = P4Client::new(runner, scope_for_ws(ws));
+
+    // Resolve file metadata from local SQLite cache first, falling back to read-only `p4 fstat -Op` / `describe -S -s`
+    let cached = store
+        .list_cached_opened_files(Some(&ws.p4client))?
+        .into_iter()
+        .find(|f| f.depot_path.eq_ignore_ascii_case(depot_path));
+
+    let (
+        mut action,
+        mut file_type,
+        mut have_rev,
+        mut head_rev,
+        mut exclusive,
+        mut our_lock,
+        mut other_lock,
+        mut change,
+        mut local_path,
+        mut client_file,
+    ) = if let Some(ref c) = cached {
+        (
+            c.action.clone(),
+            c.file_type.clone(),
+            c.have_rev,
+            c.head_rev,
+            c.exclusive,
+            c.our_lock,
+            c.other_lock,
+            c.cl_number.clone(),
+            c.local_path.clone(),
+            c.client_file.clone(),
+        )
+    } else {
+        (
+            "edit".to_string(),
+            String::new(),
+            None,
+            None,
+            false,
+            false,
+            false,
+            "default".to_string(),
+            None,
+            None,
+        )
+    };
+
+    if cached.is_none() {
+        if let Ok(fstats) = p4.fstat_paths(&[depot_path.to_string()]) {
+            if let Some(f) = fstats
+                .into_iter()
+                .find(|x| x.depot_file.eq_ignore_ascii_case(depot_path))
+            {
+                action = f.action;
+                file_type = f.file_type;
+                have_rev = f.have_rev;
+                head_rev = f.head_rev;
+                exclusive = f.exclusive;
+                our_lock = f.our_lock;
+                other_lock = f.other_lock;
+                change = f.change;
+                local_path = f.local_path;
+                client_file = f.client_file;
+            }
+        } else if let Some(cl) = shelved_cl {
+            if let Ok(shelved) = p4.describe_shelved(&[cl]) {
+                if let Some(sf) = shelved
+                    .into_iter()
+                    .find(|x| x.depot_file.eq_ignore_ascii_case(depot_path))
+                {
+                    action = sf.action;
+                    file_type = sf.file_type;
+                    have_rev = sf.rev;
+                    exclusive = crate::p4::models::is_exclusive_type(&file_type);
+                    change = cl.to_string();
+                }
+            }
+        }
+    }
+
+    let rel_path = derive_rel_path(
+        ws,
+        depot_path,
+        client_file.as_deref(),
+        local_path.as_deref(),
+    );
+
+    let make_res = |is_binary: bool,
+                    raw_lines: Vec<String>,
+                    note: Option<String>,
+                    resolved_type: String|
+     -> FileDiffResult {
+        let mut added = 0usize;
+        let mut deleted = 0usize;
+        for l in &raw_lines {
+            if l.starts_with('+') {
+                added += 1;
+            } else if l.starts_with('-') {
+                deleted += 1;
+            }
+        }
+        let total = raw_lines.len();
+        let truncated = limit > 0 && total > limit;
+        let final_lines: Vec<String> = if truncated {
+            raw_lines
+                .into_iter()
+                .take(limit)
+                .map(|l| sanitize_diff_line(&l))
+                .collect()
+        } else {
+            raw_lines
+                .into_iter()
+                .map(|l| sanitize_diff_line(&l))
+                .collect()
+        };
+        let final_note = if truncated {
+            Some(format!("Showing first {limit} of {total} diff lines"))
+        } else {
+            note
+        };
+        FileDiffResult {
+            workspace_id: ws.id.clone(),
+            workspace_name: ws.name.clone(),
+            p4client: ws.p4client.clone(),
+            depot_path: depot_path.to_string(),
+            rel_path: rel_path.clone(),
+            change: shelved_cl
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| change.clone()),
+            action: action.clone(),
+            file_type: resolved_type,
+            have_rev,
+            head_rev,
+            exclusive,
+            our_lock,
+            other_lock,
+            is_binary,
+            added,
+            deleted,
+            truncated,
+            note: final_note,
+            lines: final_lines,
+        }
+    };
+
+    // Shelved diff mode (`p4 describe -S -du <cl>`)
+    if let Some(cl) = shelved_cl {
+        let desc_out = p4.describe_diff(cl, true)?;
+        let (hdr_type, section_lines) = extract_shelved_depot_section(&desc_out, depot_path);
+        let eff_type = hdr_type
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| file_type.clone());
+        let eff_exclusive = exclusive || crate::p4::models::is_exclusive_type(&eff_type);
+        if is_binary_filetype(&eff_type) {
+            let note = format_binary_note(
+                &eff_type,
+                &action,
+                eff_exclusive,
+                our_lock,
+                other_lock,
+                have_rev,
+                head_rev,
+            );
+            return Ok(make_res(true, Vec::new(), Some(note), eff_type));
+        }
+        if section_lines.is_empty() {
+            return Ok(make_res(
+                false,
+                Vec::new(),
+                Some(format!("No content changes in shelved CL #{cl}")),
+                eff_type,
+            ));
+        }
+        return Ok(make_res(false, section_lines, None, eff_type));
+    }
+
+    // Binary filetype check
+    if is_binary_filetype(&file_type) {
+        let note = format_binary_note(
+            &file_type,
+            &action,
+            exclusive,
+            our_lock,
+            other_lock,
+            have_rev,
+            head_rev,
+        );
+        return Ok(make_res(true, Vec::new(), Some(note), file_type));
+    }
+
+    // Delete / move/delete -> `p4 print -q <depot>#<have_rev>`
+    if is_delete_action(&action) {
+        let Some(rev) = have_rev else {
+            return Ok(make_res(
+                false,
+                Vec::new(),
+                Some(format!("{action} · no have revision to show")),
+                file_type,
+            ));
+        };
+        let printed = p4.print_file(&format!("{depot_path}#{rev}"))?;
+        if printed.as_bytes().contains(&0u8) {
+            return Ok(make_res(
+                true,
+                Vec::new(),
+                Some(format_binary_note(
+                    &file_type, &action, exclusive, our_lock, other_lock, have_rev, head_rev,
+                )),
+                file_type,
+            ));
+        }
+        let body = split_text_lines(&printed);
+        if body.is_empty() {
+            return Ok(make_res(
+                false,
+                Vec::new(),
+                Some("Deleted empty file (0 lines)".to_string()),
+                file_type,
+            ));
+        }
+        let mut lines = Vec::with_capacity(body.len() + 1);
+        lines.push(format!("@@ -1,{} +0,0 @@", body.len()));
+        for l in body {
+            lines.push(format!("-{l}"));
+        }
+        return Ok(make_res(false, lines, None, file_type));
+    }
+
+    // Add / branch / import (or no have revision) -> read local file from disk (UTF-8 up to 1 MiB)
+    if is_no_have_action(&action) || have_rev.is_none() {
+        let disk_path = resolve_local_disk_path(ws, &rel_path, local_path.as_deref());
+        let meta = match fs::metadata(&disk_path) {
+            Ok(m) if m.is_file() => m,
+            _ => {
+                return Ok(make_res(
+                    false,
+                    Vec::new(),
+                    Some(format!(
+                        "Cannot preview local file (missing or unreadable: {})",
+                        rel_path
+                    )),
+                    file_type,
+                ));
+            }
+        };
+        if meta.len() > MAX_LOCAL_PREVIEW_BYTES {
+            return Ok(make_res(
+                false,
+                Vec::new(),
+                Some(format!(
+                    "File exceeds 1 MiB preview limit ({} bytes)",
+                    meta.len()
+                )),
+                file_type,
+            ));
+        }
+        let bytes = fs::read(&disk_path)?;
+        if bytes.contains(&0u8) {
+            return Ok(make_res(
+                true,
+                Vec::new(),
+                Some(format!(
+                    "Binary or UTF-16 file ({}) · contains NUL bytes",
+                    if file_type.is_empty() { "binary" } else { &file_type }
+                )),
+                file_type,
+            ));
+        }
+        let text = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                return Ok(make_res(
+                    true,
+                    Vec::new(),
+                    Some("Non-UTF-8 binary file".to_string()),
+                    file_type,
+                ));
+            }
+        };
+        let body = split_text_lines(&text);
+        if body.is_empty() {
+            return Ok(make_res(
+                false,
+                Vec::new(),
+                Some("Empty new file (0 bytes)".to_string()),
+                file_type,
+            ));
+        }
+        let mut lines = Vec::with_capacity(body.len() + 1);
+        lines.push(format!("@@ -0,0 +1,{} @@", body.len()));
+        for l in body {
+            lines.push(format!("+{l}"));
+        }
+        return Ok(make_res(false, lines, None, file_type));
+    }
+
+    // Edit / integrate / move/add -> `p4 diff -du <depot>`
+    let diff_out = p4.diff_files(&[depot_path.to_string()])?;
+    let all_lines: Vec<&str> = diff_out
+        .trim_end_matches(|c| c == '\n' || c == '\r')
+        .lines()
+        .collect();
+    let first_hunk = all_lines.iter().position(|l| l.starts_with("@@"));
+    match first_hunk {
+        None => Ok(make_res(
+            false,
+            Vec::new(),
+            Some("No content changes against have revision".to_string()),
+            file_type,
+        )),
+        Some(idx) => {
+            let lines: Vec<String> = all_lines[idx..].iter().map(|s| (*s).to_string()).collect();
+            Ok(make_res(false, lines, None, file_type))
+        }
+    }
+}
+
+pub fn cmd_file_diff(ctx: &AppContext, args: FileDiffArgs) -> Result<i32> {
+    let ws = ctx.resolve_workspace()?;
+    let result = compute_file_diff(
+        &ctx.store,
+        ctx.runner(),
+        &ws,
+        &args.depot,
+        args.shelved,
+        args.limit,
+    )?;
+
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(EXIT_OK);
+    }
+
+    println!(
+        "{} · {} (CL {}) · {} [{}] +{} -{}",
+        result.p4client,
+        result.depot_path,
+        result.change,
+        result.action,
+        if result.file_type.is_empty() {
+            "?"
+        } else {
+            &result.file_type
+        },
+        result.added,
+        result.deleted
+    );
+    if result.lines.is_empty() {
+        if let Some(ref note) = result.note {
+            println!("  {note}");
+        }
+    } else {
+        for line in &result.lines {
+            println!("{line}");
+        }
+        if let Some(ref note) = result.note {
+            println!("  [{note}]");
+        }
+    }
+    Ok(EXIT_OK)
+}

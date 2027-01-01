@@ -1,9 +1,13 @@
+use crate::cli::inspect::{compute_file_diff, derive_rel_path, is_binary_filetype};
 use crate::cli::{AppContext, EXIT_OK};
-use crate::p4::P4Client;
-use crate::ui::{collect_dashboard_snapshot, format_prompt_segment, render_dashboard_html};
+use crate::ui::{
+    collect_dashboard_snapshot, dashboard_diff_key, format_prompt_segment,
+    render_dashboard_html_interactive, DashboardFileDiff,
+};
 use crate::watcher::run_watch_once;
 use anyhow::Result;
 use clap::Args;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::thread;
@@ -162,29 +166,123 @@ pub fn cmd_snapshot_html(ctx: &AppContext, args: SnapshotHtmlArgs) -> Result<i32
     }
     let snap = collect_dashboard_snapshot(&ctx.store)?;
 
-    let mut diff_title = None;
-    let mut diff_text = None;
-    if let Some(cl) = args.diff_cl {
-        if let Some(cl_rec) = snap.changelists.iter().find(|c| c.cl_number == cl) {
-            if let Some(ws) = snap.workspaces.iter().find(|w| w.id == cl_rec.workspace_id) {
-                let p4 = P4Client::new(ctx.runner(), ctx.scope_for(ws));
-                let files: Vec<String> = snap
-                    .opened_files
-                    .iter()
-                    .filter(|f| f.p4client == ws.p4client && f.cl_number == cl.to_string())
-                    .map(|f| f.depot_path.clone())
-                    .collect();
-                if let Ok(d) = p4.diff_files(&files) {
-                    if !d.trim().is_empty() {
-                        diff_title = Some(format!("CL #{cl} · {} ({})", ws.p4client, cl_rec.description));
-                        diff_text = Some(d);
+    let mut file_diffs: Vec<DashboardFileDiff> = Vec::new();
+    for ws in &snap.workspaces {
+        let is_reviewer = ws.role.eq_ignore_ascii_case("reviewer");
+        let ws_files: Vec<_> = snap
+            .opened_files
+            .iter()
+            .filter(|f| f.p4client.eq_ignore_ascii_case(&ws.p4client))
+            .collect();
+
+        for f in ws_files {
+            let cl_description = snap
+                .changelists
+                .iter()
+                .find(|c| c.workspace_id == ws.id && c.cl_number.to_string() == f.cl_number)
+                .map(|c| c.description.clone())
+                .unwrap_or_default();
+
+            let mut overlaps_set: BTreeSet<String> = BTreeSet::new();
+            if !is_reviewer {
+                for ov in &snap.active_overlaps {
+                    if ov.depot_path.eq_ignore_ascii_case(&f.depot_path) {
+                        if ov.primary_client.eq_ignore_ascii_case(&ws.p4client)
+                            && !ov.conflicting_client.eq_ignore_ascii_case(&ws.p4client)
+                        {
+                            overlaps_set.insert(ov.conflicting_client.clone());
+                        } else if ov.conflicting_client.eq_ignore_ascii_case(&ws.p4client)
+                            && !ov.primary_client.eq_ignore_ascii_case(&ws.p4client)
+                        {
+                            overlaps_set.insert(ov.primary_client.clone());
+                        }
                     }
+                }
+            }
+            let overlaps: Vec<String> = overlaps_set.into_iter().collect();
+
+            let key = dashboard_diff_key(&ws.id, &f.depot_path);
+            match compute_file_diff(&ctx.store, ctx.runner(), ws, &f.depot_path, None, 1500) {
+                Ok(res) => {
+                    file_diffs.push(DashboardFileDiff {
+                        key,
+                        workspace_id: ws.id.clone(),
+                        workspace_name: ws.name.clone(),
+                        p4client: ws.p4client.clone(),
+                        role: ws.role.clone(),
+                        cl: f.cl_number.clone(),
+                        cl_description,
+                        depot_path: res.depot_path,
+                        rel_path: res.rel_path,
+                        action: res.action,
+                        file_type: res.file_type,
+                        have_rev: res.have_rev,
+                        head_rev: res.head_rev,
+                        exclusive: res.exclusive,
+                        our_lock: res.our_lock,
+                        other_lock: res.other_lock,
+                        overlaps,
+                        is_binary: res.is_binary,
+                        added: res.added,
+                        deleted: res.deleted,
+                        truncated: res.truncated,
+                        note: res.note,
+                        lines: res.lines,
+                    });
+                }
+                Err(err) => {
+                    let rel_path = derive_rel_path(
+                        ws,
+                        &f.depot_path,
+                        f.client_file.as_deref(),
+                        f.local_path.as_deref(),
+                    );
+                    file_diffs.push(DashboardFileDiff {
+                        key,
+                        workspace_id: ws.id.clone(),
+                        workspace_name: ws.name.clone(),
+                        p4client: ws.p4client.clone(),
+                        role: ws.role.clone(),
+                        cl: f.cl_number.clone(),
+                        cl_description,
+                        depot_path: f.depot_path.clone(),
+                        rel_path,
+                        action: f.action.clone(),
+                        file_type: f.file_type.clone(),
+                        have_rev: f.have_rev,
+                        head_rev: f.head_rev,
+                        exclusive: f.exclusive,
+                        our_lock: f.our_lock,
+                        other_lock: f.other_lock,
+                        overlaps,
+                        is_binary: is_binary_filetype(&f.file_type),
+                        added: 0,
+                        deleted: 0,
+                        truncated: false,
+                        note: Some(format!("Unable to load diff: {err}")),
+                        lines: Vec::new(),
+                    });
                 }
             }
         }
     }
 
-    let html = render_dashboard_html(&snap, diff_title.as_deref(), diff_text.as_deref());
+    let initial_key = args.diff_cl.and_then(|cl| {
+        let cl_s = cl.to_string();
+        file_diffs
+            .iter()
+            .find(|d| d.cl == cl_s && !d.lines.is_empty())
+            .or_else(|| file_diffs.iter().find(|d| d.cl == cl_s))
+            .map(|d| d.key.clone())
+    });
+
+    let html = render_dashboard_html_interactive(
+        &snap,
+        &file_diffs,
+        initial_key.as_deref(),
+        None,
+        None,
+    );
     if let Some(parent) = args.out.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -199,11 +297,18 @@ pub fn cmd_snapshot_html(ctx: &AppContext, args: SnapshotHtmlArgs) -> Result<i32
                 "html_path": args.out,
                 "workspaces": snap.workspaces.len(),
                 "changelists": snap.changelists.len(),
+                "opened_files": snap.opened_files.len(),
+                "diffs_collected": file_diffs.len(),
                 "overlaps": snap.active_overlaps.len(),
             }))?
         );
     } else {
-        println!("Wrote live HTML dashboard snapshot to {}", args.out.display());
+        println!(
+            "Wrote live interactive HTML dashboard snapshot to {} ({} file diffs across {} workspaces)",
+            args.out.display(),
+            file_diffs.len(),
+            snap.workspaces.len()
+        );
     }
 
     Ok(EXIT_OK)
