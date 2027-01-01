@@ -76,6 +76,7 @@ function emptyDiff(loading = false) {
     hunkIndices: [],
     hunkCursor: -1,
     note: null,
+    error: false,
     added: 0,
     deleted: 0,
     isBinary: false,
@@ -309,7 +310,7 @@ export class Panel {
           const still = this.selKey && this.fileBy.get(this.selKey);
           if (this.selKey && !still) {
             this.select(null);
-          } else if (still && (force || (!this.diff.rows.length && !this.diff.note))) {
+          } else if (still && (force || this.diff.error || (!this.diff.rows.length && !this.diff.note))) {
             this.loadDiff(cx);
           }
           if (!this.selKey && !this.picked) {
@@ -319,6 +320,8 @@ export class Panel {
               this.loadDiff(cx);
             }
           }
+        } else if (this.selKey && this.fileBy.get(this.selKey) && (force || this.diff.error)) {
+          this.loadDiff(cx);
         }
       } catch (e) {
         const msg = PX.explain(e?.message ?? e);
@@ -541,6 +544,7 @@ export class Panel {
           hunkIndices: built.hunkIndices,
           hunkCursor: built.hunkIndices.length > 0 ? 0 : -1,
           note: res.note ?? null,
+          error: false,
           added: res.added ?? built.added ?? 0,
           deleted: res.deleted ?? built.deleted ?? 0,
           isBinary: Boolean(res.is_binary),
@@ -551,6 +555,7 @@ export class Panel {
       } catch (e) {
         diff = {
           ...emptyDiff(false),
+          error: true,
           note: `Cannot load diff: ${PX.explain(e?.message ?? e)}`,
         };
       }
@@ -1041,11 +1046,12 @@ export class Panel {
     if (f.unresolved) flags.push("Needs resolve");
     if ((f.overlaps?.length ?? 0) > 0) flags.push(`Overlaps: ${f.overlaps.join(", ")}`);
 
+    const isDiffErr = Boolean(this.diff.error || this.diff.note?.startsWith("Cannot load"));
     const headline = this.diff.isBinary
       ? "Binary file — text diff unavailable"
       : (this.diff.note || "No content changes against have revision");
-    const statusIcon = this.diff.isBinary ? "lock" : (this.diff.note?.startsWith("Cannot load") ? "alert" : "perforce");
-    const statusColor = this.diff.note?.startsWith("Cannot load") ? t.ansi1 : t.dim;
+    const statusIcon = this.diff.isBinary ? "lock" : (isDiffErr ? "alert" : "perforce");
+    const statusColor = isDiffErr ? t.ansi1 : t.dim;
 
     return v_flex().p(12).gap(8)
       .child(h_flex().gap(6).items_center()

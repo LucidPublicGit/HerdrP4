@@ -116,6 +116,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\cleanup_demo.ps1
 ├── scripts/          # One-command px + Herdr mod installers (.ps1 / .sh)
 ├── shims/            # Windows (.ps1/.cmd) & POSIX PATH shims + PreToolUse hook templates
 ├── skills/           # Agent skill (`skills/p4-herdr/SKILL.md`)
+├── pi-extension/     # Pi auto-checkout & lock-guard extension (`p4-herdr.ts`)
 ├── demo/             # One-command local Helix Core 2026.2 multi-workspace demo scripts
 └── tests/            # Offline Rust & Node JS unit/integration test suites + fixtures
 ```

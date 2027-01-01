@@ -6,6 +6,7 @@ import { spaces, panes, theme, settings, window, shared, setShared, props } from
 import * as PX from "./px.js";
 
 const REFRESH_MS = 15000;
+const ERROR_RETRY_MS = 4000;
 const LIMIT = 5000;
 const MODE_KEY = "px-sidecar-diff-mode";
 const CVD_KEY = "px-sidecar-cvd";
@@ -85,7 +86,8 @@ export class DiffPane {
     this.scroll = VirtualListScrollHandle.new();
 
     cx.timer.every(1200, (cx) => {
-      if (this.key && this.shown() && Date.now() - this.last >= REFRESH_MS) {
+      const interval = this.error ? ERROR_RETRY_MS : REFRESH_MS;
+      if (this.key && this.shown() && !this.refreshing && Date.now() - this.last >= interval) {
         this.load(cx);
       }
     });

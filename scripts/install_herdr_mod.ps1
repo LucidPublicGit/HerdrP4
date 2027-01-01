@@ -46,6 +46,12 @@ if (Test-Path $PxBuilt) {
     Copy-Item -Force $PxBuilt $PxDest
     Write-Host "==> Installed px.exe -> $PxDest"
 
+    $cargoPx = Join-Path $env:USERPROFILE ".cargo\bin\px.exe"
+    if (Test-Path $cargoPx) {
+        Copy-Item -Force $PxBuilt $cargoPx
+        Write-Host "    Also updated $cargoPx"
+    }
+
     if (-not $SkipPath) {
         $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
         $parts = @()

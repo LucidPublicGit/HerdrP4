@@ -86,6 +86,11 @@ impl P4Runner for SystemP4Runner {
         if let Some(ref cwd) = scope.cwd {
             if cwd.exists() {
                 cmd.current_dir(cwd);
+                // Forward ticket/trust/charset settings from workspace `.p4config` directly so
+                // `px` works even when `P4CONFIG` is unset in the shell or registry.
+                for (k, v) in p4config_env_overrides(cwd) {
+                    cmd.env(k, v);
+                }
             }
         }
 
@@ -592,4 +597,56 @@ pub fn classify_p4_command(args: &[String]) -> (String, CommandTier) {
     };
 
     (subcmd, tier)
+}
+
+/// Extract non-scope Perforce settings (like `P4TICKETS` and `P4TRUST`) from the workspace's
+/// `.p4config` so `p4` subprocesses authenticate reliably even when `P4CONFIG` is unset.
+pub(crate) fn p4config_env_overrides(cwd: &Path) -> Vec<(&'static str, String)> {
+    const FORWARDED_KEYS: &[&str] = &[
+        "P4TICKETS",
+        "P4TRUST",
+        "P4CHARSET",
+        "P4IGNORE",
+        "P4ENVIRO",
+    ];
+    let Some(cfg) = crate::config::discover_p4config(cwd) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &key in FORWARDED_KEYS {
+        if let Some(val) = cfg.values.get(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                out.push((key, trimmed.to_string()));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod p4config_env_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn extracts_p4tickets_and_trust_from_p4config() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("Game").join("Source");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            dir.path().join(".p4config"),
+            "P4PORT=127.0.0.1:16667\nP4USER=alex\nP4CLIENT=ws\nP4TICKETS=/tmp/p4tickets\nP4TRUST=/tmp/p4trust\n",
+        )
+        .unwrap();
+
+        let overrides = p4config_env_overrides(&nested);
+        assert_eq!(
+            overrides,
+            vec![
+                ("P4TICKETS", "/tmp/p4tickets".to_string()),
+                ("P4TRUST", "/tmp/p4trust".to_string()),
+            ]
+        );
+    }
 }
