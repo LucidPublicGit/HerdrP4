@@ -39,6 +39,12 @@ Following the exact zero-fork layout-cloning workflow pioneered by `wkruan/herdr
 
 ## Install / Hot-Reload
 
+**Fastest (One-Command Installer)** — builds `px`, installs it onto `PATH`, copies all JS modules + `mod.json` + all 18 `*.svg` icons cleanly into Herdr's mods folder (no symlinks), and runs `herdr-app check`:
+- **Windows (PowerShell)**: `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_herdr_mod.ps1`
+- **macOS / Linux**: `./scripts/install_herdr_mod.sh`
+
+**Manual Steps (or first-time Herdr layout wiring)**:
+
 1. Copy the entire `herdr-mod/mods/perforce-sidecar` directory — including `main.js`, `panel.js`, `diff.js`, `px.js`, `diff-engine.js`, `mod.json`, and all `*.svg` icons — into:
    - macOS/Linux: `~/.config/herdr-app/mods/perforce-sidecar`
    - Windows: `%APPDATA%\herdr-app\mods\perforce-sidecar`

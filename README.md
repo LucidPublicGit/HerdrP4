@@ -4,6 +4,51 @@ An isolated, Windows-first (cross-platform Rust single-binary) Perforce sidecar 
 
 Designed for parallel coding agents (Claude Code, Codex, Pi, OpenCode) operating across multiple synchronized Perforce client workspaces inside Herdr panes.
 
+## Quick Start
+
+### 1. Try the Live Demo in One Command (No Real Helix Server Needed)
+Spins up a local Helix Core 2026.2 server with 4 workspaces, real pending CLs, cross-workspace overlaps, a `+l` binary lock, policy gates, updates the Herdr GPUI sidecar mod, and opens the interactive HTML Companion Workbench in your browser:
+
+**Windows (PowerShell)**
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\open_demo.ps1
+```
+*(Already running? Add `-RefreshOnly` for an instant refresh. Clean up with `.\demo\cleanup_demo.ps1`.)*
+
+**macOS / Linux (Bash)**
+```sh
+./demo/open_demo.sh
+```
+*(Already running? Pass `--refresh-only`. Clean up with `./demo/cleanup_demo.sh`.)*
+
+### 2. Use HerdrP4 on Your Real Perforce Workspaces (3 Steps)
+
+1. **Install `px` + the Herdr App GPUI Sidecar Mod** (builds `px`, adds it to `PATH`, and copies all mod JS + SVG assets into Herdr's mods folder):
+   - Windows: `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_herdr_mod.ps1`
+   - macOS/Linux: `./scripts/install_herdr_mod.sh`
+   - First-time Herdr App users: wire the `perforce-sidecar` tab once using [herdr-mod/RECIPE.md](herdr-mod/RECIPE.md) (subsequent updates hot-reload automatically).
+
+2. **Register each Perforce client root once** (inside each client folder):
+   ```sh
+   px init --name agent-combat --role worker
+   px init --name review-lead --role reviewer   # optional clean reviewer workspace
+   px env --verify-server                       # sanity-check .p4config & Helix connectivity
+   ```
+
+3. **Day-to-day workflow (inside Herdr or any terminal)**:
+   - Open **P4 Sidecar** in Herdr's right sidebar to browse `Workspace -> Pending CL -> File`, inspect paired word-level / syntax-highlighted diffs inline, or press **`Enter`** for the wide **`Unified | Split`** diff pane (`c` toggles CVD-safe Blue/Orange palette, `[`/`]` jumps hunks, `f` cycles `All`/`Alerts`/`Workers`/`Reviewers`).
+   - Or open the standalone Master-Detail HTML Workbench anytime:
+     ```sh
+     px snapshot-html --refresh -o dashboard.html
+     ```
+   - Core CLI guardrails for coding agents:
+     ```sh
+     px claim-cl --task feat-dash --description "Add dash ability"   # idempotent numbered CL
+     px check-locks //depot/Game/Source/Weapons/Weapon.cpp           # exit 3 on +l / overlap
+     px shelve-handoff --cl 101 --reviewer ws-review-lead --execute  # non-destructive review handoff
+     px approvals && px approve <id>                                 # human-in-the-loop submit/sync gate
+     ```
+
 ## Key Capabilities
 - **Zero-Fork Herdr Integration:** Reads Herdr runtime environment (`HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, `HC_SESSION`), optionally probes `hc ls --json`, and ships a companion read-only GPUI Herdr mod (`herdr-mod/mods/perforce-sidecar/`) extending the layout-clone pattern from [`wkruan/herdr-app-perforce`](https://github.com/wkruan/herdr-app-perforce).
 - **Workspace & Env Guard (`px init`, `px env`):** Registers workspaces in embedded SQLite, verifies `cwd` against `clientRoot` (Windows case-insensitive & POSIX-aware), flags `.p4config` / `P4CLIENT` drift fast (exit `2`), and probes Helix Core 2026.1+ P4 MCP Server compatibility.
@@ -34,18 +79,21 @@ Requires `p4` and `p4d` in `.tools/perforce/` (or `PX_P4_BIN` / `PX_P4D_BIN`):
 
 ### Windows (PowerShell)
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\setup_demo.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\run_demo.ps1
-# Open the live HTML dashboard:
-Start-Process .\.demo-runtime\dashboard.html
+# One-command build + mod sync + live demo + open HTML workbench:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\open_demo.ps1
+
+# Fast-refresh an already-running demo:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\open_demo.ps1 -RefreshOnly
+
 # Clean up when finished:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\cleanup_demo.ps1
 ```
 
 ### macOS / Linux (Bash)
 ```sh
-./demo/setup_demo.sh
-./demo/run_demo.sh
+# One-command build + mod sync + live demo + open HTML workbench:
+./demo/open_demo.sh
+
 # Clean up when finished:
 ./demo/cleanup_demo.sh
 ```
@@ -63,12 +111,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\cleanup_demo.ps1
 │   ├── p4/           # ztag / -Mj parser, MCP 2026.1+ probe, runner trait, command tiers
 │   ├── store/        # SQLite bindings, overlap queries, approval queue, hash-chained audit
 │   ├── watcher/      # throttled workspace polling & Herdr `hc` terminal probe
-│   └── ui/           # prompt emitter, P4V/IDE diff launcher, live HTML dashboard generator
+│   └── ui/           # prompt emitter, P4V/IDE diff launcher, Master-Detail HTML workbench
 ├── herdr-mod/        # Zero-fork Herdr App GPUI mod + RECIPE.md
+├── scripts/          # One-command px + Herdr mod installers (.ps1 / .sh)
 ├── shims/            # Windows (.ps1/.cmd) & POSIX PATH shims + PreToolUse hook templates
 ├── skills/           # Agent skill (`skills/p4-herdr/SKILL.md`)
-├── demo/             # Real local Helix Core 2026.2 multi-workspace demo scripts
-└── tests/            # Offline unit/integration tests + `-ztag` / `-Mj` fixtures
+├── demo/             # One-command local Helix Core 2026.2 multi-workspace demo scripts
+└── tests/            # Offline Rust & Node JS unit/integration test suites + fixtures
 ```
 
 ## Credits, References & Attribution
