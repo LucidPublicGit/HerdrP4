@@ -621,20 +621,25 @@ export function mergeSpans(syntaxSpans, diffSpans) {
   return out;
 }
 
-function wordDiffSimilarity(oldText, newText, oldSpans) {
-  let oldNonWs = 0;
-  for (let i = 0; i < oldText.length; i++) if (oldText[i] !== " " && oldText[i] !== "\t") oldNonWs++;
-  let newNonWs = 0;
-  for (let i = 0; i < newText.length; i++) if (newText[i] !== " " && newText[i] !== "\t") newNonWs++;
-  const denom = Math.max(oldNonWs, newNonWs);
+function countNonWs(str) {
+  let n = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    if (ch !== 32 && ch !== 9) n++;
+  }
+  return n;
+}
+
+function wordDiffSimilarity(oldText, newText, oldSpans, oldNonWs, newNonWs) {
+  const oCount = oldNonWs ?? countNonWs(oldText);
+  const nCount = newNonWs ?? countNonWs(newText);
+  const denom = Math.max(oCount, nCount);
   if (denom === 0) return 0;
 
   let unchangedNonWs = 0;
   for (const sp of oldSpans) {
     if (sp.changed) continue;
-    for (let i = 0; i < sp.text.length; i++) {
-      if (sp.text[i] !== " " && sp.text[i] !== "\t") unchangedNonWs++;
-    }
+    unchangedNonWs += countNonWs(sp.text);
   }
   return unchangedNonWs / denom;
 }
@@ -706,8 +711,17 @@ export function buildUnifiedRows(lines, filePath = "") {
       for (let k = 0; k < pairCount; k++) {
         const dRow = rows[dStart + k];
         const aRow = rows[aStart + k];
+        const dNonWs = countNonWs(dRow.text);
+        const aNonWs = countNonWs(aRow.text);
+        const maxNonWs = Math.max(dNonWs, aNonWs);
+        const minNonWs = Math.min(dNonWs, aNonWs);
+        if (maxNonWs === 0 || minNonWs / maxNonWs < PAIR_MIN_SIMILARITY) {
+          dRow.segments = plainSegments(dRow.text, lang);
+          aRow.segments = plainSegments(aRow.text, lang);
+          continue;
+        }
         const wd = computeWordDiff(dRow.text, aRow.text);
-        const sim = wordDiffSimilarity(dRow.text, aRow.text, wd.oldSpans);
+        const sim = wordDiffSimilarity(dRow.text, aRow.text, wd.oldSpans, dNonWs, aNonWs);
         if (sim >= PAIR_MIN_SIMILARITY) {
           dRow.segments = mergeSpans(tokenizeCode(dRow.text, lang), wd.oldSpans);
           aRow.segments = mergeSpans(tokenizeCode(aRow.text, lang), wd.newSpans);
@@ -734,9 +748,8 @@ export function buildUnifiedRows(lines, filePath = "") {
   return { rows, hunkIndices, hunkCount, added, deleted };
 }
 
-export function buildSplitRows(lines, filePath = "") {
-  const unified = buildUnifiedRows(lines, filePath);
-  const src = unified.rows;
+export function buildSplitRowsFromUnified(unified) {
+  const src = unified?.rows ?? [];
   const rows = [];
   const hunkIndices = [];
 
@@ -802,9 +815,13 @@ export function buildSplitRows(lines, filePath = "") {
     rows,
     hunkIndices,
     hunkCount: hunkIndices.length,
-    added: unified.added,
-    deleted: unified.deleted,
+    added: unified?.added ?? 0,
+    deleted: unified?.deleted ?? 0,
   };
+}
+
+export function buildSplitRows(lines, filePath = "") {
+  return buildSplitRowsFromUnified(buildUnifiedRows(lines, filePath));
 }
 
 export function diffWidth(rows, gutter = 120) {

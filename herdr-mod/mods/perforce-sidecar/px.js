@@ -6,6 +6,7 @@ import { exec, spaces, panes, focused } from "herdr";
 import {
   buildUnifiedRows,
   buildSplitRows,
+  buildSplitRowsFromUnified,
   diffWidth,
   splitDiffWidth,
   palette,
@@ -15,6 +16,7 @@ import {
 export {
   buildUnifiedRows,
   buildSplitRows,
+  buildSplitRowsFromUnified,
   diffWidth,
   splitDiffWidth,
   palette,
@@ -22,6 +24,7 @@ export {
 
 export const MOD = "perforce-sidecar";
 export const SELECTION = "perforce-sidecar.selection";
+export const DIFF_CACHE = "perforce-sidecar.diff-cache";
 export const icon = (name) => `mods/${MOD}/${name}.svg`;
 
 const BINARY = /binary|apple|resource/i;
@@ -152,6 +155,8 @@ export async function fetchRecent(target, opts = {}) {
     ...(opts.workspace ? ["--workspace", String(opts.workspace)] : []),
     ...(opts.window ? ["--window", String(opts.window)] : []),
     ...(opts.turnId != null ? ["--turn-id", String(opts.turnId)] : []),
+    ...(opts.includeDiffs ? ["--include-diffs"] : []),
+    ...(opts.diffLimit != null ? ["--diff-limit", String(opts.diffLimit)] : []),
     "--json",
   ];
   const r = await exec("px", args, execOpts(target));

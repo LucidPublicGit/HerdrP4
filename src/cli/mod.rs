@@ -173,7 +173,20 @@ impl AppContext {
 pub fn run() -> Result<i32> {
     let cli = Cli::parse();
     let config = load_config(cli.config.as_deref())?;
-    let policy = load_policy(cli.policy.as_deref())?;
+    let needs_policy = !matches!(
+        cli.command,
+        Commands::Tree(_)
+            | Commands::FileDiff(_)
+            | Commands::Recent(_)
+            | Commands::Checkpoint(_)
+            | Commands::RecordEdit(_)
+            | Commands::Prompt(_)
+    );
+    let policy = if needs_policy {
+        load_policy(cli.policy.as_deref())?
+    } else {
+        PolicyConfig::default()
+    };
     let db_path = resolve_db_path(cli.db.as_deref(), &config);
     let store = Store::open(&db_path)?;
     let cwd = std::env::current_dir()?;

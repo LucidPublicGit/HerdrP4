@@ -21,6 +21,8 @@ const CL_ROW = 28;
 const FILE_ROW = 26;
 const RECENT_FILE_ROW = 26;
 const PREFS = "perforce-sidecar.prefs";
+const DIFF_CACHE = PX.DIFF_CACHE ?? "perforce-sidecar.diff-cache";
+const DIFF_CACHE_MAX = 12;
 const ACTION_ERROR = "perforce-sidecar.action-error";
 const LAST_CHECKPOINT = "perforce-sidecar.last-checkpoint";
 const NAV_STATE = "perforce-sidecar.nav";
@@ -208,6 +210,70 @@ function emptyDiff(loading = false) {
     width: 300,
     loading,
   };
+}
+
+function makeDiffCacheKey(host, workspaceId, depot, rel, shelvedCl, basisArg) {
+  const b = basisArg
+    ? (basisArg.sinceTurn != null
+      ? `turn:${basisArg.sinceTurn}`
+      : basisArg.sinceMs != null
+        ? `ms:${basisArg.sinceMs}`
+        : `rel:${basisArg.relPath ?? ""}`)
+    : "p4_have";
+  return `${host ?? ""}|${workspaceId ?? ""}|${depot ?? ""}|${rel ?? ""}|${shelvedCl ?? ""}|${b}`;
+}
+
+function publishDiffCache(key, res, limit) {
+  if (!key || !res) return;
+  const prev = shared(DIFF_CACHE);
+  const entries = prev && typeof prev === "object" && prev.entries && typeof prev.entries === "object"
+    ? { ...prev.entries }
+    : {};
+  entries[key] = { res, limit: Number(limit) || 1500, at: Date.now() };
+  const keys = Object.keys(entries);
+  if (keys.length > DIFF_CACHE_MAX) {
+    keys.sort((a, b) => (entries[a]?.at ?? 0) - (entries[b]?.at ?? 0));
+    for (const oldKey of keys.slice(0, keys.length - DIFF_CACHE_MAX)) {
+      delete entries[oldKey];
+    }
+  }
+  setShared(DIFF_CACHE, { entries });
+}
+
+function inlineDiffToFileDiffResult(entry, inlineDiff) {
+  if (!entry || !inlineDiff || !Array.isArray(inlineDiff.lines)) return null;
+  const { ws, cl, f, rf } = entry;
+  return {
+    workspace_id: ws.workspace_id,
+    workspace_name: ws.name,
+    p4client: ws.p4client || rf?.p4client || "",
+    depot_path: f.depot_path ?? rf?.depot_path ?? "",
+    rel_path: f.rel_path ?? rf?.rel_path ?? "",
+    change: f.is_opened === false ? "" : (cl?.change ?? rf?.cl ?? ""),
+    action: f.action ?? rf?.action ?? "edit",
+    file_type: f.file_type ?? rf?.file_type ?? "",
+    have_rev: f.have_rev ?? null,
+    head_rev: f.head_rev ?? null,
+    exclusive: Boolean(f.exclusive),
+    our_lock: Boolean(f.our_lock),
+    other_lock: Boolean(f.other_lock),
+    is_binary: Boolean(f.is_binary || rf?.is_binary),
+    added: rf?.added ?? f.added ?? 0,
+    deleted: rf?.deleted ?? f.deleted ?? 0,
+    truncated: Boolean(inlineDiff.truncated),
+    note: inlineDiff.note ?? null,
+    lines: inlineDiff.lines,
+    diff_basis: inlineDiff.diff_basis ?? null,
+    basis_label: inlineDiff.basis_label ?? null,
+  };
+}
+
+function linesEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function selectionPayload(entry, target, diffBasis = null, basisMeta = null) {
@@ -510,6 +576,7 @@ export class Panel {
     this.lastNavStateSig = null;
     this.diffBasisMode = "p4_have";
     this.agentChangedNeedsRecent = false;
+    this.turnCache = new Map();
     this.diff = emptyDiff(false);
   }
 
@@ -953,6 +1020,11 @@ export class Panel {
       this.loadReviewedKeys();
       this.again = false;
       if (switchingHost) cx.notify();
+      // In Recent / Last Turn views, kick off local SQLite recent fetch in parallel with live P4 tree poll
+      // so turn-based diffs never wait on slow Helix Core RPCs across all workspaces.
+      if (this.recentMode !== "all" && typeof PX.fetchRecent === "function") {
+        this.refreshRecent(cx, true);
+      }
     } else {
       this.space = space?.id ?? this.space;
       this.target = target;
@@ -1008,7 +1080,7 @@ export class Panel {
         if (
           typeof PX.fetchRecent === "function" &&
           (this.recentMode !== "all" || Boolean(this.activeAgent || this.activeWsId)) &&
-          (hostChanged || !this.recentData)
+          ((hostChanged && !this.recentBusy && !this.recentData) || (!hostChanged && !this.recentData && !this.recentBusy))
         ) {
           this.refreshRecent(cx, hostChanged);
         }
@@ -1059,20 +1131,37 @@ export class Panel {
     cx.spawn(async (cx) => {
       let changed = false;
       try {
-        const data = await PX.fetchRecent(target, {
+        const recentOpts = {
           terminal,
           workspace,
           window: windowArg,
           turnId: turnIdArg,
-        });
+          ...(modeAtCall !== "all" ? { includeDiffs: true } : {}),
+        };
+        const data = await PX.fetchRecent(target, recentOpts);
         if (!live()) return;
         const prevTurnId = this.recentData?.turn?.id ?? null;
         this.recentData = data && typeof data === "object" ? data : null;
+        // Cache immutable historical turns for instant preview when stepping back/forth
+        if (
+          this.recentData?.turn?.id != null &&
+          !this.recentData.turn.is_live &&
+          Array.isArray(this.recentData.available_turns) &&
+          this.recentData.available_turns.length > 0 &&
+          this.recentData.available_turns[0]?.id !== this.recentData.turn.id
+        ) {
+          this.turnCache.set(this.recentData.turn.id, this.recentData);
+          if (this.turnCache.size > 16) {
+            const oldestKey = this.turnCache.keys().next().value;
+            this.turnCache.delete(oldestKey);
+          }
+        }
         if (this.recentError) {
           this.recentError = null;
           changed = true;
         }
         this.rebuildRecent();
+        this.seedInlineDiffCache();
         changed = true;
 
         if (this.recentMode !== "all") {
@@ -1482,6 +1571,7 @@ export class Panel {
     if (nextIdx < 0 || nextIdx >= turns.length) return;
     this.userClosedDiffInRecent = false;
     this.recentTurnId = nextIdx === 0 ? null : turns[nextIdx].id;
+    this.applyCachedTurnIfAvailable(this.recentTurnId, cx);
     this.refreshRecent(cx, true);
     this.syncNavState();
     cx.notify();
@@ -1504,9 +1594,52 @@ export class Panel {
     this.recentMode = "last-turn";
     this.saveRecentMode();
     this.recentTurnId = (turnId == null || isNewest) ? null : turnId;
+    this.applyCachedTurnIfAvailable(this.recentTurnId, cx);
     this.refreshRecent(cx, true);
     this.syncNavState();
     cx.notify();
+  }
+
+  applyCachedTurnIfAvailable(turnId, cx) {
+    if (turnId == null || !this.turnCache?.has(turnId)) return;
+    const cached = this.turnCache.get(turnId);
+    if (!cached || typeof cached !== "object") return;
+    this.recentData = cached;
+    this.rebuildRecent();
+    this.seedInlineDiffCache();
+    if (this.recentRows.length > 0 && !this.userClosedDiffInRecent) {
+      const still = this.selKey && this.recentFileBy.get(this.selKey);
+      const pick = still ?? this.recentRows[0];
+      if (pick) {
+        this.autoSelectEntry(pick, cx);
+      }
+    }
+  }
+
+  seedInlineDiffCache() {
+    if (!this.recentRows?.length) return;
+    const hk = this.host ?? PX.hostKey(this.target?.on ?? null);
+    for (const entry of this.recentRows) {
+      if (!entry?.rf?.diff) continue;
+      const avail = this.availableRecentBasis(entry);
+      if (!avail) continue;
+      const res = inlineDiffToFileDiffResult(entry, entry.rf.diff);
+      if (!res) continue;
+      const basisArg = {
+        sinceTurn: avail.turnId ?? null,
+        sinceMs: avail.sinceMs ?? null,
+        relPath: entry.f.rel_path || null,
+      };
+      const cacheKey = makeDiffCacheKey(
+        hk,
+        entry.ws.workspace_id,
+        entry.f.depot_path ?? null,
+        entry.f.rel_path ?? null,
+        null,
+        basisArg,
+      );
+      publishDiffCache(cacheKey, res, 1500);
+    }
   }
 
   openTurnPicker() {
@@ -2252,11 +2385,52 @@ export class Panel {
     cx.notify();
   }
 
-  loadDiff(cx) {
+  buildInlineDiffState(res, entry) {
+    const filePath = entry.f.rel_path || entry.f.depot_path || "";
+    const lines = Array.isArray(res.lines) ? res.lines : [];
+    // Skip re-tokenizing if the exact same diff lines and note are already rendered
+    if (
+      this.diff &&
+      !this.diff.loading &&
+      !this.diff.error &&
+      this.diff.meta &&
+      this.diff.meta.rel_path === res.rel_path &&
+      this.diff.meta.basis_label === res.basis_label &&
+      this.diff.note === (res.note ?? null) &&
+      linesEqual(this.diff.meta.lines, lines)
+    ) {
+      return {
+        ...this.diff,
+        meta: res,
+        added: res.added ?? this.diff.added,
+        deleted: res.deleted ?? this.diff.deleted,
+        isBinary: Boolean(res.is_binary),
+      };
+    }
+    const built = PX.buildUnifiedRows(lines, filePath);
+    const sizes = built.rows.map((r) => (r.kind === "@" ? 24 : 21));
+    return {
+      rows: built.rows,
+      sizes,
+      hunkIndices: built.hunkIndices,
+      hunkCursor: built.hunkIndices.length > 0 ? 0 : -1,
+      note: res.note ?? null,
+      error: false,
+      added: res.added ?? built.added ?? 0,
+      deleted: res.deleted ?? built.deleted ?? 0,
+      isBinary: Boolean(res.is_binary),
+      meta: res,
+      width: PX.diffWidth(built.rows, 78),
+      loading: false,
+    };
+  }
+
+  loadDiff(cx, force = false) {
     const entry = this.getEntry(this.selKey);
     const target = this.target;
     if (!entry || !target) return;
     const fk = this.selKey;
+    const hk = this.host ?? PX.hostKey(target?.on ?? null);
     const avail = this.availableRecentBasis(entry);
     const useRecent = Boolean(avail) && this.diffBasisMode !== "p4_have";
     let basisArg = null;
@@ -2269,6 +2443,34 @@ export class Panel {
     } else if (!entry.f.depot_path && entry.f.rel_path) {
       basisArg = { relPath: entry.f.rel_path };
     }
+    const cacheKey = makeDiffCacheKey(
+      hk,
+      entry.ws.workspace_id,
+      entry.f.depot_path ?? null,
+      entry.f.rel_path ?? null,
+      null,
+      basisArg,
+    );
+
+    // Fast path: consume inline diff returned by `px recent --include-diffs` with ZERO extra subprocess!
+    if (!force && useRecent) {
+      const rfEntry = entry.rf
+        ? entry
+        : (entry.ws?.workspace_id && entry.f?.rel_path
+          ? this.recentFileBy.get(`rf:${entry.ws.workspace_id}\0${entry.f.rel_path}`)
+          : null);
+      if (rfEntry?.rf?.diff) {
+        const inlineRes = inlineDiffToFileDiffResult(rfEntry, rfEntry.rf.diff);
+        if (inlineRes) {
+          this.token = (this.token ?? 0) + 1;
+          publishDiffCache(cacheKey, inlineRes, 1500);
+          this.diff = this.buildInlineDiffState(inlineRes, entry);
+          cx.notify();
+          return;
+        }
+      }
+    }
+
     const token = (this.token ?? 0) + 1;
     this.token = token;
     cx.spawn(async (cx) => {
@@ -2277,23 +2479,8 @@ export class Panel {
         const res = basisArg
           ? await PX.fetchFileDiff(target, entry.ws.workspace_id, entry.f.depot_path ?? null, 1500, null, basisArg)
           : await PX.fetchFileDiff(target, entry.ws.workspace_id, entry.f.depot_path, 1500);
-        const filePath = entry.f.rel_path || entry.f.depot_path || "";
-        const built = PX.buildUnifiedRows(res.lines, filePath);
-        const sizes = built.rows.map((r) => (r.kind === "@" ? 24 : 21));
-        diff = {
-          rows: built.rows,
-          sizes,
-          hunkIndices: built.hunkIndices,
-          hunkCursor: built.hunkIndices.length > 0 ? 0 : -1,
-          note: res.note ?? null,
-          error: false,
-          added: res.added ?? built.added ?? 0,
-          deleted: res.deleted ?? built.deleted ?? 0,
-          isBinary: Boolean(res.is_binary),
-          meta: res,
-          width: PX.diffWidth(built.rows, 78),
-          loading: false,
-        };
+        publishDiffCache(cacheKey, res, 1500);
+        diff = this.buildInlineDiffState(res, entry);
       } catch (e) {
         diff = {
           ...emptyDiff(false),
@@ -3503,7 +3690,7 @@ export class Panel {
             .tooltip("Retry loading diff")
             .on_click((_e, cx) => {
               this.diff = emptyDiff(true);
-              this.loadDiff(cx);
+              this.loadDiff(cx, true);
               cx.notify();
             })
             .child(svg(PX.icon("refresh")).size(11).flex_none())

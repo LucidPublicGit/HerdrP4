@@ -12,11 +12,31 @@ const LIMIT = 5000;
 const MODE_KEY = "px-sidecar-diff-mode";
 const CVD_KEY = "px-sidecar-cvd";
 const PREFS = "perforce-sidecar.prefs";
+const DIFF_CACHE = PX.DIFF_CACHE ?? "perforce-sidecar.diff-cache";
 const NAV_STATE = "perforce-sidecar.nav";
 const NAV_REQUEST = "perforce-sidecar.nav-request";
 const HUNK_ROW_H = 24;
 const CODE_ROW_H = 21;
 const { MOD, SELECTION } = PX;
+
+function makeDiffCacheKey(host, workspaceId, depot, rel, shelvedCl, basisArg) {
+  const b = basisArg
+    ? (basisArg.sinceTurn != null
+      ? `turn:${basisArg.sinceTurn}`
+      : basisArg.sinceMs != null
+        ? `ms:${basisArg.sinceMs}`
+        : `rel:${basisArg.relPath ?? ""}`)
+    : "p4_have";
+  return `${host ?? ""}|${workspaceId ?? ""}|${depot ?? ""}|${rel ?? ""}|${shelvedCl ?? ""}|${b}`;
+}
+
+function linesEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 const EMPTY_DATA = Object.freeze({
   rows: [],
@@ -79,6 +99,7 @@ export class DiffPane {
     this.last = 0;
     this.hunkCursor = -1;
     this.basisOverride = null;
+    this.basisCache = new Map();
     this.navNonce = 0;
 
     this.viewMode = readPref(MODE_KEY) === "split" ? "split" : "unified";
@@ -143,9 +164,17 @@ export class DiffPane {
 
   buildModeData(mode) {
     if (!this.rawLines.length) return EMPTY_DATA;
-    const built = mode === "split"
-      ? PX.buildSplitRows(this.rawLines, this.filePath)
-      : PX.buildUnifiedRows(this.rawLines, this.filePath);
+    let built;
+    if (mode === "split") {
+      if (typeof PX.buildSplitRowsFromUnified === "function") {
+        if (!this.unified) this.unified = this.buildModeData("unified");
+        built = PX.buildSplitRowsFromUnified(this.unified);
+      } else {
+        built = PX.buildSplitRows(this.rawLines, this.filePath);
+      }
+    } else {
+      built = PX.buildUnifiedRows(this.rawLines, this.filePath);
+    }
     const sizes = built.rows.map((r) => (r.kind === "@" ? HUNK_ROW_H : CODE_ROW_H));
     const width = mode === "split"
       ? PX.splitDiffWidth(built.rows, 72)
@@ -227,12 +256,17 @@ export class DiffPane {
     const next = mode === "p4_have" ? "p4_have" : "recent";
     if (this.effectiveBasisMode(sel) === next) return;
     this.basisOverride = next;
-    this.rawLines = [];
-    this.unified = null;
-    this.split = null;
-    this.note = null;
-    this.error = null;
-    this.hunkCursor = -1;
+    const cached = this.basisCache?.get(next);
+    if (cached) {
+      this.applyDiffResult(cached, sel);
+    } else {
+      this.rawLines = [];
+      this.unified = null;
+      this.split = null;
+      this.note = null;
+      this.error = null;
+      this.hunkCursor = -1;
+    }
     this.load(cx, true);
     cx.notify();
   }
@@ -373,8 +407,58 @@ export class DiffPane {
     this.deleted = 0;
     this.hunkCursor = -1;
     this.basisOverride = null;
+    if (this.basisCache) this.basisCache.clear();
+    else this.basisCache = new Map();
     this.loading = false;
     this.refreshing = false;
+  }
+
+  applyDiffResult(res, sel) {
+    const rawLines = Array.isArray(res?.lines) ? res.lines : [];
+    const nextPath = res?.rel_path || res?.depot_path || sel?.rel || sel?.depot || "";
+    const sameContent =
+      !this.error &&
+      this.filePath === nextPath &&
+      this.note === (res?.note ?? null) &&
+      linesEqual(this.rawLines, rawLines);
+
+    this.meta = res;
+    this.rawLines = rawLines;
+    this.filePath = nextPath;
+    if (!sameContent) {
+      this.unified = null;
+      this.split = null;
+    }
+    this.note = res?.note ?? null;
+    this.error = null;
+    this.added = res?.added ?? 0;
+    this.deleted = res?.deleted ?? 0;
+    this.loading = false;
+    this.refreshing = false;
+
+    const active = this.activeData();
+    this.syncHunkCursor(active);
+  }
+
+  lookupSharedDiffCache(sel, basisArg) {
+    const cache = shared(DIFF_CACHE);
+    const entries = cache && typeof cache === "object" ? cache.entries : null;
+    if (!entries || typeof entries !== "object") return null;
+    const hk = PX.hostKey(sel.on ?? null);
+    const cacheKey = makeDiffCacheKey(
+      hk,
+      sel.workspaceId,
+      sel.depot ?? null,
+      sel.rel ?? null,
+      sel.shelvedCl ?? null,
+      basisArg,
+    );
+    const hit = entries[cacheKey];
+    if (!hit || !hit.res) return null;
+    if (Date.now() - (hit.at ?? 0) >= REFRESH_MS) return null;
+    // If panel truncated at 1500 lines, let wide DiffPane fetch full 5000 lines from px
+    if (hit.res.truncated && (hit.limit ?? 1500) < LIMIT) return null;
+    return hit.res;
   }
 
   load(cx, manual = false) {
@@ -383,7 +467,8 @@ export class DiffPane {
     this.last = Date.now();
     if (!sel) return;
 
-    const useRecent = this.hasRecentBasis(sel) && this.effectiveBasisMode(sel) !== "p4_have";
+    const effBasis = this.effectiveBasisMode(sel);
+    const useRecent = this.hasRecentBasis(sel) && effBasis !== "p4_have";
     let basisArg = null;
     if (useRecent) {
       basisArg = {
@@ -395,6 +480,17 @@ export class DiffPane {
       basisArg = { relPath: sel.rel };
     }
 
+    // Fast path: reuse diff already fetched or inlined by panel.js via shared cache (ZERO duplicate subprocess!)
+    if (!manual) {
+      const sharedHit = this.lookupSharedDiffCache(sel, basisArg);
+      if (sharedHit) {
+        this.token = (this.token ?? 0) + 1;
+        this.basisCache?.set(effBasis, sharedHit);
+        this.applyDiffResult(sharedHit, sel);
+        return;
+      }
+    }
+
     const token = (this.token ?? 0) + 1;
     this.token = token;
     this.loading = !this.rawLines.length && !this.note && !this.error;
@@ -403,13 +499,9 @@ export class DiffPane {
 
     cx.spawn(async (cx) => {
       let meta = null;
-      let rawLines = [];
-      let note = null;
       let error = null;
-      let added = 0;
-      let deleted = 0;
       try {
-        const res = basisArg
+        meta = basisArg
           ? await PX.fetchFileDiff(
               { cwd: sel.cwd, on: sel.on ?? null },
               sel.workspaceId,
@@ -425,30 +517,28 @@ export class DiffPane {
               LIMIT,
               sel.shelvedCl ?? null,
             );
-        meta = res;
-        rawLines = Array.isArray(res.lines) ? res.lines : [];
-        note = res.note ?? null;
-        added = res.added ?? 0;
-        deleted = res.deleted ?? 0;
       } catch (e) {
         error = `Cannot load diff: ${PX.explain(e?.message ?? e)}`;
       }
       if (this.token !== token || this.selKey !== key) return;
 
-      this.meta = meta;
-      this.rawLines = rawLines;
-      this.filePath = meta?.rel_path || meta?.depot_path || sel.rel || sel.depot || "";
-      this.unified = null;
-      this.split = null;
-      this.note = note;
-      this.error = error;
-      this.added = added;
-      this.deleted = deleted;
-      this.loading = false;
-      this.refreshing = false;
-
-      const active = this.activeData();
-      this.syncHunkCursor(active);
+      if (error) {
+        this.meta = null;
+        this.rawLines = [];
+        this.filePath = sel.rel || sel.depot || "";
+        this.unified = null;
+        this.split = null;
+        this.note = null;
+        this.error = error;
+        this.added = 0;
+        this.deleted = 0;
+        this.loading = false;
+        this.refreshing = false;
+        this.hunkCursor = -1;
+      } else {
+        this.basisCache?.set(effBasis, meta);
+        this.applyDiffResult(meta, sel);
+      }
       cx.notify();
     });
   }

@@ -1,8 +1,9 @@
 use crate::cli::{AppContext, EXIT_OK};
 use crate::config::{is_windows_path, HerdrContext};
 use crate::recent::{
-    build_recent_report, normalize_rel_path, now_ms, record_hook_edit, record_turn_end_with_budget,
-    record_turn_start_with_budget, snapshot_workspace_files, MAX_TURNS_PER_WORKSPACE,
+    build_recent_report_with_options, normalize_rel_path, now_ms, record_hook_edit,
+    record_turn_end_with_budget, record_turn_start_with_budget, snapshot_workspace_files,
+    RecentReportOptions, DEFAULT_INLINE_DIFF_LIMIT, MAX_TURNS_PER_WORKSPACE,
 };
 use crate::store::WorkspaceRecord;
 use anyhow::{anyhow, Result};
@@ -74,6 +75,14 @@ pub struct RecentArgs {
     /// Inspect a specific logical turn ID
     #[arg(long)]
     pub turn_id: Option<i64>,
+
+    /// Include pre-computed unified diffs inline for changed files (avoids extra `px file-diff` calls)
+    #[arg(long)]
+    pub include_diffs: bool,
+
+    /// Maximum lines per inline diff when `--include-diffs` is enabled
+    #[arg(long, default_value_t = DEFAULT_INLINE_DIFF_LIMIT)]
+    pub diff_limit: usize,
 }
 
 fn resolve_workspace_for_dir(ctx: &AppContext, dir: &Path) -> Result<Option<WorkspaceRecord>> {
@@ -344,7 +353,7 @@ pub fn cmd_recent(ctx: &AppContext, args: RecentArgs) -> Result<i32> {
         None => None,
     };
 
-    let report = build_recent_report(
+    let report = build_recent_report_with_options(
         &ctx.store,
         ctx.runner(),
         ws_filter.as_ref(),
@@ -352,10 +361,14 @@ pub fn cmd_recent(ctx: &AppContext, args: RecentArgs) -> Result<i32> {
         &args.window,
         args.turn_id,
         ctx.config.settings.recent_retention_hours,
+        RecentReportOptions {
+            include_diffs: args.include_diffs,
+            diff_limit: args.diff_limit,
+        },
     )?;
 
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", serde_json::to_string(&report)?);
         return Ok(EXIT_OK);
     }
 
@@ -594,6 +607,8 @@ mod tests {
                     terminal: Some("t1".into()),
                     window: "last-turn".into(),
                     turn_id: None,
+                    include_diffs: false,
+                    diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
                 }
             )
             .unwrap(),

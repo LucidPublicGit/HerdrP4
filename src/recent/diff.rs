@@ -54,28 +54,126 @@ fn split_text_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Fast 64-bit FNV-1a hash for line pre-filtering inside Myers O(ND).
-/// Exact `&str` equality is always verified when hashes match.
-#[inline]
-fn hash_line(line: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in line.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
+/// Intern `old_mid` and `new_mid` lines into compact `u32` IDs so Myers inner loops
+/// compare integers with exact equality and zero string dereferences.
+/// Any line in `new_mid` not present in `old_mid` receives `u32::MAX` (never equal to any `old_id`).
+fn intern_mid_lines(old_mid: &[&str], new_mid: &[&str]) -> (Vec<u32>, Vec<u32>) {
+    use std::collections::HashMap;
+
+    let mut table: HashMap<&str, u32> = HashMap::with_capacity(old_mid.len());
+    let mut old_ids = Vec::with_capacity(old_mid.len());
+    let mut next_id: u32 = 0;
+
+    for &line in old_mid {
+        let id = *table.entry(line).or_insert_with(|| {
+            let assigned = next_id;
+            next_id += 1;
+            assigned
+        });
+        old_ids.push(id);
     }
-    h
+
+    let mut new_ids = Vec::with_capacity(new_mid.len());
+    for &line in new_mid {
+        new_ids.push(table.get(line).copied().unwrap_or(u32::MAX));
+    }
+
+    (old_ids, new_ids)
 }
 
-#[inline]
-fn lines_equal(
-    old_mid: &[&str],
-    new_mid: &[&str],
-    old_hashes: &[u64],
-    new_hashes: &[u64],
-    x: usize,
-    y: usize,
-) -> bool {
-    old_hashes[x] == new_hashes[y] && old_mid[x] == new_mid[y]
+/// Fast linear-space `(added, deleted)` line-count computation matching `compute_unified_diff`
+/// exactly without allocating an O(D²) trace buffer, backtracking, or formatting hunk strings.
+pub fn compute_diff_stats(old_text: &str, new_text: &str) -> (usize, usize) {
+    let old_lines = split_text_lines(old_text);
+    let new_lines = split_text_lines(new_text);
+    let old_len = old_lines.len();
+    let new_len = new_lines.len();
+
+    if old_len == 0 && new_len == 0 {
+        return (0, 0);
+    }
+    if old_len == 0 {
+        return (new_len, 0);
+    }
+    if new_len == 0 {
+        return (0, old_len);
+    }
+
+    let min_len = old_len.min(new_len);
+    let mut prefix = 0;
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    if prefix == old_len && prefix == new_len {
+        return (0, 0);
+    }
+
+    let mut suffix = 0;
+    while suffix < min_len - prefix
+        && old_lines[old_len - 1 - suffix] == new_lines[new_len - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid = &old_lines[prefix..old_len - suffix];
+    let new_mid = &new_lines[prefix..new_len - suffix];
+    let n = old_mid.len();
+    let m = new_mid.len();
+
+    if n == 0 {
+        return (m, 0);
+    }
+    if m == 0 {
+        return (0, n);
+    }
+    if n + m > MAX_TOTAL_LINES {
+        return (m, n);
+    }
+
+    let (old_ids, new_ids) = intern_mid_lines(old_mid, new_mid);
+    let max_d = MAX_D.min(n + m);
+    let offset = max_d as isize;
+    let mut v: Vec<u32> = vec![0; 2 * max_d + 1];
+
+    // Step d = 0 (diagonal k = 0)
+    let mut x = 0usize;
+    let mut y = 0usize;
+    while x < n && y < m && old_ids[x] == new_ids[y] {
+        x += 1;
+        y += 1;
+    }
+    v[offset as usize] = x as u32;
+    if x == n && y == m {
+        return (0, 0);
+    }
+
+    for d in 1..=max_d {
+        let d_isize = d as isize;
+        let mut k = -d_isize;
+        while k <= d_isize {
+            let idx = (k + offset) as usize;
+            let mut cur_x = if k == -d_isize || (k != d_isize && v[idx - 1] < v[idx + 1]) {
+                v[idx + 1] as usize
+            } else {
+                v[idx - 1] as usize + 1
+            };
+            let mut cur_y = (cur_x as isize - k) as usize;
+            while cur_x < n && cur_y < m && old_ids[cur_x] == new_ids[cur_y] {
+                cur_x += 1;
+                cur_y += 1;
+            }
+            v[idx] = cur_x as u32;
+            if cur_x == n && cur_y == m {
+                let added = (d + m - n) / 2;
+                let deleted = (d + n - m) / 2;
+                return (added, deleted);
+            }
+            k += 2;
+        }
+    }
+
+    // Exceeded MAX_D: match `compute_unified_diff` whole-file fallback.
+    (m, n)
 }
 
 /// Compute a line-based unified diff between `old_text` and `new_text`.
@@ -211,7 +309,7 @@ pub fn compute_unified_diff(
 /// Myers O(ND) shortest edit script over `old_mid` and `new_mid`.
 ///
 /// Uses a compact triangular trace buffer (`(d + 1) * (d + 2) / 2` `u32` entries) and
-/// `u64` hashed line comparison with exact `&str` verification. Returns `None` if edit
+/// interned `u32` line IDs for exact zero-indirection comparisons. Returns `None` if edit
 /// distance exceeds `MAX_D`.
 fn myers_diff_chunks(
     old_mid: &[&str],
@@ -223,17 +321,17 @@ fn myers_diff_chunks(
     let m = new_mid.len();
     let max_d = MAX_D.min(n + m);
 
-    let old_hashes: Vec<u64> = old_mid.iter().map(|s| hash_line(s)).collect();
-    let new_hashes: Vec<u64> = new_mid.iter().map(|s| hash_line(s)).collect();
+    let (old_ids, new_ids) = intern_mid_lines(old_mid, new_mid);
 
     // Triangular trace: step `d` occupies `d + 1` slots starting at `d * (d + 1) / 2`,
     // storing the furthest-reaching `x` on diagonals `k = -d, -d + 2, ..., d`.
-    let mut trace: Vec<u32> = Vec::new();
+    let init_d = max_d.min(64);
+    let mut trace: Vec<u32> = Vec::with_capacity((init_d + 1) * (init_d + 2) / 2);
 
     // Step d = 0 (diagonal k = 0)
     let mut x = 0usize;
     let mut y = 0usize;
-    while x < n && y < m && lines_equal(old_mid, new_mid, &old_hashes, &new_hashes, x, y) {
+    while x < n && y < m && old_ids[x] == new_ids[y] {
         x += 1;
         y += 1;
     }
@@ -263,10 +361,7 @@ fn myers_diff_chunks(
                 trace[prev_base + slot - 1] as usize + 1
             };
             let mut cur_y = (cur_x as isize - k) as usize;
-            while cur_x < n
-                && cur_y < m
-                && lines_equal(old_mid, new_mid, &old_hashes, &new_hashes, cur_x, cur_y)
-            {
+            while cur_x < n && cur_y < m && old_ids[cur_x] == new_ids[cur_y] {
                 cur_x += 1;
                 cur_y += 1;
             }
@@ -1076,7 +1171,32 @@ mod tests {
             for &ctx in &[0usize, 1, 3] {
                 let out = assert_round_trip(&old_text, &new_text, ctx);
                 assert!(!out.fallback_whole_file);
+                assert_eq!(compute_diff_stats(&old_text, &new_text), (out.added, out.deleted));
             }
         }
+    }
+
+    #[test]
+    fn test_compute_diff_stats_matches_unified_diff_across_all_boundaries() {
+        let cases: &[(&str, &str)] = &[
+            ("", ""),
+            ("", "a\nb\nc\n"),
+            ("a\nb\nc\n", ""),
+            ("same\nlines\n", "same\r\nlines\r\n"),
+            ("\u{FEFF}a\nb\n", "a\nb\n"),
+            ("a\nb\nc", "0\na\nb\nx\ny\nc\nz"),
+            ("x\nx\na\nx\nx\nb\nx\nx", "x\na\nx\nx\nx\nc\nx"),
+        ];
+        for &(a, b) in cases {
+            let u = compute_unified_diff(a, b, 3);
+            assert_eq!(compute_diff_stats(a, b), (u.added, u.deleted));
+        }
+
+        // > MAX_D fallback matches compute_unified_diff
+        let old_over: String = (0..800).map(|i| format!("old_{i}\n")).collect();
+        let new_over: String = (0..800).map(|i| format!("new_{i}\n")).collect();
+        let u_over = compute_unified_diff(&old_over, &new_over, 3);
+        assert!(u_over.fallback_whole_file);
+        assert_eq!(compute_diff_stats(&old_over, &new_over), (u_over.added, u_over.deleted));
     }
 }

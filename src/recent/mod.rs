@@ -22,6 +22,10 @@ pub const BLOCKED_COALESCE_MS: i64 = 60 * 60 * 1000;
 pub const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024;
 pub const MAX_TURNS_PER_WORKSPACE: usize = 50;
 pub const DEFAULT_MAX_STORAGE_MB: u64 = 32;
+pub const DEFAULT_INLINE_DIFF_LIMIT: usize = 1500;
+const MAX_TOTAL_INLINE_DIFF_LINES: usize = 6000;
+const P4_PRINT_MAX_CONCURRENCY: usize = 6;
+const LIVE_MTIME_SAFE_AGE_MS: i64 = 2_000;
 
 const DEFAULT_PRUNE_RETENTION_HOURS: u64 = 168;
 const RECENT_CANDIDATE_LOOKBACK_MS: i64 = 24 * 3600 * 1000;
@@ -269,6 +273,153 @@ fn rel_key(ws: &WorkspaceRecord, rel_path: &str) -> String {
         rel_path.to_ascii_lowercase()
     } else {
         rel_path.to_string()
+    }
+}
+
+/// Pre-canonicalized workspace root for normalizing many paths in a workspace without
+/// calling `fs::canonicalize` on `ws.root_path` or clean lexical subpaths repeatedly.
+struct NormalizedRoot {
+    is_win: bool,
+    raw_root_trimmed: String,
+    canon_root_trimmed: String,
+    win_prefix_segs: Option<(String, Vec<String>)>,
+    posix_root_segs: Option<Vec<String>>,
+}
+
+impl NormalizedRoot {
+    fn new(ws: &WorkspaceRecord) -> Self {
+        let is_win = is_windows_path(&ws.root_path);
+        if is_win {
+            let root_str = if cfg!(windows) {
+                canonicalize_best_effort(Path::new(&ws.root_path))
+                    .to_string_lossy()
+                    .to_string()
+            } else {
+                ws.root_path.clone()
+            };
+            let win_prefix_segs = split_windows_prefix_and_segs(&root_str);
+            Self {
+                is_win,
+                raw_root_trimmed: ws.root_path.trim_end_matches(['\\', '/']).to_string(),
+                canon_root_trimmed: root_str.trim_end_matches(['\\', '/']).to_string(),
+                win_prefix_segs,
+                posix_root_segs: None,
+            }
+        } else {
+            let canon_root = if ws.root_path.starts_with('/') {
+                canonicalize_best_effort(Path::new(&ws.root_path))
+            } else {
+                PathBuf::from(&ws.root_path)
+            };
+            let posix_root_segs = if ws.root_path.starts_with('/') {
+                posix_abs_segments(&canon_root)
+            } else {
+                None
+            };
+            Self {
+                is_win,
+                raw_root_trimmed: ws.root_path.trim_end_matches('/').to_string(),
+                canon_root_trimmed: canon_root.to_string_lossy().trim_end_matches('/').to_string(),
+                win_prefix_segs: None,
+                posix_root_segs,
+            }
+        }
+    }
+
+    fn key(&self, rel_path: &str) -> String {
+        if self.is_win {
+            rel_path.to_ascii_lowercase()
+        } else {
+            rel_path.to_string()
+        }
+    }
+
+    fn normalize(&self, raw_path: &Path) -> Option<String> {
+        let raw_str = raw_path.to_string_lossy();
+        let trimmed = raw_str.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if self.is_win {
+            if is_windows_path(trimmed) {
+                let (root_prefix, root_segs) = self.win_prefix_segs.as_ref()?;
+                let cand_str = if cfg!(windows) {
+                    canonicalize_best_effort(Path::new(trimmed))
+                        .to_string_lossy()
+                        .to_string()
+                } else {
+                    trimmed.to_string()
+                };
+                let (raw_prefix, raw_segs) = split_windows_prefix_and_segs(&cand_str)?;
+                if root_prefix != &raw_prefix || raw_segs.len() <= root_segs.len() {
+                    return None;
+                }
+                for (a, b) in root_segs.iter().zip(raw_segs.iter()) {
+                    if !a.eq_ignore_ascii_case(b) {
+                        return None;
+                    }
+                }
+                let rel = &raw_segs[root_segs.len()..];
+                if rel.is_empty() {
+                    None
+                } else {
+                    Some(rel.join("/"))
+                }
+            } else if trimmed.starts_with('/') {
+                None
+            } else {
+                resolve_lexical_segments(trimmed).map(|segs| segs.join("/"))
+            }
+        } else {
+            if is_windows_path(trimmed) {
+                return None;
+            }
+            if trimmed.starts_with('/') {
+                // Fast path: lexical prefix match under canon_root or raw_root with no `..`
+                for base in [&self.canon_root_trimmed, &self.raw_root_trimmed] {
+                    if !base.is_empty() {
+                        if let Some(rest) = trimmed.strip_prefix(base.as_str()) {
+                            if let Some(rel) = rest.strip_prefix('/') {
+                                if !rel.is_empty() && !rel.contains("/../") && !rel.ends_with("/..") && !rel.starts_with("../") {
+                                    return resolve_lexical_segments(rel).map(|segs| segs.join("/"));
+                                }
+                            }
+                        }
+                    }
+                }
+                let root_segs = self.posix_root_segs.as_ref()?;
+                let canon_raw = canonicalize_best_effort(Path::new(trimmed));
+                let raw_segs = posix_abs_segments(&canon_raw)?;
+                if raw_segs.len() <= root_segs.len() || raw_segs[..root_segs.len()] != root_segs[..] {
+                    return None;
+                }
+                let rel = &raw_segs[root_segs.len()..];
+                if rel.is_empty() {
+                    None
+                } else {
+                    Some(rel.join("/"))
+                }
+            } else {
+                resolve_lexical_segments(trimmed).map(|segs| segs.join("/"))
+            }
+        }
+    }
+
+    fn normalized_rel_for_opened(&self, ws: &WorkspaceRecord, f: &CachedOpenedFile) -> Option<String> {
+        if let Some(ref lp) = f.local_path {
+            if !lp.is_empty() {
+                if let Some(rel) = self.normalize(Path::new(lp)) {
+                    return Some(rel);
+                }
+            }
+        }
+        let derived = derive_rel_path(
+            ws,
+            &f.depot_path,
+            f.client_file.as_deref(),
+            f.local_path.as_deref(),
+        );
+        self.normalize(Path::new(&derived))
     }
 }
 
@@ -930,6 +1081,7 @@ fn resolve_p4_have_baseline(
     rel_path: &str,
     opened: &CachedOpenedFile,
     now_ms: i64,
+    eager_text: bool,
 ) -> Result<Option<ResolvedBaseline>> {
     let Some(rev) = opened.have_rev else {
         return Ok(None);
@@ -951,6 +1103,17 @@ fn resolve_p4_have_baseline(
             }));
         }
         if let Some(ref sha) = cached.blob_sha {
+            if !eager_text {
+                return Ok(Some(ResolvedBaseline {
+                    sha: Some(sha.clone()),
+                    text: None,
+                    existed: true,
+                    is_binary: false,
+                    source: "p4_have".to_string(),
+                    mtime_ms: None,
+                    byte_len: Some(cached.byte_len),
+                }));
+            }
             if let Some(text) = load_blob_text(store, sha)? {
                 return Ok(Some(ResolvedBaseline {
                     sha: Some(sha.clone()),
@@ -1041,9 +1204,121 @@ fn resolve_p4_have_baseline(
     }
 }
 
+/// Pre-fetch uncached `p4 print` baselines in parallel (bounded concurrency) and persist them
+/// into `content_blobs` / `depot_rev_blobs` so subsequent baseline lookups hit SQLite cache.
+fn prefetch_p4_have_baselines(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws: &WorkspaceRecord,
+    items: &[(&str, &CachedOpenedFile)],
+    now_ms: i64,
+) -> Result<()> {
+    let mut to_fetch: Vec<(String, i64)> = Vec::new();
+    let mut seen: HashSet<(String, i64)> = HashSet::new();
+
+    for &(rel_path, opened) in items {
+        let Some(rev) = opened.have_rev else {
+            continue;
+        };
+        if rev <= 0 || is_no_have_action(&opened.action) {
+            continue;
+        }
+        let dedup_key = (opened.depot_path.to_ascii_lowercase(), rev);
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        if store.get_depot_rev_blob(&opened.depot_path, rev)?.is_some() {
+            continue;
+        }
+        let disk_path = resolve_local_disk_path(ws, rel_path, opened.local_path.as_deref());
+        let local_len = fs::metadata(&disk_path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
+        if is_binary_filetype(&opened.file_type) || local_len.is_some_and(|l| l > MAX_SNAPSHOT_BYTES)
+        {
+            store.put_depot_rev_blob(&DepotRevBlobRecord {
+                depot_path: opened.depot_path.clone(),
+                have_rev: rev,
+                blob_sha: None,
+                is_binary: true,
+                byte_len: local_len.unwrap_or(0) as i64,
+                fetched_at_ms: now_ms,
+            })?;
+            continue;
+        }
+        to_fetch.push((opened.depot_path.clone(), rev));
+    }
+
+    if to_fetch.len() < 2 {
+        return Ok(());
+    }
+
+    let scope = scope_for_ws(ws);
+    let worker_count = P4_PRINT_MAX_CONCURRENCY.min(to_fetch.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<(String, i64, Option<String>)>> =
+        std::sync::Mutex::new(Vec::with_capacity(to_fetch.len()));
+
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            let to_fetch_ref = &to_fetch;
+            let scope_ref = &scope;
+            let next_idx_ref = &next_idx;
+            let results_ref = &results;
+            s.spawn(move || {
+                let p4 = P4Client::new(runner, scope_ref.clone());
+                loop {
+                    let i = next_idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= to_fetch_ref.len() {
+                        break;
+                    }
+                    let (ref depot_path, rev) = to_fetch_ref[i];
+                    let rev_spec = format!("{depot_path}#{rev}");
+                    let printed = p4.print_file(&rev_spec).ok();
+                    if let Ok(mut guard) = results_ref.lock() {
+                        guard.push((depot_path.clone(), rev, printed));
+                    }
+                }
+            });
+        }
+    });
+
+    for (depot_path, rev, printed_opt) in results.into_inner().unwrap_or_default() {
+        let Some(printed) = printed_opt else {
+            continue;
+        };
+        let bytes = printed.as_bytes();
+        let blen = bytes.len() as i64;
+        if bytes.len() as u64 > MAX_SNAPSHOT_BYTES || bytes.contains(&0u8) {
+            store.put_depot_rev_blob(&DepotRevBlobRecord {
+                depot_path,
+                have_rev: rev,
+                blob_sha: None,
+                is_binary: true,
+                byte_len: blen,
+                fetched_at_ms: now_ms,
+            })?;
+        } else {
+            let sha = store.put_content_blob(bytes)?;
+            store.put_depot_rev_blob(&DepotRevBlobRecord {
+                depot_path,
+                have_rev: rev,
+                blob_sha: Some(sha),
+                is_binary: false,
+                byte_len: blen,
+                fetched_at_ms: now_ms,
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
 fn baseline_from_revision(
     store: &Store,
     rev: &FileRevisionRecord,
+    eager_text: bool,
     source_label: &str,
 ) -> Result<Option<ResolvedBaseline>> {
     if !rev.existed {
@@ -1069,6 +1344,17 @@ fn baseline_from_revision(
         }));
     }
     if let Some(ref sha) = rev.blob_sha {
+        if !eager_text {
+            return Ok(Some(ResolvedBaseline {
+                sha: Some(sha.clone()),
+                text: None,
+                existed: true,
+                is_binary: false,
+                source: source_label.to_string(),
+                mtime_ms: Some(rev.mtime_ms),
+                byte_len: Some(rev.byte_len),
+            }));
+        }
         if let Some(text) = load_blob_text(store, sha)? {
             return Ok(Some(ResolvedBaseline {
                 sha: Some(sha.clone()),
@@ -1098,41 +1384,26 @@ pub fn resolve_baseline_for_turn(
     rel_path: &str,
     opened_meta: Option<&CachedOpenedFile>,
 ) -> Result<ResolvedBaseline> {
-    let baselines = store.list_turn_baselines(turn.id)?;
-    let baseline_map: HashMap<String, TurnFileBaselineRecord> = baselines
-        .into_iter()
-        .map(|b| (rel_key(ws, &b.rel_path), b))
-        .collect();
-    let turn_revs = store.list_recent_file_revisions(&ws.id, turn.started_at_ms, None)?;
-    resolve_baseline_for_turn_cached(
-        store,
-        runner,
-        ws,
-        turn,
-        rel_path,
-        opened_meta,
-        &baseline_map,
-        &turn_revs,
-        now_ms(),
-    )
+    resolve_baseline_for_turn_single(store, runner, ws, turn, rel_path, opened_meta, now_ms(), true)
 }
 
+/// Targeted O(1)/O(log N) single-file baseline resolution for `px file-diff --since-turn`.
+/// Avoids loading all workspace baselines and all workspace revisions.
 #[allow(clippy::too_many_arguments)]
-fn resolve_baseline_for_turn_cached(
+fn resolve_baseline_for_turn_single(
     store: &Store,
     runner: &dyn P4Runner,
     ws: &WorkspaceRecord,
     turn: &AgentTurnRecord,
     rel_path: &str,
     opened_meta: Option<&CachedOpenedFile>,
-    baseline_map: &HashMap<String, TurnFileBaselineRecord>,
-    turn_revs: &[FileRevisionRecord],
     now: i64,
+    eager_text: bool,
 ) -> Result<ResolvedBaseline> {
-    let target_key = rel_key(ws, rel_path);
+    let is_win = is_windows_path(&ws.root_path);
 
-    // Step 1: turn_file_baselines entry
-    if let Some(b) = baseline_map.get(&target_key) {
+    // Step 1: O(1) primary-key lookup in turn_file_baselines
+    if let Some(b) = store.get_turn_baseline(turn.id, rel_path, is_win)? {
         if !b.existed {
             return Ok(ResolvedBaseline {
                 sha: None,
@@ -1144,11 +1415,18 @@ fn resolve_baseline_for_turn_cached(
                 byte_len: Some(0),
             });
         }
-        let prior_meta = store
-            .latest_file_revision_at_or_before(&ws.id, rel_path, turn.started_at_ms)
-            .ok()
-            .flatten();
         if let Some(ref sha) = b.baseline_sha {
+            if !eager_text {
+                return Ok(ResolvedBaseline {
+                    sha: Some(sha.clone()),
+                    text: None,
+                    existed: true,
+                    is_binary: false,
+                    source: "turn_start".to_string(),
+                    mtime_ms: None,
+                    byte_len: None,
+                });
+            }
             if let Some(text) = load_blob_text(store, sha)? {
                 return Ok(ResolvedBaseline {
                     sha: Some(sha.clone()),
@@ -1156,11 +1434,15 @@ fn resolve_baseline_for_turn_cached(
                     existed: true,
                     is_binary: false,
                     source: "turn_start".to_string(),
-                    mtime_ms: prior_meta.as_ref().map(|r| r.mtime_ms),
-                    byte_len: prior_meta.as_ref().map(|r| r.byte_len),
+                    mtime_ms: None,
+                    byte_len: None,
                 });
             }
         } else {
+            let prior_meta = store
+                .latest_file_revision_at_or_before(&ws.id, rel_path, turn.started_at_ms)
+                .ok()
+                .flatten();
             return Ok(ResolvedBaseline {
                 sha: None,
                 text: None,
@@ -1176,37 +1458,116 @@ fn resolve_baseline_for_turn_cached(
     // Step 2: Latest file_revisions with observed_at_ms <= turn.started_at_ms
     if let Some(rev) = store.latest_file_revision_at_or_before(&ws.id, rel_path, turn.started_at_ms)?
     {
-        if let Some(res) = baseline_from_revision(store, &rev, "prior_rev")? {
+        if let Some(res) = baseline_from_revision(store, &rev, eager_text, "prior_rev")? {
             return Ok(res);
         }
     }
 
-    // Step 3: Earliest source == "hook_pre" revision during this turn
+    // Step 3: Targeted earliest hook_pre revision during this turn
     let end_cutoff = turn.ended_at_ms.unwrap_or(i64::MAX);
-    let hook_pre = turn_revs
-        .iter()
-        .find(|r| {
-            rel_key(ws, &r.rel_path) == target_key
-                && r.source == "hook_pre"
-                && r.observed_at_ms <= end_cutoff
-                && r.terminal_id.as_deref() == Some(turn.terminal_id.as_str())
-        })
-        .or_else(|| {
-            turn_revs.iter().find(|r| {
-                rel_key(ws, &r.rel_path) == target_key
-                    && r.source == "hook_pre"
-                    && r.observed_at_ms <= end_cutoff
-            })
-        });
-    if let Some(rev) = hook_pre {
-        if let Some(res) = baseline_from_revision(store, rev, "hook_pre")? {
+    if let Some(rev) = store.earliest_hook_pre_revision(
+        &ws.id,
+        rel_path,
+        turn.started_at_ms,
+        end_cutoff,
+        Some(&turn.terminal_id),
+        is_win,
+    )? {
+        if let Some(res) = baseline_from_revision(store, &rev, eager_text, "hook_pre")? {
             return Ok(res);
         }
     }
 
     // Step 4: Guarded/cached p4 print #<have_rev>
     if let Some(opened) = opened_meta {
-        if let Some(res) = resolve_p4_have_baseline(store, runner, ws, rel_path, opened, now)? {
+        if let Some(res) =
+            resolve_p4_have_baseline(store, runner, ws, rel_path, opened, now, eager_text)?
+        {
+            return Ok(res);
+        }
+    }
+
+    // Step 5: Empty baseline ("new_file")
+    Ok(ResolvedBaseline {
+        sha: None,
+        text: Some(String::new()),
+        existed: false,
+        is_binary: false,
+        source: "new_file".to_string(),
+        mtime_ms: None,
+        byte_len: Some(0),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_baseline_for_turn_cached(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws: &WorkspaceRecord,
+    rel_path: &str,
+    target_key: &str,
+    opened_meta: Option<&CachedOpenedFile>,
+    baseline_map: &HashMap<String, TurnFileBaselineRecord>,
+    prior_rev_map: &HashMap<String, FileRevisionRecord>,
+    hook_pre_map: &HashMap<String, &FileRevisionRecord>,
+    now: i64,
+) -> Result<ResolvedBaseline> {
+    // Step 1: turn_file_baselines entry
+    if let Some(b) = baseline_map.get(target_key) {
+        if !b.existed {
+            return Ok(ResolvedBaseline {
+                sha: None,
+                text: Some(String::new()),
+                existed: false,
+                is_binary: false,
+                source: "new_file".to_string(),
+                mtime_ms: None,
+                byte_len: Some(0),
+            });
+        }
+        let prior_meta = prior_rev_map.get(target_key);
+        if let Some(ref sha) = b.baseline_sha {
+            return Ok(ResolvedBaseline {
+                sha: Some(sha.clone()),
+                text: None,
+                existed: true,
+                is_binary: false,
+                source: "turn_start".to_string(),
+                mtime_ms: prior_meta.map(|r| r.mtime_ms),
+                byte_len: prior_meta.map(|r| r.byte_len),
+            });
+        } else {
+            return Ok(ResolvedBaseline {
+                sha: None,
+                text: None,
+                existed: true,
+                is_binary: true,
+                source: "turn_start".to_string(),
+                mtime_ms: prior_meta.map(|r| r.mtime_ms),
+                byte_len: prior_meta.map(|r| r.byte_len),
+            });
+        }
+    }
+
+    // Step 2: Latest file_revisions with observed_at_ms <= turn.started_at_ms (preloaded map)
+    if let Some(rev) = prior_rev_map.get(target_key) {
+        if let Some(res) = baseline_from_revision(store, rev, false, "prior_rev")? {
+            return Ok(res);
+        }
+    }
+
+    // Step 3: Earliest source == "hook_pre" revision during this turn (preloaded map)
+    if let Some(rev) = hook_pre_map.get(target_key) {
+        if let Some(res) = baseline_from_revision(store, rev, false, "hook_pre")? {
+            return Ok(res);
+        }
+    }
+
+    // Step 4: Guarded/cached p4 print #<have_rev>
+    if let Some(opened) = opened_meta {
+        if let Some(res) =
+            resolve_p4_have_baseline(store, runner, ws, rel_path, opened, now, false)?
+        {
             return Ok(res);
         }
     }
@@ -1230,36 +1591,45 @@ fn resolve_baseline_for_since_ms(
     ws: &WorkspaceRecord,
     since_ms: i64,
     rel_path: &str,
+    target_key: &str,
     opened_meta: Option<&CachedOpenedFile>,
-    in_window_revs: Option<&[FileRevisionRecord]>,
+    prior_rev_map: Option<&HashMap<String, FileRevisionRecord>>,
+    hook_pre_map: Option<&HashMap<String, &FileRevisionRecord>>,
     now: i64,
 ) -> Result<ResolvedBaseline> {
-    if let Some(rev) = store.latest_file_revision_at_or_before(&ws.id, rel_path, since_ms)? {
-        if let Some(res) = baseline_from_revision(store, &rev, "prior_rev")? {
+    if let Some(map) = prior_rev_map {
+        if let Some(rev) = map.get(target_key) {
+            if let Some(res) = baseline_from_revision(store, rev, false, "prior_rev")? {
+                return Ok(res);
+            }
+        }
+    } else if let Some(rev) = store.latest_file_revision_at_or_before(&ws.id, rel_path, since_ms)? {
+        if let Some(res) = baseline_from_revision(store, &rev, false, "prior_rev")? {
             return Ok(res);
         }
     }
 
-    let target_key = rel_key(ws, rel_path);
-    let owned_revs;
-    let revs = match in_window_revs {
-        Some(r) => r,
-        None => {
-            owned_revs = store.list_recent_file_revisions(&ws.id, since_ms, None)?;
-            &owned_revs
+    if let Some(map) = hook_pre_map {
+        if let Some(rev) = map.get(target_key) {
+            if let Some(res) = baseline_from_revision(store, rev, false, "hook_pre")? {
+                return Ok(res);
+            }
         }
-    };
-    if let Some(rev) = revs
-        .iter()
-        .find(|r| rel_key(ws, &r.rel_path) == target_key && r.source == "hook_pre")
-    {
-        if let Some(res) = baseline_from_revision(store, rev, "hook_pre")? {
-            return Ok(res);
+    } else {
+        let is_win = is_windows_path(&ws.root_path);
+        if let Some(rev) =
+            store.earliest_hook_pre_revision(&ws.id, rel_path, since_ms, i64::MAX, None, is_win)?
+        {
+            if let Some(res) = baseline_from_revision(store, &rev, false, "hook_pre")? {
+                return Ok(res);
+            }
         }
     }
 
     if let Some(opened) = opened_meta {
-        if let Some(res) = resolve_p4_have_baseline(store, runner, ws, rel_path, opened, now)? {
+        if let Some(res) =
+            resolve_p4_have_baseline(store, runner, ws, rel_path, opened, now, false)?
+        {
             return Ok(res);
         }
     }
@@ -1285,9 +1655,61 @@ struct AfterState {
     byte_len: Option<i64>,
 }
 
+fn ensure_baseline_text<'a>(
+    store: &Store,
+    baseline: &'a ResolvedBaseline,
+    buf: &'a mut Option<String>,
+) -> Result<&'a str> {
+    if let Some(ref text) = baseline.text {
+        return Ok(text.as_str());
+    }
+    if !baseline.existed {
+        return Ok("");
+    }
+    if let Some(ref sha) = baseline.sha {
+        if let Some(text) = load_blob_text(store, sha)? {
+            *buf = Some(text);
+            return Ok(buf.as_deref().unwrap_or(""));
+        }
+    }
+    Ok("")
+}
+
+fn ensure_after_text<'a>(
+    store: &Store,
+    after: &'a AfterState,
+    buf: &'a mut Option<String>,
+) -> Result<&'a str> {
+    if let Some(ref text) = after.text {
+        return Ok(text.as_str());
+    }
+    if !after.existed {
+        return Ok("");
+    }
+    if let Some(ref sha) = after.sha {
+        if let Some(text) = load_blob_text(store, sha)? {
+            *buf = Some(text);
+            return Ok(buf.as_deref().unwrap_or(""));
+        }
+    }
+    Ok("")
+}
+
 fn read_live_after_state(
     disk_path: &Path,
     file_type: Option<&str>,
+) -> Result<AfterState> {
+    read_live_after_state_with_hint(disk_path, file_type, None, None)
+}
+
+/// Read live on-disk file state, optionally skipping disk read + SHA-256 when `known_rev`
+/// already matches `(existed=true, !is_binary, mtime_ms, byte_len)` and the file's mtime is
+/// safely older than `LIVE_MTIME_SAFE_AGE_MS` relative to wall-clock `real_now_ms`.
+fn read_live_after_state_with_hint(
+    disk_path: &Path,
+    file_type: Option<&str>,
+    known_rev: Option<&FileRevisionRecord>,
+    real_now_ms: Option<i64>,
 ) -> Result<AfterState> {
     match fs::metadata(disk_path) {
         Ok(meta) if meta.is_file() => {
@@ -1302,6 +1724,24 @@ fn read_live_after_state(
                     mtime_ms: mtime,
                     byte_len: Some(len),
                 });
+            }
+            if let (Some(rev), Some(cur_mtime), Some(rnow)) = (known_rev, mtime, real_now_ms) {
+                if rev.existed
+                    && !rev.is_binary
+                    && rev.blob_sha.is_some()
+                    && rev.mtime_ms == cur_mtime
+                    && rev.byte_len == len
+                    && rnow.saturating_sub(cur_mtime) >= LIVE_MTIME_SAFE_AGE_MS
+                {
+                    return Ok(AfterState {
+                        sha: rev.blob_sha.clone(),
+                        text: None,
+                        existed: true,
+                        is_binary: false,
+                        mtime_ms: Some(cur_mtime),
+                        byte_len: Some(len),
+                    });
+                }
             }
             match fs::read(disk_path) {
                 Ok(bytes) => {
@@ -1362,67 +1802,73 @@ fn read_live_after_state(
     }
 }
 
-fn read_revision_after_state(
-    store: &Store,
-    ws: &WorkspaceRecord,
-    rel_path: &str,
-    cutoff_ms: i64,
+fn after_state_from_revision_lazy(
+    rev_opt: Option<&FileRevisionRecord>,
     baseline: Option<&ResolvedBaseline>,
-) -> Result<AfterState> {
-    if let Some(rev) = store.latest_file_revision_at_or_before(&ws.id, rel_path, cutoff_ms)? {
+) -> AfterState {
+    if let Some(rev) = rev_opt {
         if !rev.existed {
-            return Ok(AfterState {
+            return AfterState {
                 sha: None,
                 text: Some(String::new()),
                 existed: false,
                 is_binary: false,
                 mtime_ms: Some(rev.mtime_ms),
                 byte_len: Some(0),
-            });
+            };
         }
         if rev.is_binary || rev.blob_sha.is_none() {
-            return Ok(AfterState {
+            return AfterState {
                 sha: None,
                 text: None,
                 existed: true,
                 is_binary: true,
                 mtime_ms: Some(rev.mtime_ms),
                 byte_len: Some(rev.byte_len),
-            });
+            };
         }
         if let Some(ref sha) = rev.blob_sha {
-            if let Some(text) = load_blob_text(store, sha)? {
-                return Ok(AfterState {
-                    sha: Some(sha.clone()),
-                    text: Some(text),
-                    existed: true,
-                    is_binary: false,
-                    mtime_ms: Some(rev.mtime_ms),
-                    byte_len: Some(rev.byte_len),
-                });
-            }
+            return AfterState {
+                sha: Some(sha.clone()),
+                text: None,
+                existed: true,
+                is_binary: false,
+                mtime_ms: Some(rev.mtime_ms),
+                byte_len: Some(rev.byte_len),
+            };
         }
     }
     // Never fall back to live disk for historical turns: if no revision existed at or
     // before cutoff_ms, mirror the baseline so unchanged/future files are omitted.
     if let Some(base) = baseline {
-        return Ok(AfterState {
+        return AfterState {
             sha: base.sha.clone(),
             text: base.text.clone(),
             existed: base.existed,
             is_binary: base.is_binary,
             mtime_ms: base.mtime_ms,
             byte_len: base.byte_len,
-        });
+        };
     }
-    Ok(AfterState {
+    AfterState {
         sha: None,
         text: None,
         existed: false,
         is_binary: false,
         mtime_ms: None,
         byte_len: None,
-    })
+    }
+}
+
+fn read_revision_after_state_lazy(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    rel_path: &str,
+    cutoff_ms: i64,
+    baseline: Option<&ResolvedBaseline>,
+) -> Result<AfterState> {
+    let rev = store.latest_file_revision_at_or_before(&ws.id, rel_path, cutoff_ms)?;
+    Ok(after_state_from_revision_lazy(rev.as_ref(), baseline))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1460,6 +1906,31 @@ impl RecentTurnSummary {
     }
 }
 
+/// Optional pre-computed unified diff attached to `RecentFileChange` when `--include-diffs` is set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InlineFileDiff {
+    pub lines: Vec<String>,
+    pub truncated: bool,
+    pub note: Option<String>,
+    pub diff_basis: String,
+    pub basis_label: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RecentReportOptions {
+    pub include_diffs: bool,
+    pub diff_limit: usize,
+}
+
+impl Default for RecentReportOptions {
+    fn default() -> Self {
+        Self {
+            include_diffs: false,
+            diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecentFileChange {
     pub workspace_id: String,
@@ -1481,6 +1952,8 @@ pub struct RecentFileChange {
     pub baseline_sha: Option<String>,
     pub current_sha: Option<String>,
     pub baseline_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<InlineFileDiff>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1512,8 +1985,16 @@ fn infer_action(
     }
 }
 
+struct InlineDiffBudget<'a> {
+    per_file_limit: usize,
+    remaining_total_lines: usize,
+    diff_basis: &'a str,
+    basis_prefix: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_file_change(
+    store: &Store,
     ws: &WorkspaceRecord,
     rel_path: &str,
     local_path: &str,
@@ -1522,50 +2003,108 @@ fn build_file_change(
     baseline: &ResolvedBaseline,
     after: &AfterState,
     window_start_ms: Option<i64>,
-) -> Option<RecentFileChange> {
+    mut inline_budget: Option<&mut InlineDiffBudget<'_>>,
+) -> Result<Option<RecentFileChange>> {
     if !baseline.existed && !after.existed {
-        return None;
+        return Ok(None);
     }
 
     let is_binary = baseline.is_binary || after.is_binary;
+    let mut inline_diff: Option<InlineFileDiff> = None;
+
     let (added, deleted) = if is_binary {
         if baseline.existed == after.existed {
             let same_meta = baseline.mtime_ms.is_some()
                 && baseline.mtime_ms == after.mtime_ms
                 && baseline.byte_len == after.byte_len;
             if same_meta {
-                return None;
+                return Ok(None);
             }
             if baseline.mtime_ms.is_none() {
                 if after.mtime_ms.is_none() && baseline.byte_len == after.byte_len {
-                    return None;
+                    return Ok(None);
                 }
                 if let (Some(start), Some(cur_m)) = (window_start_ms, after.mtime_ms) {
                     if cur_m < start {
-                        return None;
+                        return Ok(None);
                     }
                 }
             }
         }
+        if let Some(budget) = inline_budget.as_deref() {
+            let ftype = opened
+                .map(|o| o.file_type.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("binary");
+            let basis_label = format!("{} ({})", budget.basis_prefix, baseline.source);
+            inline_diff = Some(InlineFileDiff {
+                lines: Vec::new(),
+                truncated: false,
+                note: Some(format!("Binary or >1 MiB file ({ftype}) · {basis_label}")),
+                diff_basis: budget.diff_basis.to_string(),
+                basis_label,
+            });
+        }
         (0, 0)
     } else {
+        // Fast cryptographic unchanged short-circuit BEFORE reading blobs from SQLite!
         if baseline.existed == after.existed
             && baseline.sha.is_some()
             && baseline.sha == after.sha
         {
-            return None;
+            return Ok(None);
         }
-        let old_text = baseline.text.as_deref().unwrap_or("");
-        let new_text = after.text.as_deref().unwrap_or("");
-        let diff_out = diff::compute_unified_diff(old_text, new_text, 0);
-        if baseline.existed == after.existed
-            && diff_out.added == 0
-            && diff_out.deleted == 0
-            && diff_out.lines.is_empty()
-        {
-            return None;
+
+        let mut old_buf: Option<String> = None;
+        let mut new_buf: Option<String> = None;
+        let old_text = ensure_baseline_text(store, baseline, &mut old_buf)?;
+        let new_text = ensure_after_text(store, after, &mut new_buf)?;
+
+        if let Some(budget) = inline_budget.as_deref_mut().filter(|b| b.remaining_total_lines > 0) {
+            let unified = diff::compute_unified_diff(old_text, new_text, 3);
+            if baseline.existed == after.existed
+                && unified.added == 0
+                && unified.deleted == 0
+                && unified.lines.is_empty()
+            {
+                return Ok(None);
+            }
+            let total = unified.lines.len();
+            let limit = budget.per_file_limit;
+            let truncated = limit > 0 && total > limit;
+            let emit_count = if truncated { limit } else { total };
+            if emit_count <= budget.remaining_total_lines {
+                budget.remaining_total_lines -= emit_count;
+                let final_lines: Vec<String> = unified
+                    .lines
+                    .into_iter()
+                    .take(emit_count)
+                    .map(|l| sanitize_diff_line(&l))
+                    .collect();
+                let basis_label = format!("{} ({})", budget.basis_prefix, baseline.source);
+                let note = if truncated {
+                    Some(format!("Showing first {limit} of {total} diff lines"))
+                } else if final_lines.is_empty() {
+                    Some(format!("No content changes ({basis_label})"))
+                } else {
+                    None
+                };
+                inline_diff = Some(InlineFileDiff {
+                    lines: final_lines,
+                    truncated,
+                    note,
+                    diff_basis: budget.diff_basis.to_string(),
+                    basis_label,
+                });
+            }
+            (unified.added, unified.deleted)
+        } else {
+            let (a, d) = diff::compute_diff_stats(old_text, new_text);
+            if baseline.existed == after.existed && a == 0 && d == 0 {
+                return Ok(None);
+            }
+            (a, d)
         }
-        (diff_out.added, diff_out.deleted)
     };
 
     let depot_path = opened
@@ -1584,7 +2123,7 @@ fn build_file_change(
         });
     let action = infer_action(opened, baseline.existed, after.existed);
 
-    Some(RecentFileChange {
+    Ok(Some(RecentFileChange {
         workspace_id: ws.id.clone(),
         workspace_name: ws.name.clone(),
         p4client: ws.p4client.clone(),
@@ -1604,7 +2143,8 @@ fn build_file_change(
         baseline_sha: baseline.sha.clone(),
         current_sha: after.sha.clone(),
         baseline_source: baseline.source.clone(),
-    })
+        diff: inline_diff,
+    }))
 }
 
 fn rolling_window_since_ms(window: &str, now: i64, retention_hours: u64) -> Option<i64> {
@@ -1631,7 +2171,30 @@ pub fn build_recent_report(
     explicit_turn_id: Option<i64>,
     retention_hours: u64,
 ) -> Result<RecentReport> {
-    build_recent_report_at(
+    build_recent_report_with_options(
+        store,
+        runner,
+        ws_filter,
+        terminal_filter,
+        window,
+        explicit_turn_id,
+        retention_hours,
+        RecentReportOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_recent_report_with_options(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws_filter: Option<&WorkspaceRecord>,
+    terminal_filter: Option<&str>,
+    window: &str,
+    explicit_turn_id: Option<i64>,
+    retention_hours: u64,
+    options: RecentReportOptions,
+) -> Result<RecentReport> {
+    build_recent_report_at_with_options(
         store,
         runner,
         ws_filter,
@@ -1640,6 +2203,7 @@ pub fn build_recent_report(
         explicit_turn_id,
         retention_hours,
         now_ms(),
+        options,
     )
 }
 
@@ -1653,6 +2217,31 @@ pub fn build_recent_report_at(
     explicit_turn_id: Option<i64>,
     retention_hours: u64,
     now: i64,
+) -> Result<RecentReport> {
+    build_recent_report_at_with_options(
+        store,
+        runner,
+        ws_filter,
+        terminal_filter,
+        window,
+        explicit_turn_id,
+        retention_hours,
+        now,
+        RecentReportOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_recent_report_at_with_options(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws_filter: Option<&WorkspaceRecord>,
+    terminal_filter: Option<&str>,
+    window: &str,
+    explicit_turn_id: Option<i64>,
+    retention_hours: u64,
+    now: i64,
+    options: RecentReportOptions,
 ) -> Result<RecentReport> {
     let norm_window = {
         let trimmed = window.trim().to_ascii_lowercase();
@@ -1712,6 +2301,7 @@ pub fn build_recent_report_at(
     let mut files: Vec<RecentFileChange> = Vec::new();
     let mut resolved_ws_id = ws_filter.map(|w| w.id.clone());
     let mut resolved_ws_name = ws_filter.map(|w| w.name.clone());
+    let real_now = now_ms();
 
     if is_turn_window {
         if let Some(ref turn) = selected_turn {
@@ -1743,43 +2333,80 @@ pub fn build_recent_report_at(
             };
 
             let raw_baselines = store.list_turn_baselines(turn.id)?;
+            let mut inline_budget = if options.include_diffs {
+                Some(InlineDiffBudget {
+                    per_file_limit: options.diff_limit,
+                    remaining_total_lines: MAX_TOTAL_INLINE_DIFF_LINES,
+                    diff_basis: "turn",
+                    basis_prefix: format!("Turn #{}", turn.logical_turn),
+                })
+            } else {
+                None
+            };
 
             for ws in &target_workspaces {
+                let norm_root = NormalizedRoot::new(ws);
                 let baseline_map: HashMap<String, TurnFileBaselineRecord> = raw_baselines
                     .iter()
-                    .map(|b| (rel_key(ws, &b.rel_path), b.clone()))
+                    .map(|b| (norm_root.key(&b.rel_path), b.clone()))
                     .collect();
 
                 let opened_list = store.list_cached_opened_files(Some(&ws.p4client))?;
-                let mut opened_map: HashMap<String, CachedOpenedFile> = HashMap::new();
+                let mut opened_map: HashMap<String, (String, CachedOpenedFile)> =
+                    HashMap::with_capacity(opened_list.len());
                 for o in opened_list {
-                    if let Some(rel) = normalized_rel_for_opened(ws, &o) {
-                        opened_map.insert(rel_key(ws, &rel), o);
+                    if let Some(rel) = norm_root.normalized_rel_for_opened(ws, &o) {
+                        opened_map.insert(norm_root.key(&rel), (rel, o));
                     }
                 }
 
-                let turn_revs: Vec<FileRevisionRecord> = store
-                    .list_recent_file_revisions(&ws.id, turn.started_at_ms, None)?
-                    .into_iter()
-                    .filter(|r| r.observed_at_ms <= turn_end_cutoff)
-                    .collect();
+                // Batch-load all prior revisions at or before turn.started_at_ms (1 query)
+                let prior_revs =
+                    store.latest_file_revisions_at_or_before_all(&ws.id, turn.started_at_ms)?;
+                let mut prior_rev_map: HashMap<String, FileRevisionRecord> =
+                    HashMap::with_capacity(prior_revs.len());
+                for r in prior_revs {
+                    let k = norm_root.key(&r.rel_path);
+                    prior_rev_map.insert(k, r);
+                }
 
-                // Track hook-attributed edits per terminal to avoid multi-agent bleed
+                // Bounded range query for revisions during [turn.started_at_ms, turn_end_cutoff]
+                let turn_revs =
+                    store.list_file_revisions_in_range(&ws.id, turn.started_at_ms, turn_end_cutoff)?;
+
+                // Track hook-attributed edits, earliest hook_pre, and latest revision in turn
                 let mut this_term_hook_keys: HashSet<String> = HashSet::new();
                 let mut other_term_hook_keys: HashSet<String> = HashSet::new();
+                let mut hook_pre_map: HashMap<String, &FileRevisionRecord> = HashMap::new();
+                let mut latest_in_turn_map: HashMap<String, &FileRevisionRecord> = HashMap::new();
                 for r in &turn_revs {
+                    let k = norm_root.key(&r.rel_path);
                     if r.source.starts_with("hook_") {
-                        let k = rel_key(ws, &r.rel_path);
                         match r.terminal_id.as_deref() {
                             Some(tid) if tid == turn.terminal_id => {
-                                this_term_hook_keys.insert(k);
+                                this_term_hook_keys.insert(k.clone());
                             }
                             Some(_) => {
-                                other_term_hook_keys.insert(k);
+                                other_term_hook_keys.insert(k.clone());
                             }
                             None => {}
                         }
                     }
+                    if r.source == "hook_pre" {
+                        match hook_pre_map.entry(k.clone()) {
+                            std::collections::hash_map::Entry::Vacant(v) => {
+                                v.insert(r);
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut o) => {
+                                if o.get().terminal_id.as_deref() != Some(turn.terminal_id.as_str())
+                                    && r.terminal_id.as_deref() == Some(turn.terminal_id.as_str())
+                                {
+                                    o.insert(r);
+                                }
+                            }
+                        }
+                    }
+                    latest_in_turn_map.insert(k, r);
                 }
 
                 // Candidate union: baselines + turn_revs (+ opened only for live/latest turns)
@@ -1797,7 +2424,7 @@ pub fn build_recent_report_at(
                     );
                 }
                 for r in &turn_revs {
-                    let k = rel_key(ws, &r.rel_path);
+                    let k = norm_root.key(&r.rel_path);
                     cand_paths
                         .entry(k)
                         .and_modify(|e| {
@@ -1813,33 +2440,55 @@ pub fn build_recent_report_at(
                             )
                         });
                 }
-                for (k, o) in &opened_map {
-                    if let Some(rel) = normalized_rel_for_opened(ws, o) {
-                        if use_live_disk {
-                            cand_paths
-                                .entry(k.clone())
-                                .and_modify(|e| {
-                                    if e.1.is_none() {
-                                        e.1 = Some(o.depot_path.clone());
-                                    }
-                                    if e.2.is_none() {
-                                        e.2 = o.local_path.clone();
-                                    }
-                                })
-                                .or_insert_with(|| {
-                                    (rel, Some(o.depot_path.clone()), o.local_path.clone())
-                                });
-                        } else {
-                            cand_paths.entry(k.clone()).and_modify(|e| {
+                for (k, (rel, o)) in &opened_map {
+                    if use_live_disk {
+                        cand_paths
+                            .entry(k.clone())
+                            .and_modify(|e| {
                                 if e.1.is_none() {
                                     e.1 = Some(o.depot_path.clone());
                                 }
                                 if e.2.is_none() {
                                     e.2 = o.local_path.clone();
                                 }
+                            })
+                            .or_insert_with(|| {
+                                (rel.clone(), Some(o.depot_path.clone()), o.local_path.clone())
                             });
-                        }
+                    } else {
+                        cand_paths.entry(k.clone()).and_modify(|e| {
+                            if e.1.is_none() {
+                                e.1 = Some(o.depot_path.clone());
+                            }
+                            if e.2.is_none() {
+                                e.2 = o.local_path.clone();
+                            }
+                        });
                     }
+                }
+
+                // Parallel-prefetch any uncached p4_have baselines for files that will fall through to Step 4
+                let p4_fallback_items: Vec<(&str, &CachedOpenedFile)> = cand_paths
+                    .iter()
+                    .filter_map(|(k, (rel_path, _, _))| {
+                        if other_term_hook_keys.contains(k) && !this_term_hook_keys.contains(k) {
+                            if !this_term_hook_keys.is_empty() || !opened_map.contains_key(k) {
+                                return None;
+                            }
+                        }
+                        if baseline_map.contains_key(k)
+                            || prior_rev_map.contains_key(k)
+                            || hook_pre_map.contains_key(k)
+                        {
+                            return None;
+                        }
+                        opened_map
+                            .get(k)
+                            .map(|(_, o)| (rel_path.as_str(), o))
+                    })
+                    .collect();
+                if p4_fallback_items.len() >= 2 {
+                    let _ = prefetch_p4_have_baselines(store, runner, ws, &p4_fallback_items, now);
                 }
 
                 for (k, (rel_path, depot_fallback, local_hint)) in cand_paths {
@@ -1850,16 +2499,17 @@ pub fn build_recent_report_at(
                         }
                     }
 
-                    let opened = opened_map.get(&k);
+                    let opened = opened_map.get(&k).map(|(_, o)| o);
                     let baseline = resolve_baseline_for_turn_cached(
                         store,
                         runner,
                         ws,
-                        turn,
                         &rel_path,
+                        &k,
                         opened,
                         &baseline_map,
-                        &turn_revs,
+                        &prior_rev_map,
+                        &hook_pre_map,
                         now,
                     )?;
 
@@ -1872,18 +2522,26 @@ pub fn build_recent_report_at(
                     );
                     let ftype = opened.map(|o| o.file_type.as_str());
                     let after = if use_live_disk {
-                        read_live_after_state(&disk_path, ftype)?
-                    } else {
-                        read_revision_after_state(
-                            store,
-                            ws,
-                            &rel_path,
-                            turn_end_cutoff,
-                            Some(&baseline),
+                        let known_rev = latest_in_turn_map
+                            .get(&k)
+                            .copied()
+                            .or_else(|| prior_rev_map.get(&k));
+                        read_live_after_state_with_hint(
+                            &disk_path,
+                            ftype,
+                            known_rev,
+                            Some(real_now),
                         )?
+                    } else {
+                        let after_rev = latest_in_turn_map
+                            .get(&k)
+                            .copied()
+                            .or_else(|| prior_rev_map.get(&k));
+                        after_state_from_revision_lazy(after_rev, Some(&baseline))
                     };
 
                     if let Some(change) = build_file_change(
+                        store,
                         ws,
                         &rel_path,
                         &disk_path.to_string_lossy(),
@@ -1892,7 +2550,8 @@ pub fn build_recent_report_at(
                         &baseline,
                         &after,
                         Some(turn.started_at_ms),
-                    ) {
+                        inline_budget.as_mut(),
+                    )? {
                         files.push(change);
                     }
                 }
@@ -1909,6 +2568,8 @@ pub fn build_recent_report_at(
                 "15m",
                 since_ms,
                 now,
+                real_now,
+                options,
                 &mut files,
             )?;
         }
@@ -1923,6 +2584,8 @@ pub fn build_recent_report_at(
             &effective_window,
             since_ms,
             now,
+            real_now,
+            options,
             &mut files,
         )?;
     }
@@ -1938,12 +2601,14 @@ pub fn build_recent_report_at(
     let turn_summary = selected_turn
         .as_ref()
         .map(|t| RecentTurnSummary::from_record(t, Some(file_count)));
+    let estimated_counts =
+        estimate_turn_file_counts_batch(store, &raw_turns, selected_id, ws_filter, now)?;
     let mut available_turns: Vec<RecentTurnSummary> = Vec::with_capacity(raw_turns.len());
     for t in &raw_turns {
         let fc = if Some(t.id) == selected_id {
             file_count
         } else {
-            estimate_turn_file_count(store, t, ws_filter, now)?
+            estimated_counts.get(&t.id).copied().unwrap_or(0)
         };
         available_turns.push(RecentTurnSummary::from_record(t, Some(fc)));
     }
@@ -1964,160 +2629,260 @@ pub fn build_recent_report_at(
     })
 }
 
-fn estimate_turn_file_count(
+/// Batched O(R log R) file-count estimator across all `available_turns` using at most
+/// 1 baselines query + 2 revision queries per referenced workspace instead of O(T² × F) queries.
+fn estimate_turn_file_counts_batch(
     store: &Store,
-    turn: &AgentTurnRecord,
+    turns: &[AgentTurnRecord],
+    selected_id: Option<i64>,
     ws_filter: Option<&WorkspaceRecord>,
     now: i64,
-) -> Result<usize> {
-    let cutoff_ms = turn.ended_at_ms.unwrap_or(now);
-    let target_workspaces: Vec<WorkspaceRecord> = if let Some(ws) = ws_filter {
-        vec![ws.clone()]
-    } else if let Some(ref wid) = turn.workspace_id {
-        match store.get_workspace_by_id_or_name(wid)? {
-            Some(ws) => vec![ws],
-            None => store.list_workspaces()?,
+) -> Result<HashMap<i64, usize>> {
+    let mut counts: HashMap<i64, usize> = HashMap::with_capacity(turns.len());
+    let pending_turns: Vec<&AgentTurnRecord> = turns
+        .iter()
+        .filter(|t| Some(t.id) != selected_id)
+        .collect();
+    if pending_turns.is_empty() {
+        return Ok(counts);
+    }
+
+    // Load workspaces once
+    let all_workspaces: Vec<WorkspaceRecord> = match ws_filter {
+        Some(ws) => vec![ws.clone()],
+        None => store.list_workspaces()?,
+    };
+    let ws_by_id: HashMap<&str, &WorkspaceRecord> = all_workspaces
+        .iter()
+        .map(|w| (w.id.as_str(), w))
+        .collect();
+    let norm_roots: HashMap<&str, NormalizedRoot> = all_workspaces
+        .iter()
+        .map(|w| (w.id.as_str(), NormalizedRoot::new(w)))
+        .collect();
+
+    // Load all baselines for all pending turns in ONE SQL query
+    let turn_ids: Vec<i64> = pending_turns.iter().map(|t| t.id).collect();
+    let all_baselines = store.list_turn_baselines_for_turns(&turn_ids)?;
+    let mut baselines_by_turn: HashMap<i64, Vec<TurnFileBaselineRecord>> = HashMap::new();
+    for b in all_baselines {
+        baselines_by_turn.entry(b.turn_id).or_default().push(b);
+    }
+
+    // Determine [min_start, max_cutoff] per workspace across pending turns
+    let mut ws_ranges: HashMap<&str, (i64, i64)> = HashMap::new();
+    let resolve_turn_ws_ids = |t: &AgentTurnRecord| -> Vec<&str> {
+        if let Some(ws) = ws_filter {
+            vec![ws.id.as_str()]
+        } else if let Some(ref wid) = t.workspace_id {
+            if let Some(ws) = ws_by_id.get(wid.as_str()) {
+                vec![ws.id.as_str()]
+            } else {
+                all_workspaces.iter().map(|w| w.id.as_str()).collect()
+            }
+        } else {
+            all_workspaces.iter().map(|w| w.id.as_str()).collect()
         }
-    } else {
-        store.list_workspaces()?
     };
 
-    let raw_baselines = store.list_turn_baselines(turn.id)?;
-    let multi_ws = target_workspaces.len() > 1;
-    let mut changed_count = 0usize;
-
-    for ws in &target_workspaces {
-        let baseline_map: HashMap<String, &TurnFileBaselineRecord> = raw_baselines
-            .iter()
-            .filter(|b| {
-                !multi_ws
-                    || b.local_path.is_empty()
-                    || normalize_rel_path(ws, Path::new(&b.local_path)).is_some()
-            })
-            .map(|b| (rel_key(ws, &b.rel_path), b))
-            .collect();
-
-        let turn_revs: Vec<FileRevisionRecord> = store
-            .list_recent_file_revisions(&ws.id, turn.started_at_ms, None)?
-            .into_iter()
-            .filter(|r| r.observed_at_ms <= cutoff_ms)
-            .collect();
-
-        let mut this_term_hook_keys: HashSet<String> = HashSet::new();
-        let mut other_term_hook_keys: HashSet<String> = HashSet::new();
-        let mut latest_in_turn: HashMap<String, &FileRevisionRecord> = HashMap::new();
-        let mut first_hook_pre: HashMap<String, &FileRevisionRecord> = HashMap::new();
-
-        for r in &turn_revs {
-            let k = rel_key(ws, &r.rel_path);
-            if r.source.starts_with("hook_") {
-                match r.terminal_id.as_deref() {
-                    Some(tid) if tid == turn.terminal_id => {
-                        this_term_hook_keys.insert(k.clone());
+    for t in &pending_turns {
+        let cutoff = t.ended_at_ms.unwrap_or(now);
+        for wid in resolve_turn_ws_ids(t) {
+            ws_ranges
+                .entry(wid)
+                .and_modify(|(mn, mx)| {
+                    if t.started_at_ms < *mn {
+                        *mn = t.started_at_ms;
                     }
-                    Some(_) => {
-                        other_term_hook_keys.insert(k.clone());
+                    if cutoff > *mx {
+                        *mx = cutoff;
                     }
-                    None => {}
-                }
-            }
-            if r.source == "hook_pre" {
-                match first_hook_pre.entry(k.clone()) {
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        v.insert(r);
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut o) => {
-                        if o.get().terminal_id.as_deref() != Some(turn.terminal_id.as_str())
-                            && r.terminal_id.as_deref() == Some(turn.terminal_id.as_str())
-                        {
-                            o.insert(r);
-                        }
-                    }
-                }
-            }
-            latest_in_turn.insert(k, r);
+                })
+                .or_insert((t.started_at_ms, cutoff));
         }
+    }
 
-        let mut cand_paths: BTreeMap<String, String> = BTreeMap::new();
-        for (k, b) in &baseline_map {
-            cand_paths.insert(k.clone(), b.rel_path.clone());
-        }
-        for (k, r) in &latest_in_turn {
-            cand_paths
-                .entry(k.clone())
-                .or_insert_with(|| r.rel_path.clone());
-        }
+    // Per workspace, load:
+    // 1. Latest revision per file at or before min_start
+    // 2. All revisions in [min_start, max_cutoff]
+    // Build a sorted revision timeline per file key for O(log R) point-in-time lookups.
+    struct WsRevIndex {
+        in_range: Vec<FileRevisionRecord>,
+        by_key: HashMap<String, Vec<FileRevisionRecord>>,
+    }
 
-        for (k, rel_path) in cand_paths {
-            if other_term_hook_keys.contains(&k) && !this_term_hook_keys.contains(&k) {
-                continue;
-            }
-
-            let owned_after;
-            let after_opt: Option<&FileRevisionRecord> = match latest_in_turn.get(&k) {
-                Some(r) => Some(*r),
-                None => {
-                    owned_after =
-                        store.latest_file_revision_at_or_before(&ws.id, &rel_path, cutoff_ms)?;
-                    owned_after.as_ref()
-                }
-            };
-
-            let Some(after) = after_opt else {
-                continue;
-            };
-
-            let changed = if let Some(b) = baseline_map.get(&k) {
-                if b.existed != after.existed {
-                    true
-                } else if !b.existed && !after.existed {
-                    false
-                } else if after.is_binary || b.baseline_sha.is_none() {
-                    let prior_at_start = store.latest_file_revision_at_or_before(
-                        &ws.id,
-                        &rel_path,
-                        turn.started_at_ms,
-                    )?;
-                    match prior_at_start {
-                        Some(prior) => {
-                            after.mtime_ms != prior.mtime_ms || after.byte_len != prior.byte_len
-                        }
-                        None => after.mtime_ms >= turn.started_at_ms,
-                    }
-                } else {
-                    b.baseline_sha != after.blob_sha
-                }
+    impl WsRevIndex {
+        fn latest_at_or_before(&self, key: &str, ts: i64) -> Option<&FileRevisionRecord> {
+            let list = self.by_key.get(key)?;
+            let idx = list.partition_point(|r| r.observed_at_ms <= ts);
+            if idx == 0 {
+                None
             } else {
-                let prior = store.latest_file_revision_at_or_before(
-                    &ws.id,
-                    &rel_path,
-                    turn.started_at_ms,
-                )?;
-                let ref_rev = prior.as_ref().or_else(|| first_hook_pre.get(&k).copied());
-                match ref_rev {
-                    Some(base_rev) => {
-                        if base_rev.existed != after.existed {
-                            true
-                        } else if !base_rev.existed && !after.existed {
-                            false
-                        } else if base_rev.is_binary || after.is_binary {
-                            after.mtime_ms != base_rev.mtime_ms
-                                || after.byte_len != base_rev.byte_len
-                        } else {
-                            base_rev.blob_sha != after.blob_sha
-                        }
-                    }
-                    None => after.existed,
-                }
-            };
-
-            if changed {
-                changed_count += 1;
+                Some(&list[idx - 1])
             }
         }
     }
 
-    Ok(changed_count)
+    let mut ws_indices: HashMap<&str, WsRevIndex> = HashMap::with_capacity(ws_ranges.len());
+    for (wid, (min_start, max_cutoff)) in ws_ranges {
+        let norm = &norm_roots[wid];
+        let prior = store.latest_file_revisions_at_or_before_all(wid, min_start)?;
+        let in_range = store.list_file_revisions_in_range(wid, min_start, max_cutoff)?;
+
+        let mut by_key: HashMap<String, Vec<FileRevisionRecord>> = HashMap::new();
+        for r in prior {
+            let k = norm.key(&r.rel_path);
+            by_key.entry(k).or_default().push(r);
+        }
+        for r in &in_range {
+            let k = norm.key(&r.rel_path);
+            let entry = by_key.entry(k).or_default();
+            if entry.last().is_none_or(|prev| prev.id != r.id) {
+                entry.push(r.clone());
+            }
+        }
+        ws_indices.insert(wid, WsRevIndex { in_range, by_key });
+    }
+
+    for turn in pending_turns {
+        let cutoff_ms = turn.ended_at_ms.unwrap_or(now);
+        let turn_ws_ids = resolve_turn_ws_ids(turn);
+        let multi_ws = turn_ws_ids.len() > 1;
+        let raw_baselines = baselines_by_turn
+            .get(&turn.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut changed_count = 0usize;
+
+        for wid in turn_ws_ids {
+            let norm = &norm_roots[wid];
+            let Some(ws_idx) = ws_indices.get(wid) else {
+                continue;
+            };
+
+            let baseline_map: HashMap<String, &TurnFileBaselineRecord> = raw_baselines
+                .iter()
+                .filter(|b| {
+                    !multi_ws
+                        || b.local_path.is_empty()
+                        || norm.normalize(Path::new(&b.local_path)).is_some()
+                })
+                .map(|b| (norm.key(&b.rel_path), b))
+                .collect();
+
+            // Binary-search exact slice of revisions in [turn.started_at_ms, cutoff_ms]
+            let start_pos = ws_idx
+                .in_range
+                .partition_point(|r| r.observed_at_ms < turn.started_at_ms);
+            let end_pos = ws_idx
+                .in_range
+                .partition_point(|r| r.observed_at_ms <= cutoff_ms);
+            let turn_revs = &ws_idx.in_range[start_pos..end_pos];
+
+            let mut this_term_hook_keys: HashSet<String> = HashSet::new();
+            let mut other_term_hook_keys: HashSet<String> = HashSet::new();
+            let mut latest_in_turn: HashMap<String, &FileRevisionRecord> = HashMap::new();
+            let mut first_hook_pre: HashMap<String, &FileRevisionRecord> = HashMap::new();
+
+            for r in turn_revs {
+                let k = norm.key(&r.rel_path);
+                if r.source.starts_with("hook_") {
+                    match r.terminal_id.as_deref() {
+                        Some(tid) if tid == turn.terminal_id => {
+                            this_term_hook_keys.insert(k.clone());
+                        }
+                        Some(_) => {
+                            other_term_hook_keys.insert(k.clone());
+                        }
+                        None => {}
+                    }
+                }
+                if r.source == "hook_pre" {
+                    match first_hook_pre.entry(k.clone()) {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(r);
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut o) => {
+                            if o.get().terminal_id.as_deref() != Some(turn.terminal_id.as_str())
+                                && r.terminal_id.as_deref() == Some(turn.terminal_id.as_str())
+                            {
+                                o.insert(r);
+                            }
+                        }
+                    }
+                }
+                latest_in_turn.insert(k, r);
+            }
+
+            let mut cand_keys: HashSet<String> =
+                HashSet::with_capacity(baseline_map.len() + latest_in_turn.len());
+            for k in baseline_map.keys() {
+                cand_keys.insert(k.clone());
+            }
+            for k in latest_in_turn.keys() {
+                cand_keys.insert(k.clone());
+            }
+
+            for k in cand_keys {
+                if other_term_hook_keys.contains(&k) && !this_term_hook_keys.contains(&k) {
+                    continue;
+                }
+
+                let after_opt = latest_in_turn
+                    .get(&k)
+                    .copied()
+                    .or_else(|| ws_idx.latest_at_or_before(&k, cutoff_ms));
+
+                let Some(after) = after_opt else {
+                    continue;
+                };
+
+                let changed = if let Some(b) = baseline_map.get(&k) {
+                    if b.existed != after.existed {
+                        true
+                    } else if !b.existed && !after.existed {
+                        false
+                    } else if after.is_binary || b.baseline_sha.is_none() {
+                        match ws_idx.latest_at_or_before(&k, turn.started_at_ms) {
+                            Some(prior) => {
+                                after.mtime_ms != prior.mtime_ms
+                                    || after.byte_len != prior.byte_len
+                            }
+                            None => after.mtime_ms >= turn.started_at_ms,
+                        }
+                    } else {
+                        b.baseline_sha != after.blob_sha
+                    }
+                } else {
+                    let prior = ws_idx.latest_at_or_before(&k, turn.started_at_ms);
+                    let ref_rev = prior.or_else(|| first_hook_pre.get(&k).copied());
+                    match ref_rev {
+                        Some(base_rev) => {
+                            if base_rev.existed != after.existed {
+                                true
+                            } else if !base_rev.existed && !after.existed {
+                                false
+                            } else if base_rev.is_binary || after.is_binary {
+                                after.mtime_ms != base_rev.mtime_ms
+                                    || after.byte_len != base_rev.byte_len
+                            } else {
+                                base_rev.blob_sha != after.blob_sha
+                            }
+                        }
+                        None => after.existed,
+                    }
+                };
+
+                if changed {
+                    changed_count += 1;
+                }
+            }
+        }
+
+        counts.insert(turn.id, changed_count);
+    }
+
+    Ok(counts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2129,6 +2894,8 @@ fn collect_rolling_window_changes(
     effective_window: &str,
     since_ms: i64,
     now: i64,
+    real_now: i64,
+    options: RecentReportOptions,
     out: &mut Vec<RecentFileChange>,
 ) -> Result<()> {
     let target_workspaces: Vec<WorkspaceRecord> = match ws_filter {
@@ -2136,14 +2903,35 @@ fn collect_rolling_window_changes(
         None => store.list_workspaces()?,
     };
     let is_all = effective_window == "all";
+    let mut inline_budget = if options.include_diffs {
+        Some(InlineDiffBudget {
+            per_file_limit: options.diff_limit,
+            remaining_total_lines: MAX_TOTAL_INLINE_DIFF_LINES,
+            diff_basis: "window",
+            basis_prefix: format!("Since {}", format_epoch_ms_label(since_ms)),
+        })
+    } else {
+        None
+    };
 
     for ws in &target_workspaces {
+        let norm_root = NormalizedRoot::new(ws);
         let opened_list = store.list_cached_opened_files(Some(&ws.p4client))?;
-        let mut opened_map: HashMap<String, CachedOpenedFile> = HashMap::new();
+        let mut opened_map: HashMap<String, (String, CachedOpenedFile)> =
+            HashMap::with_capacity(opened_list.len());
         for o in opened_list {
-            if let Some(rel) = normalized_rel_for_opened(ws, &o) {
-                opened_map.insert(rel_key(ws, &rel), o);
+            if let Some(rel) = norm_root.normalized_rel_for_opened(ws, &o) {
+                opened_map.insert(norm_root.key(&rel), (rel, o));
             }
+        }
+
+        // Batch-load latest revisions at or before since_ms (1 query)
+        let prior_revs = store.latest_file_revisions_at_or_before_all(&ws.id, since_ms)?;
+        let mut prior_rev_map: HashMap<String, FileRevisionRecord> =
+            HashMap::with_capacity(prior_revs.len());
+        for r in prior_revs {
+            let k = norm_root.key(&r.rel_path);
+            prior_rev_map.insert(k, r);
         }
 
         // Fetch ALL recent workspace revisions so workspace-level tree_poll / checkpoint_tick
@@ -2152,10 +2940,16 @@ fn collect_rolling_window_changes(
 
         let mut this_term_hook_keys: HashSet<String> = HashSet::new();
         let mut other_term_hook_keys: HashSet<String> = HashSet::new();
-        if let Some(want_term) = terminal_filter {
-            for r in &recent_revs {
+        let mut hook_pre_map: HashMap<String, &FileRevisionRecord> = HashMap::new();
+        let mut latest_recent_map: HashMap<String, &FileRevisionRecord> = HashMap::new();
+        for r in &recent_revs {
+            let k = norm_root.key(&r.rel_path);
+            if r.source == "hook_pre" {
+                hook_pre_map.entry(k.clone()).or_insert(r);
+            }
+            latest_recent_map.insert(k.clone(), r);
+            if let Some(want_term) = terminal_filter {
                 if r.source.starts_with("hook_") {
-                    let k = rel_key(ws, &r.rel_path);
                     match r.terminal_id.as_deref() {
                         Some(tid) if tid == want_term => {
                             this_term_hook_keys.insert(k);
@@ -2177,7 +2971,7 @@ fn collect_rolling_window_changes(
             BTreeMap::new();
 
         for r in &recent_revs {
-            let k = rel_key(ws, &r.rel_path);
+            let k = norm_root.key(&r.rel_path);
             if is_claimed_by_other(&k) {
                 continue;
             }
@@ -2206,39 +3000,55 @@ fn collect_rolling_window_changes(
                 });
         }
 
-        for (k, o) in &opened_map {
+        for (k, (rel, o)) in &opened_map {
             if is_claimed_by_other(k) {
                 continue;
             }
-            if let Some(rel) = normalized_rel_for_opened(ws, o) {
-                let disk_path = resolve_local_disk_path(ws, &rel, o.local_path.as_deref());
-                let disk_recent = file_mtime_ms(&disk_path).is_some_and(|m| m >= since_ms);
-                if is_all || rev_keys.contains(k) || disk_recent {
-                    cand_paths
-                        .entry(k.clone())
-                        .and_modify(|e| {
-                            if e.1.is_none() {
-                                e.1 = Some(o.depot_path.clone());
-                            }
-                            if e.2.is_none() {
-                                e.2 = o.local_path.clone();
-                            }
-                        })
-                        .or_insert_with(|| (rel, Some(o.depot_path.clone()), o.local_path.clone()));
-                }
+            let disk_path = resolve_local_disk_path(ws, rel, o.local_path.as_deref());
+            let disk_recent = file_mtime_ms(&disk_path).is_some_and(|m| m >= since_ms);
+            if is_all || rev_keys.contains(k) || disk_recent {
+                cand_paths
+                    .entry(k.clone())
+                    .and_modify(|e| {
+                        if e.1.is_none() {
+                            e.1 = Some(o.depot_path.clone());
+                        }
+                        if e.2.is_none() {
+                            e.2 = o.local_path.clone();
+                        }
+                    })
+                    .or_insert_with(|| {
+                        (rel.clone(), Some(o.depot_path.clone()), o.local_path.clone())
+                    });
             }
         }
 
+        // Parallel-prefetch uncached p4_have baselines for rolling window fallback
+        let p4_fallback_items: Vec<(&str, &CachedOpenedFile)> = cand_paths
+            .iter()
+            .filter_map(|(k, (rel_path, _, _))| {
+                if prior_rev_map.contains_key(k) || hook_pre_map.contains_key(k) {
+                    return None;
+                }
+                opened_map.get(k).map(|(_, o)| (rel_path.as_str(), o))
+            })
+            .collect();
+        if p4_fallback_items.len() >= 2 {
+            let _ = prefetch_p4_have_baselines(store, runner, ws, &p4_fallback_items, now);
+        }
+
         for (k, (rel_path, depot_fallback, local_hint)) in cand_paths {
-            let opened = opened_map.get(&k);
+            let opened = opened_map.get(&k).map(|(_, o)| o);
             let baseline = resolve_baseline_for_since_ms(
                 store,
                 runner,
                 ws,
                 since_ms,
                 &rel_path,
+                &k,
                 opened,
-                Some(&recent_revs),
+                Some(&prior_rev_map),
+                Some(&hook_pre_map),
                 now,
             )?;
 
@@ -2250,7 +3060,12 @@ fn collect_rolling_window_changes(
                     .or(local_hint.as_deref()),
             );
             let ftype = opened.map(|o| o.file_type.as_str());
-            let after = read_live_after_state(&disk_path, ftype)?;
+            let known_rev = latest_recent_map
+                .get(&k)
+                .copied()
+                .or_else(|| prior_rev_map.get(&k));
+            let after =
+                read_live_after_state_with_hint(&disk_path, ftype, known_rev, Some(real_now))?;
 
             // When no prior_rev existed before since_ms in a bounded window, require an in-window
             // revision or in-window disk mtime so stale opened files don't leak into 5m/15m/1h.
@@ -2263,6 +3078,7 @@ fn collect_rolling_window_changes(
             }
 
             if let Some(change) = build_file_change(
+                store,
                 ws,
                 &rel_path,
                 &disk_path.to_string_lossy(),
@@ -2271,7 +3087,8 @@ fn collect_rolling_window_changes(
                 &baseline,
                 &after,
                 Some(since_ms),
-            ) {
+                inline_budget.as_mut(),
+            )? {
                 out.push(change);
             }
         }
@@ -2303,26 +3120,43 @@ pub fn compute_recent_file_diff(
         return Err(anyhow!("either --depot or --rel-path must be provided"));
     }
 
-    let opened_files = store.list_cached_opened_files(Some(&ws.p4client))?;
+    let norm_root = NormalizedRoot::new(ws);
     let norm_rel_opt = match rel_opt {
         Some(rp) => Some(
-            normalize_rel_path(ws, Path::new(rp))
+            norm_root
+                .normalize(Path::new(rp))
                 .ok_or_else(|| anyhow!("path `{rp}` is outside workspace `{}`", ws.name))?,
         ),
         None => None,
     };
 
+    // O(1) lookup when depot_opt is supplied, or indexed client_file/local_path match when rel_opt is supplied
     let opened_meta: Option<CachedOpenedFile> = if let Some(dp) = depot_opt {
-        opened_files
-            .into_iter()
-            .find(|f| f.depot_path.eq_ignore_ascii_case(dp))
+        store.get_cached_opened_file_by_depot(&ws.p4client, dp)?
     } else if let Some(ref target_rel) = norm_rel_opt {
-        let tk = rel_key(ws, target_rel);
-        opened_files.into_iter().find(|f| {
-            normalized_rel_for_opened(ws, f)
-                .map(|r| rel_key(ws, &r) == tk)
-                .unwrap_or(false)
-        })
+        let expected_client = format!("//{}/{}", ws.p4client, target_rel);
+        let expected_local = Path::new(&ws.root_path)
+            .join(target_rel)
+            .to_string_lossy()
+            .to_string();
+        if let Some(hit) = store.get_cached_opened_file_by_client_or_local(
+            &ws.p4client,
+            &expected_client,
+            &expected_local,
+        )? {
+            Some(hit)
+        } else {
+            let tk = norm_root.key(target_rel);
+            store
+                .list_cached_opened_files(Some(&ws.p4client))?
+                .into_iter()
+                .find(|f| {
+                    norm_root
+                        .normalized_rel_for_opened(ws, f)
+                        .map(|r| norm_root.key(&r) == tk)
+                        .unwrap_or(false)
+                })
+        }
     } else {
         None
     };
@@ -2330,11 +3164,17 @@ pub fn compute_recent_file_diff(
     let rel_path = if let Some(rp) = norm_rel_opt {
         rp
     } else if let Some(ref o) = opened_meta {
-        normalized_rel_for_opened(ws, o)
-            .unwrap_or_else(|| derive_rel_path(ws, &o.depot_path, o.client_file.as_deref(), o.local_path.as_deref()))
+        norm_root.normalized_rel_for_opened(ws, o).unwrap_or_else(|| {
+            derive_rel_path(
+                ws,
+                &o.depot_path,
+                o.client_file.as_deref(),
+                o.local_path.as_deref(),
+            )
+        })
     } else if let Some(dp) = depot_opt {
         let derived = derive_rel_path(ws, dp, None, None);
-        normalize_rel_path(ws, Path::new(&derived)).unwrap_or(derived)
+        norm_root.normalize(Path::new(&derived)).unwrap_or(derived)
     } else {
         return Err(anyhow!("unable to resolve workspace-relative path"));
     };
@@ -2356,7 +3196,16 @@ pub fn compute_recent_file_diff(
         let turn = store
             .get_turn_by_id(turn_id)?
             .ok_or_else(|| anyhow!("turn #{turn_id} not found"))?;
-        let base = resolve_baseline_for_turn(store, runner, ws, &turn, &rel_path, opened_meta.as_ref())?;
+        let base = resolve_baseline_for_turn_single(
+            store,
+            runner,
+            ws,
+            &turn,
+            &rel_path,
+            opened_meta.as_ref(),
+            now,
+            false,
+        )?;
 
         let latest_for_term = store
             .list_turns(Some(&turn.terminal_id), turn.workspace_id.as_deref(), 1)?
@@ -2371,7 +3220,7 @@ pub fn compute_recent_file_diff(
         let aft = if turn_is_live || is_latest {
             read_live_after_state(&disk_path, ftype)?
         } else {
-            read_revision_after_state(
+            read_revision_after_state_lazy(
                 store,
                 ws,
                 &rel_path,
@@ -2382,13 +3231,16 @@ pub fn compute_recent_file_diff(
         let label = format!("Turn #{} ({})", turn.logical_turn, base.source);
         (base, aft, "turn".to_string(), label)
     } else if let Some(ms) = since_ms {
+        let tk = norm_root.key(&rel_path);
         let base = resolve_baseline_for_since_ms(
             store,
             runner,
             ws,
             ms,
             &rel_path,
+            &tk,
             opened_meta.as_ref(),
+            None,
             None,
             now,
         )?;
@@ -2397,7 +3249,7 @@ pub fn compute_recent_file_diff(
         (base, aft, "window".to_string(), label)
     } else {
         let base = if let Some(ref o) = opened_meta {
-            resolve_p4_have_baseline(store, runner, ws, &rel_path, o, now)?.unwrap_or(
+            resolve_p4_have_baseline(store, runner, ws, &rel_path, o, now, false)?.unwrap_or(
                 ResolvedBaseline {
                     sha: None,
                     text: Some(String::new()),
@@ -2468,8 +3320,40 @@ pub fn compute_recent_file_diff(
         });
     }
 
-    let old_text = baseline.text.as_deref().unwrap_or("");
-    let new_text = after.text.as_deref().unwrap_or("");
+    // Fast unchanged short-circuit before fetching content_blobs or running Myers diff
+    if baseline.existed == after.existed
+        && baseline.sha.is_some()
+        && baseline.sha == after.sha
+    {
+        return Ok(FileDiffResult {
+            workspace_id: ws.id.clone(),
+            workspace_name: ws.name.clone(),
+            p4client: ws.p4client.clone(),
+            depot_path,
+            rel_path,
+            change,
+            action,
+            file_type,
+            have_rev: opened_meta.as_ref().and_then(|o| o.have_rev),
+            head_rev: opened_meta.as_ref().and_then(|o| o.head_rev),
+            exclusive: opened_meta.as_ref().is_some_and(|o| o.exclusive),
+            our_lock: opened_meta.as_ref().is_some_and(|o| o.our_lock),
+            other_lock: opened_meta.as_ref().is_some_and(|o| o.other_lock),
+            is_binary: false,
+            added: 0,
+            deleted: 0,
+            truncated: false,
+            note: Some(format!("No content changes ({basis_label})")),
+            lines: Vec::new(),
+            diff_basis: Some(diff_basis),
+            basis_label: Some(basis_label),
+        });
+    }
+
+    let mut old_buf: Option<String> = None;
+    let mut new_buf: Option<String> = None;
+    let old_text = ensure_baseline_text(store, &baseline, &mut old_buf)?;
+    let new_text = ensure_after_text(store, &after, &mut new_buf)?;
     let unified = diff::compute_unified_diff(old_text, new_text, 3);
     let total = unified.lines.len();
     let truncated = limit > 0 && total > limit;
@@ -3564,5 +4448,149 @@ mod tests {
         assert!(report_paths.contains(&"Source/TextToBin.dat"));
         assert!(!report_paths.contains(&"Source/Reverted.cpp"));
         assert!(!report_paths.contains(&"Content/Untouched.bin"));
+    }
+
+    #[test]
+    fn test_build_recent_report_include_diffs_matches_file_diff_and_parallel_p4_prefetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = make_ws(&dir.path().to_string_lossy());
+        store.upsert_workspace(&ws).unwrap();
+
+        let f1 = dir.path().join("Source/Combat.cpp");
+        let f2 = dir.path().join("Source/Movement.cpp");
+        fs::create_dir_all(f1.parent().unwrap()).unwrap();
+        fs::write(&f1, "int a = 1;\nint b = 2;\nint c = 3;\n").unwrap();
+        fs::write(&f2, "float speed = 10.0f;\n").unwrap();
+
+        store
+            .replace_opened_files_for_client(
+                &ws.p4client,
+                &[
+                    make_opened(&ws, "Source/Combat.cpp", "edit", "text", Some(1)),
+                    make_opened(&ws, "Source/Movement.cpp", "edit", "text", Some(1)),
+                ],
+            )
+            .unwrap();
+
+        let t0 = 1_700_000_000_000i64;
+        let (turn1, _) = record_turn_start(
+            &store,
+            &ws,
+            &default_ignore_patterns(),
+            "t1",
+            "claude",
+            1,
+            t0,
+        )
+        .unwrap();
+        fs::write(&f1, "int a = 1;\nint b = 20;\nint c = 3;\nint d = 4;\n").unwrap();
+        fs::write(&f2, "float speed = 25.0f;\n").unwrap();
+        record_turn_end(
+            &store,
+            &ws,
+            &default_ignore_patterns(),
+            "t1",
+            "claude",
+            1,
+            "done",
+            t0 + 2_000,
+        )
+        .unwrap();
+
+        // Without include_diffs: diff field is None
+        let plain = build_recent_report_at(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t1"),
+            "last-turn",
+            None,
+            168,
+            t0 + 3_000,
+        )
+        .unwrap();
+        assert_eq!(plain.files.len(), 2);
+        assert!(plain.files.iter().all(|f| f.diff.is_none()));
+
+        // With include_diffs: inline diff lines match compute_recent_file_diff verbatim
+        let with_diffs = build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t1"),
+            "last-turn",
+            None,
+            168,
+            t0 + 3_000,
+            RecentReportOptions {
+                include_diffs: true,
+                diff_limit: 1500,
+            },
+        )
+        .unwrap();
+        assert_eq!(with_diffs.files.len(), 2);
+        for rf in &with_diffs.files {
+            let inline = rf.diff.as_ref().expect("inline diff must be populated");
+            let single = compute_recent_file_diff(
+                &store,
+                &MockP4Runner::default(),
+                &ws,
+                rf.depot_path.as_deref(),
+                Some(&rf.rel_path),
+                Some(turn1.id),
+                None,
+                1500,
+            )
+            .unwrap();
+            assert_eq!(inline.lines, single.lines);
+            assert_eq!(inline.diff_basis, "turn");
+            assert_eq!(inline.basis_label, single.basis_label.unwrap());
+            assert_eq!(rf.added, single.added);
+            assert_eq!(rf.deleted, single.deleted);
+        }
+
+        // Verify parallel p4_have prefetch populates depot_rev_blobs for multiple cold files
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = Store::open_in_memory().unwrap();
+        let ws2 = make_ws(&dir2.path().to_string_lossy());
+        store2.upsert_workspace(&ws2).unwrap();
+        let mut opened = Vec::new();
+        for i in 0..4 {
+            let rel = format!("Source/Cold_{i}.cpp");
+            let p = dir2.path().join(&rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, format!("int v = {i};\n")).unwrap();
+            opened.push(make_opened(&ws2, &rel, "edit", "text", Some(1)));
+        }
+        store2
+            .replace_opened_files_for_client(&ws2.p4client, &opened)
+            .unwrap();
+        store2
+            .begin_or_continue_turn("t2", "claude", Some(&ws2.id), 1, t0, BLOCKED_COALESCE_MS)
+            .unwrap();
+        let runner = MockP4Runner::default().with_response("print", "int v = -1;\n");
+        let cold_rep = build_recent_report_at_with_options(
+            &store2,
+            &runner,
+            Some(&ws2),
+            Some("t2"),
+            "last-turn",
+            None,
+            168,
+            t0 + 1_000,
+            RecentReportOptions {
+                include_diffs: true,
+                diff_limit: 1500,
+            },
+        )
+        .unwrap();
+        assert_eq!(cold_rep.files.len(), 4);
+        for i in 0..4 {
+            let cached = store2
+                .get_depot_rev_blob(&format!("//depot/Game/Source/Cold_{i}.cpp"), 1)
+                .unwrap();
+            assert!(cached.is_some(), "parallel prefetch must cache Cold_{i}.cpp#1");
+        }
     }
 }

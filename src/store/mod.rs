@@ -652,6 +652,61 @@ impl Store {
         Ok(out)
     }
 
+    pub fn get_cached_opened_file_by_depot(
+        &self,
+        p4client: &str,
+        depot_path: &str,
+    ) -> Result<Option<CachedOpenedFile>> {
+        let exact = self
+            .conn
+            .query_row(
+                "SELECT depot_path, p4client, p4user, action, cl_number, file_type,
+                        have_rev, head_rev, our_lock, other_lock, exclusive, unresolved, local_path, client_file, updated_at
+                 FROM opened_files_cache
+                 WHERE depot_path = ?1 AND p4client = ?2",
+                params![depot_path, p4client],
+                row_to_cached_opened,
+            )
+            .optional()?;
+        if exact.is_some() {
+            return Ok(exact);
+        }
+        let ci = self
+            .conn
+            .query_row(
+                "SELECT depot_path, p4client, p4user, action, cl_number, file_type,
+                        have_rev, head_rev, our_lock, other_lock, exclusive, unresolved, local_path, client_file, updated_at
+                 FROM opened_files_cache
+                 WHERE LOWER(depot_path) = LOWER(?1) AND p4client = ?2
+                 LIMIT 1",
+                params![depot_path, p4client],
+                row_to_cached_opened,
+            )
+            .optional()?;
+        Ok(ci)
+    }
+
+    pub fn get_cached_opened_file_by_client_or_local(
+        &self,
+        p4client: &str,
+        client_file: &str,
+        local_path: &str,
+    ) -> Result<Option<CachedOpenedFile>> {
+        let hit = self
+            .conn
+            .query_row(
+                "SELECT depot_path, p4client, p4user, action, cl_number, file_type,
+                        have_rev, head_rev, our_lock, other_lock, exclusive, unresolved, local_path, client_file, updated_at
+                 FROM opened_files_cache
+                 WHERE p4client = ?1 AND (client_file = ?2 OR local_path = ?3)
+                 LIMIT 1",
+                params![p4client, client_file, local_path],
+                row_to_cached_opened,
+            )
+            .optional()?;
+        Ok(hit)
+    }
+
     /// Detect files currently cached as open in OTHER registered local workspaces.
     pub fn find_local_cached_overlaps(
         &self,
@@ -1247,6 +1302,140 @@ impl Store {
         Ok(out)
     }
 
+    pub fn list_file_revisions_in_range(
+        &self,
+        workspace_id: &str,
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<Vec<FileRevisionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                    existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                    terminal_id, turn_num, source
+             FROM file_revisions
+             WHERE workspace_id = ?1 AND observed_at_ms >= ?2 AND observed_at_ms <= ?3
+             ORDER BY observed_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![workspace_id, since_ms, until_ms], row_to_file_revision)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn latest_file_revisions_at_or_before_all(
+        &self,
+        workspace_id: &str,
+        cutoff_ms: i64,
+    ) -> Result<Vec<FileRevisionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                    existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                    terminal_id, turn_num, source
+             FROM (
+                 SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                        existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                        terminal_id, turn_num, source,
+                        ROW_NUMBER() OVER (PARTITION BY rel_path ORDER BY observed_at_ms DESC, id DESC) AS rn
+                 FROM file_revisions
+                 WHERE workspace_id = ?1 AND observed_at_ms <= ?2
+             )
+             WHERE rn = 1",
+        )?;
+        let rows = stmt.query_map(params![workspace_id, cutoff_ms], row_to_file_revision)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn earliest_hook_pre_revision(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        start_ms: i64,
+        end_ms: i64,
+        preferred_terminal: Option<&str>,
+        case_insensitive: bool,
+    ) -> Result<Option<FileRevisionRecord>> {
+        if let Some(tid) = preferred_terminal {
+            let hit = self
+                .conn
+                .query_row(
+                    "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                            existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                            terminal_id, turn_num, source
+                     FROM file_revisions
+                     WHERE workspace_id = ?1 AND rel_path = ?2 AND source = 'hook_pre'
+                       AND observed_at_ms >= ?3 AND observed_at_ms <= ?4 AND terminal_id = ?5
+                     ORDER BY observed_at_ms ASC, id ASC
+                     LIMIT 1",
+                    params![workspace_id, rel_path, start_ms, end_ms, tid],
+                    row_to_file_revision,
+                )
+                .optional()?;
+            if hit.is_some() {
+                return Ok(hit);
+            }
+            if case_insensitive {
+                let ci_hit = self
+                    .conn
+                    .query_row(
+                        "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                                existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                                terminal_id, turn_num, source
+                         FROM file_revisions
+                         WHERE workspace_id = ?1 AND LOWER(rel_path) = LOWER(?2) AND source = 'hook_pre'
+                           AND observed_at_ms >= ?3 AND observed_at_ms <= ?4 AND terminal_id = ?5
+                         ORDER BY observed_at_ms ASC, id ASC
+                         LIMIT 1",
+                        params![workspace_id, rel_path, start_ms, end_ms, tid],
+                        row_to_file_revision,
+                    )
+                    .optional()?;
+                if ci_hit.is_some() {
+                    return Ok(ci_hit);
+                }
+            }
+        }
+        let exact = self
+            .conn
+            .query_row(
+                "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                        existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                        terminal_id, turn_num, source
+                 FROM file_revisions
+                 WHERE workspace_id = ?1 AND rel_path = ?2 AND source = 'hook_pre'
+                   AND observed_at_ms >= ?3 AND observed_at_ms <= ?4
+                 ORDER BY observed_at_ms ASC, id ASC
+                 LIMIT 1",
+                params![workspace_id, rel_path, start_ms, end_ms],
+                row_to_file_revision,
+            )
+            .optional()?;
+        if exact.is_some() || !case_insensitive {
+            return Ok(exact);
+        }
+        let ci = self
+            .conn
+            .query_row(
+                "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                        existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                        terminal_id, turn_num, source
+                 FROM file_revisions
+                 WHERE workspace_id = ?1 AND LOWER(rel_path) = LOWER(?2) AND source = 'hook_pre'
+                   AND observed_at_ms >= ?3 AND observed_at_ms <= ?4
+                 ORDER BY observed_at_ms ASC, id ASC
+                 LIMIT 1",
+                params![workspace_id, rel_path, start_ms, end_ms],
+                row_to_file_revision,
+            )
+            .optional()?;
+        Ok(ci)
+    }
+
     pub fn list_distinct_recent_paths(
         &self,
         workspace_id: &str,
@@ -1668,6 +1857,62 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![turn_id], row_to_turn_file_baseline)?;
         let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_turn_baseline(
+        &self,
+        turn_id: i64,
+        rel_path: &str,
+        case_insensitive: bool,
+    ) -> Result<Option<TurnFileBaselineRecord>> {
+        let exact = self
+            .conn
+            .query_row(
+                "SELECT turn_id, rel_path, depot_path, local_path, baseline_sha, existed
+                 FROM turn_file_baselines
+                 WHERE turn_id = ?1 AND rel_path = ?2",
+                params![turn_id, rel_path],
+                row_to_turn_file_baseline,
+            )
+            .optional()?;
+        if exact.is_some() || !case_insensitive {
+            return Ok(exact);
+        }
+        let ci = self
+            .conn
+            .query_row(
+                "SELECT turn_id, rel_path, depot_path, local_path, baseline_sha, existed
+                 FROM turn_file_baselines
+                 WHERE turn_id = ?1 AND LOWER(rel_path) = LOWER(?2)
+                 LIMIT 1",
+                params![turn_id, rel_path],
+                row_to_turn_file_baseline,
+            )
+            .optional()?;
+        Ok(ci)
+    }
+
+    pub fn list_turn_baselines_for_turns(
+        &self,
+        turn_ids: &[i64],
+    ) -> Result<Vec<TurnFileBaselineRecord>> {
+        if turn_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; turn_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT turn_id, rel_path, depot_path, local_path, baseline_sha, existed
+             FROM turn_file_baselines
+             WHERE turn_id IN ({placeholders})
+             ORDER BY turn_id ASC, rel_path ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut out = Vec::new();
+        let rows = stmt.query_map(rusqlite::params_from_iter(turn_ids.iter()), row_to_turn_file_baseline)?;
         for row in rows {
             out.push(row?);
         }

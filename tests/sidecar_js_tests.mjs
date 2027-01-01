@@ -14,6 +14,7 @@ import {
   mergeSpans,
   buildUnifiedRows,
   buildSplitRows,
+  buildSplitRowsFromUnified,
   diffWidth,
   splitDiffWidth,
   palette,
@@ -6715,4 +6716,184 @@ test("GPUI panel.js R3: keyboard shortcuts T / Shift+t (turn picker), g (agent p
   assert.ok(helpMenu.some((m) => m.shortcut === "← / → · h / l"), "expected ← / → · h / l in shortcuts overlay");
   assert.ok(helpMenu.some((m) => m.shortcut === "T"), "expected T in shortcuts overlay");
   assert.ok(helpMenu.some((m) => m.shortcut === "g"), "expected g in shortcuts overlay");
+});
+
+test("Performance: buildSplitRowsFromUnified matches buildSplitRows identically and px.js fetchRecent supports includeDiffs", async () => {
+  const sample = [
+    "@@ -10,5 +10,6 @@ void UCombat::Fire()",
+    "     const float Base = 1.0f;",
+    "-    float Dmg = Base * 2.0f;",
+    "+    float Dmg = Base * 3.5f;",
+    "+    ApplyCrit(Dmg);",
+    "     return;",
+  ];
+  const unified = buildUnifiedRows(sample, "Game/Combat.cpp");
+  const fromUnified = buildSplitRowsFromUnified(unified);
+  const direct = buildSplitRows(sample, "Game/Combat.cpp");
+  assert.deepEqual(fromUnified, direct);
+
+  const calls = [];
+  const px = loadPxModule({
+    exec: async (cmd, args, opts) => {
+      calls.push({ cmd, args: Array.from(args), opts: { ...opts } });
+      return { code: 0, stdout: JSON.stringify({ files: [] }), stderr: "" };
+    },
+  });
+  await px.fetchRecent(
+    { cwd: "/work/ws-1", on: null },
+    { window: "last-turn", includeDiffs: true, diffLimit: 1500 },
+  );
+  assert.deepEqual(calls[0].args, [
+    "recent", "--window", "last-turn", "--include-diffs", "--diff-limit", "1500", "--json",
+  ]);
+});
+
+test("Performance: panel.js + diff.js consume inline diffs and shared DIFF_CACHE with ZERO duplicate fetchFileDiff calls, and start fetchRecent in parallel with fetchTree", async () => {
+  const inlineReport = {
+    generated_at: "2027-01-01T08:00:00Z",
+    window: "last-turn",
+    effective_window: "last-turn",
+    fallback_note: null,
+    terminal_id: "t1",
+    workspace_id: "ws-1",
+    workspace_name: "agent-combat",
+    turn: {
+      id: 30,
+      logical_turn: 3,
+      terminal_id: "t1",
+      agent_name: "claude",
+      workspace_id: "ws-1",
+      status: "done",
+      end_state: "done",
+      started_at_ms: 1700000000000,
+      ended_at_ms: 1700000010000,
+      is_live: false,
+      file_count: 2,
+    },
+    available_turns: [
+      { id: 30, logical_turn: 3, terminal_id: "t1", agent_name: "claude", workspace_id: "ws-1", status: "done", is_live: false, file_count: 2 },
+    ],
+    files: [
+      {
+        workspace_id: "ws-1",
+        workspace_name: "agent-combat",
+        p4client: "dev_combat",
+        depot_path: "//depot/Game/Combat.cpp",
+        rel_path: "Game/Combat.cpp",
+        local_path: "/work/ws-1/Game/Combat.cpp",
+        action: "edit",
+        cl: "501",
+        file_type: "text",
+        is_opened: true,
+        is_binary: false,
+        existed_before: true,
+        existed_after: true,
+        added: 1,
+        deleted: 1,
+        modified_at_ms: 1700000009000,
+        baseline_source: "turn_start",
+        diff: {
+          lines: ["@@ -1,2 +1,2 @@", "-int dmg = 10;", "+int dmg = 20;", " return dmg;"],
+          truncated: false,
+          note: null,
+          diff_basis: "turn",
+          basis_label: "Turn #3 (turn_start)",
+        },
+      },
+      {
+        workspace_id: "ws-1",
+        workspace_name: "agent-combat",
+        p4client: "dev_combat",
+        depot_path: "//depot/Game/Dash.cpp",
+        rel_path: "Game/Dash.cpp",
+        local_path: "/work/ws-1/Game/Dash.cpp",
+        action: "edit",
+        cl: "501",
+        file_type: "text",
+        is_opened: true,
+        is_binary: false,
+        existed_before: true,
+        existed_after: true,
+        added: 1,
+        deleted: 0,
+        modified_at_ms: 1700000008000,
+        baseline_source: "turn_start",
+        diff: {
+          lines: ["@@ -1,1 +1,2 @@", " float dash = 1.0f;", "+float bonus = 2.0f;"],
+          truncated: false,
+          note: null,
+          diff_basis: "turn",
+          basis_label: "Turn #3 (turn_start)",
+        },
+      },
+    ],
+  };
+
+  let resolveTree = null;
+  const sharedState = new Map();
+  const storage = new Map([["px-sidecar-recent-mode:local", "last-turn"]]);
+  const env = loadPanelModule({
+    sharedState,
+    storage,
+    fetchTree: () => new Promise((r) => { resolveTree = r; }),
+    fetchRecent: async () => inlineReport,
+    fetchFileDiff: async () => {
+      throw new Error("should not be called when inline diffs + shared cache hit");
+    },
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 3, cwd: "/work/ws-1" }],
+  });
+  const diffEnv = loadDiffModule({
+    sharedState,
+    fetchFileDiff: async () => ({
+      lines: ["@@ -1,1 +1,1 @@", "-manual", "+manual"],
+      added: 1,
+      deleted: 1,
+      is_binary: false,
+      note: null,
+      basis_label: "Turn #3 (turn_start)",
+    }),
+  });
+
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  // Flush microtasks WITHOUT resolving fetchTree yet: fetchRecent must already run and render in parallel!
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(env.recentFetches.length, 1, "last-turn mode must start fetchRecent in parallel without waiting for slow fetchTree");
+  assert.equal(env.recentFetches[0].opts.includeDiffs, true, "recent mode must request includeDiffs");
+  assert.equal(panel.diff.rows.length > 0, true, "panel must render inline diff immediately with zero fetchFileDiff calls");
+  assert.equal(env.diffLoads.length, 0, "panel must make ZERO fetchFileDiff calls when inline diff is present");
+
+  // Wide DiffPane renders the SAME selected file from shared DIFF_CACHE with ZERO fetchFileDiff calls!
+  const paneCx = makeTestCx();
+  const pane = new diffEnv.DiffPane();
+  pane.init(paneCx);
+  pane.render(paneCx);
+  await paneCx.flush();
+  assert.equal(pane.rawLines.length, 4, "DiffPane must populate rawLines synchronously from shared DIFF_CACHE");
+  assert.equal(diffEnv.diffLoads.length, 0, "DiffPane must make ZERO duplicate fetchFileDiff calls on shared cache hit");
+
+  // Stepping to file #2 in panel and rendering DiffPane ALSO uses ZERO fetchFileDiff calls!
+  panel.command("next", cx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(panel.selKey, "rf:ws-1\0Game/Dash.cpp");
+  assert.equal(panel.diff.rows.length > 0, true);
+  assert.equal(env.diffLoads.length, 0);
+
+  pane.render(paneCx);
+  await paneCx.flush();
+  assert.equal(pane.rawLines.length, 3);
+  assert.equal(diffEnv.diffLoads.length, 0);
+
+  // Manual refresh `r` in DiffPane bypasses shared cache and calls fetchFileDiff
+  pane.refresh(paneCx);
+  await paneCx.flush();
+  assert.equal(diffEnv.diffLoads.length, 1, "manual refresh must bypass cache and fetch fresh diff");
+
+  // Cleanly resolve pending tree promise
+  resolveTree({ generated_at: "2027-01-01T08:00:00Z", cached: false, workspaces: [], active_overlaps: [], pending_approvals: [] });
+  await cx.flush();
 });

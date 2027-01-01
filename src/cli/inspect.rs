@@ -769,10 +769,7 @@ pub fn compute_file_diff(
     let p4 = P4Client::new(runner, scope_for_ws(ws));
 
     // Resolve file metadata from local SQLite cache first, falling back to read-only `p4 fstat -Op` / `describe -S -s`
-    let cached = store
-        .list_cached_opened_files(Some(&ws.p4client))?
-        .into_iter()
-        .find(|f| f.depot_path.eq_ignore_ascii_case(depot_path));
+    let cached = store.get_cached_opened_file_by_depot(&ws.p4client, depot_path)?;
 
     let (
         mut action,
@@ -1169,7 +1166,7 @@ pub fn cmd_file_diff(ctx: &AppContext, args: FileDiffArgs) -> Result<i32> {
     };
 
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        println!("{}", serde_json::to_string(&result)?);
         return Ok(EXIT_OK);
     }
 
