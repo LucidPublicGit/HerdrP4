@@ -362,6 +362,10 @@ pub fn cmd_shelve_handoff(ctx: &AppContext, args: ShelveHandoffArgs) -> Result<i
         workspace_id: worker_ws.id.clone(),
         session_id: existing_cl.as_ref().and_then(|c| c.session_id.clone()),
         task_key: existing_cl.as_ref().and_then(|c| c.task_key.clone()),
+        kind: existing_cl
+            .as_ref()
+            .map(|c| c.kind.clone())
+            .unwrap_or_default(),
         status: "pending".to_string(),
         description: desc,
         shelved: true,
@@ -387,7 +391,7 @@ pub fn cmd_shelve_handoff(ctx: &AppContext, args: ShelveHandoffArgs) -> Result<i
     if let Some(ref rev) = reviewer_ws {
         unshelve_commands.push(format!("cd \"{}\"", rev.root_path));
         unshelve_commands.push(format!(
-            "px claim-cl --workspace {} --task review-cl-{} --description \"Review handoff of CL #{}\"",
+            "px claim-cl --workspace {} --task review-cl-{} --kind review --description \"Review handoff of CL #{}\"",
             rev.id, worker_cl, worker_cl
         ));
         unshelve_commands.push(format!(
@@ -400,7 +404,7 @@ pub fn cmd_shelve_handoff(ctx: &AppContext, args: ShelveHandoffArgs) -> Result<i
         ));
 
         if args.execute {
-            let claimed = crate::cli::changelist::claim_cl_core(
+            let claimed = crate::cli::changelist::claim_cl_core_with_kind(
                 &ctx.store,
                 ctx.runner(),
                 rev,
@@ -409,6 +413,7 @@ pub fn cmd_shelve_handoff(ctx: &AppContext, args: ShelveHandoffArgs) -> Result<i
                 None,
                 Some("reviewer"),
                 false,
+                Some("review"),
             )?;
             let rev_p4 = P4Client::new(ctx.runner(), ctx.scope_for(rev));
             rev_p4.unshelve_cl(worker_cl, Some(claimed.cl_number))?;

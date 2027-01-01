@@ -17,8 +17,27 @@ const FILE_ROW = 26;
 const PREFS = "perforce-sidecar.prefs";
 const ACTION_ERROR = "perforce-sidecar.action-error";
 const CVD_KEY = "px-sidecar-cvd";
+const FILTER_KEY_PREFIX = "px-sidecar-filters:";
 const DEFAULT_ALERT_LIMIT = 3;
-const FILTERS = ["all", "alerts", "workers", "reviewers"];
+const FILTER_PRESETS = ["all", "alerts", "overlaps", "work", "review", "shelved"];
+const KIND_VALUES = new Set(["work", "review", "shelved", "default"]);
+const STATUS_VALUES = new Set(["alerts", "overlaps", "locked", "outdated", "unresolved", "binary"]);
+const ACTION_VALUES = new Set(["edit", "add", "delete", "move"]);
+const KIND_LABELS = { work: "Work", review: "Review", shelved: "Shelved", default: "Default" };
+const STATUS_LABELS = {
+  alerts: "Alerts",
+  overlaps: "Overlaps",
+  locked: "Locks",
+  outdated: "Outdated",
+  unresolved: "Unresolved",
+  binary: "Binary",
+};
+const ACTION_LABELS = {
+  edit: "Edit",
+  add: "Add",
+  delete: "Delete",
+  move: "Move/Int",
+};
 const { MOD, SELECTION } = PX;
 
 function visibleMod(node, mod) {
@@ -32,16 +51,77 @@ function visibleMod(node, mod) {
 const fileKey = (wsId, depot) => `${wsId}\0${depot}`;
 
 const isOutdated = (f) => f.have_rev != null && f.head_rev != null && f.have_rev < f.head_rev;
+const isLocked = (f) => Boolean(f.exclusive || f.our_lock || f.other_lock);
+const hasOverlaps = (f) => (f.overlaps?.length ?? 0) > 0;
+const isBinaryFile = (f) => (typeof PX.isBinary === "function"
+  ? PX.isBinary(f.file_type)
+  : /binary|apple|resource/i.test(f.file_type || ""));
+
+function normalizeActionGroup(action) {
+  const a = String(action || "").trim().toLowerCase();
+  if (a === "edit") return "edit";
+  if (a === "add" || a === "import") return "add";
+  if (a === "delete" || a === "purge" || a === "archive") return "delete";
+  if (a === "move/add" || a === "move/delete" || a === "integrate" || a === "branch" || a === "move") return "move";
+  return "other";
+}
 
 function isAlertFile(f) {
   return Boolean(
-    (f.overlaps?.length ?? 0) > 0 ||
-    f.exclusive ||
-    f.our_lock ||
-    f.other_lock ||
+    hasOverlaps(f) ||
+    isLocked(f) ||
     isOutdated(f) ||
     f.unresolved
   );
+}
+
+export function clKind(ws, cl) {
+  const explicit = String(cl?.kind || "").trim().toLowerCase();
+  if (explicit === "review" || explicit === "work") return explicit;
+  const taskKey = String(cl?.task_key || "").trim().toLowerCase();
+  if (taskKey.startsWith("review") || taskKey.includes("review-")) return "review";
+  const desc = String(cl?.description || "").toLowerCase();
+  if (
+    desc.includes("#review") ||
+    desc.includes("[review]") ||
+    /(^|\s)review:/.test(desc) ||
+    desc.includes("review handoff") ||
+    desc.includes("unshelved from")
+  ) {
+    return "review";
+  }
+  return String(ws?.role || "").toLowerCase() === "reviewer" ? "review" : "work";
+}
+
+function matchesKindFacet(ws, cl, kind) {
+  if (kind === "work") return clKind(ws, cl) === "work";
+  if (kind === "review") return clKind(ws, cl) === "review";
+  if (kind === "shelved") return Boolean(cl.shelved);
+  if (kind === "default") return cl.change === "default";
+  return false;
+}
+
+function matchesStatusFacet(f, status) {
+  if (status === "alerts") return isAlertFile(f);
+  if (status === "overlaps") return hasOverlaps(f);
+  if (status === "locked") return isLocked(f);
+  if (status === "outdated") return isOutdated(f);
+  if (status === "unresolved") return Boolean(f.unresolved);
+  if (status === "binary") return isBinaryFile(f);
+  return false;
+}
+
+function matchesActionFacet(f, action) {
+  return normalizeActionGroup(f.action) === action;
+}
+
+function emptyFilterCounts() {
+  return {
+    ws: new Map(),
+    kind: { work: 0, review: 0, shelved: 0, default: 0 },
+    status: { alerts: 0, overlaps: 0, locked: 0, outdated: 0, unresolved: 0, binary: 0 },
+    action: { edit: 0, add: 0, delete: 0, move: 0 },
+  };
 }
 
 function storageGet(key) {
@@ -233,7 +313,12 @@ export class Panel {
     this.fileBy = new Map();
     this.visibleFileKeys = new Set();
     this.alertFileCount = 0;
-    this.filter = "all";
+    this.hasMixedRoles = false;
+    this.wsFilter = new Set();
+    this.kindFilter = new Set();
+    this.statusFilter = new Set();
+    this.actionFilter = new Set();
+    this.filterCounts = emptyFilterCounts();
     this.alertsOpen = false;
     this.alertsShowAll = false;
     this.error = null;
@@ -241,6 +326,127 @@ export class Panel {
     this.selKey = null;
     this.picked = false;
     this.diff = emptyDiff(false);
+  }
+
+  filterStorageKey() {
+    return this.space ? `${FILTER_KEY_PREFIX}${this.space}` : null;
+  }
+
+  loadFilters() {
+    const key = this.filterStorageKey();
+    if (!key) return;
+    const saved = loadJsonStorage(key, null);
+    if (!saved || typeof saved !== "object") return;
+    this.wsFilter = new Set(Array.isArray(saved.ws) ? saved.ws.map(String) : []);
+    this.kindFilter = new Set(
+      Array.isArray(saved.kind) ? saved.kind.filter((k) => KIND_VALUES.has(k)) : []
+    );
+    this.statusFilter = new Set(
+      Array.isArray(saved.status) ? saved.status.filter((s) => STATUS_VALUES.has(s)) : []
+    );
+    this.actionFilter = new Set(
+      Array.isArray(saved.action) ? saved.action.filter((a) => ACTION_VALUES.has(a)) : []
+    );
+  }
+
+  saveFilters() {
+    const key = this.filterStorageKey();
+    if (!key) return;
+    storageSet(key, JSON.stringify({
+      ws: [...this.wsFilter],
+      kind: [...this.kindFilter],
+      status: [...this.statusFilter],
+      action: [...this.actionFilter],
+    }));
+  }
+
+  hasActiveFilters() {
+    return (
+      this.wsFilter.size > 0 ||
+      this.kindFilter.size > 0 ||
+      this.statusFilter.size > 0 ||
+      this.actionFilter.size > 0
+    );
+  }
+
+  matchesWsFilter(ws) {
+    return this.wsFilter.size === 0 || this.wsFilter.has(ws.workspace_id);
+  }
+
+  matchesKindFilter(ws, cl) {
+    if (this.kindFilter.size === 0) return true;
+    for (const k of this.kindFilter) {
+      if (matchesKindFacet(ws, cl, k)) return true;
+    }
+    return false;
+  }
+
+  matchesStatusFilter(f) {
+    if (this.statusFilter.size === 0) return true;
+    for (const s of this.statusFilter) {
+      if (matchesStatusFacet(f, s)) return true;
+    }
+    return false;
+  }
+
+  matchesActionFilter(f) {
+    if (this.actionFilter.size === 0) return true;
+    for (const a of this.actionFilter) {
+      if (matchesActionFacet(f, a)) return true;
+    }
+    return false;
+  }
+
+  activeFilterEntries() {
+    const entries = [];
+    for (const wsId of this.wsFilter) {
+      const ws = this.wsBy.get(wsId);
+      entries.push({
+        id: `ws-${wsId}`,
+        label: ws?.name || wsId,
+        remove: (cx) => this.toggleWsFilter(wsId, cx),
+      });
+    }
+    for (const k of this.kindFilter) {
+      entries.push({
+        id: `kind-${k}`,
+        label: KIND_LABELS[k] || k,
+        remove: (cx) => this.toggleKindFilter(k, cx),
+      });
+    }
+    for (const s of this.statusFilter) {
+      entries.push({
+        id: `status-${s}`,
+        label: STATUS_LABELS[s] || s,
+        remove: (cx) => this.toggleStatusFilter(s, cx),
+      });
+    }
+    for (const a of this.actionFilter) {
+      entries.push({
+        id: `action-${a}`,
+        label: ACTION_LABELS[a] || a,
+        remove: (cx) => this.toggleActionFilter(a, cx),
+      });
+    }
+    return entries;
+  }
+
+  activeFilterLabels() {
+    return this.activeFilterEntries().map((e) => e.label);
+  }
+
+  currentPreset() {
+    if (!this.hasActiveFilters()) return "all";
+    if (this.wsFilter.size === 0 && this.kindFilter.size === 0 && this.actionFilter.size === 0 && this.statusFilter.size === 1) {
+      if (this.statusFilter.has("alerts")) return "alerts";
+      if (this.statusFilter.has("overlaps")) return "overlaps";
+    }
+    if (this.wsFilter.size === 0 && this.statusFilter.size === 0 && this.actionFilter.size === 0 && this.kindFilter.size === 1) {
+      if (this.kindFilter.has("work")) return "work";
+      if (this.kindFilter.has("review")) return "review";
+      if (this.kindFilter.has("shelved")) return "shelved";
+    }
+    return null;
   }
 
   isShown() { return visibleMod(layout(), MOD); }
@@ -286,6 +492,7 @@ export class Panel {
     if (space.id !== this.space) {
       this.space = space.id;
       this.reset();
+      this.loadFilters();
     }
     this.target = target;
     const runId = ++this.runId;
@@ -383,9 +590,8 @@ export class Panel {
     cx.notify();
   }
 
-  setFilter(next, cx) {
-    if (this.filter === next) return;
-    this.filter = next;
+  afterFilterChange(cx) {
+    this.saveFilters();
     this.rebuild();
     if (this.selKey && !this.visibleFileKeys.has(this.selKey)) {
       const first = this.firstFileEntry();
@@ -399,6 +605,61 @@ export class Panel {
     cx.notify();
   }
 
+  clearFilters(cx) {
+    if (!this.hasActiveFilters()) return;
+    this.wsFilter.clear();
+    this.kindFilter.clear();
+    this.statusFilter.clear();
+    this.actionFilter.clear();
+    this.afterFilterChange(cx);
+  }
+
+  clearWsFilter(cx) {
+    if (this.wsFilter.size === 0) return;
+    this.wsFilter.clear();
+    this.afterFilterChange(cx);
+  }
+
+  toggleWsFilter(wsId, cx) {
+    if (this.wsFilter.has(wsId)) this.wsFilter.delete(wsId);
+    else this.wsFilter.add(wsId);
+    this.afterFilterChange(cx);
+  }
+
+  toggleKindFilter(kind, cx) {
+    if (!KIND_VALUES.has(kind)) return;
+    if (this.kindFilter.has(kind)) this.kindFilter.delete(kind);
+    else this.kindFilter.add(kind);
+    this.afterFilterChange(cx);
+  }
+
+  toggleStatusFilter(status, cx) {
+    if (!STATUS_VALUES.has(status)) return;
+    if (this.statusFilter.has(status)) this.statusFilter.delete(status);
+    else this.statusFilter.add(status);
+    this.afterFilterChange(cx);
+  }
+
+  toggleActionFilter(action, cx) {
+    if (!ACTION_VALUES.has(action)) return;
+    if (this.actionFilter.has(action)) this.actionFilter.delete(action);
+    else this.actionFilter.add(action);
+    this.afterFilterChange(cx);
+  }
+
+  applyPreset(preset, cx) {
+    this.wsFilter.clear();
+    this.kindFilter.clear();
+    this.statusFilter.clear();
+    this.actionFilter.clear();
+    if (preset === "alerts" || preset === "overlaps") {
+      this.statusFilter.add(preset);
+    } else if (preset === "work" || preset === "review" || preset === "shelved") {
+      this.kindFilter.add(preset);
+    }
+    this.afterFilterChange(cx);
+  }
+
   rebuild() {
     const rows = [];
     this.wsBy = new Map();
@@ -408,8 +669,14 @@ export class Panel {
     let alertCount = 0;
 
     const workspaces = this.tree?.workspaces ?? [];
+    const activeOverlaps = this.tree?.active_overlaps ?? [];
+    const roleSet = new Set();
+    const validWsIds = new Set();
+
     for (const ws of workspaces) {
+      validWsIds.add(ws.workspace_id);
       this.wsBy.set(ws.workspace_id, ws);
+      roleSet.add(String(ws.role || "worker").toLowerCase());
       for (const cl of ws.changelists ?? []) {
         const ck = `${ws.workspace_id}\0${cl.change}`;
         this.clBy.set(ck, { ws, cl });
@@ -421,36 +688,146 @@ export class Panel {
       }
     }
     this.alertFileCount = alertCount;
+    this.hasMixedRoles = roleSet.size > 1;
+
+    // Prune stale persisted workspace filter IDs if workspace list is loaded.
+    if (this.loaded && workspaces.length > 0 && this.wsFilter.size > 0) {
+      let pruned = false;
+      for (const id of [...this.wsFilter]) {
+        if (!validWsIds.has(id)) {
+          this.wsFilter.delete(id);
+          pruned = true;
+        }
+      }
+      if (pruned) this.saveFilters();
+    }
+
+    const counts = emptyFilterCounts();
+    const activeFileFilter = this.statusFilter.size > 0 || this.actionFilter.size > 0;
+    const activeNonWsFilter = this.kindFilter.size > 0 || activeFileFilter;
 
     for (const ws of workspaces) {
-      const role = String(ws.role || "").toLowerCase();
-      if (this.filter === "workers" && role === "reviewer") continue;
-      if (this.filter === "reviewers" && role !== "reviewer") continue;
+      const wsOk = this.matchesWsFilter(ws);
+      const clientLower = String(ws.p4client || "").toLowerCase();
+      const wsOvFromTree = clientLower
+        ? activeOverlaps.filter(
+            (o) =>
+              String(o.primary_client || "").toLowerCase() === clientLower ||
+              String(o.conflicting_client || "").toLowerCase() === clientLower
+          ).length
+        : 0;
+
+      let wsTotalFiles = 0;
+      let wsCrossMatchedFiles = 0;
+      let wsHasFileOverlap = false;
+      let wsAlertCount = 0;
+      let wsOverlapCount = 0;
+      let wsNonOvAlertCount = 0;
 
       const matchedCls = [];
-      let wsFileCount = 0;
+      let wsMatchedFiles = 0;
+
       for (const cl of ws.changelists ?? []) {
-        const files = this.filter === "alerts"
-          ? (cl.files ?? []).filter(isAlertFile)
-          : (cl.files ?? []);
-        if (this.filter === "alerts" && !files.length) continue;
-        wsFileCount += files.length;
-        matchedCls.push({ cl, files });
+        const kind = clKind(ws, cl);
+        const kindOk = this.matchesKindFilter(ws, cl);
+        const clFiles = cl.files ?? [];
+        const matchedFiles = [];
+        let clAlertCount = 0;
+        let clOverlapCount = 0;
+
+        for (const f of clFiles) {
+          wsTotalFiles++;
+          const statusOk = this.matchesStatusFilter(f);
+          const actionOk = this.matchesActionFilter(f);
+          const fOv = hasOverlaps(f);
+          const fAlert = isAlertFile(f);
+
+          if (fOv) wsHasFileOverlap = true;
+
+          // Cross-facet count for workspace pill (ignores wsFilter, applies kind + status + action)
+          if (kindOk && statusOk && actionOk) wsCrossMatchedFiles++;
+
+          // Cross-facet counts for kind pills (applies ws + status + action, ignores kindFilter)
+          if (wsOk && statusOk && actionOk) {
+            if (kind === "work") counts.kind.work++;
+            if (kind === "review") counts.kind.review++;
+            if (cl.shelved) counts.kind.shelved++;
+            if (cl.change === "default") counts.kind.default++;
+          }
+
+          // Cross-facet counts for status pills (applies ws + kind + action, ignores statusFilter)
+          if (wsOk && kindOk && actionOk) {
+            if (fAlert) counts.status.alerts++;
+            if (fOv) counts.status.overlaps++;
+            if (isLocked(f)) counts.status.locked++;
+            if (isOutdated(f)) counts.status.outdated++;
+            if (f.unresolved) counts.status.unresolved++;
+            if (isBinaryFile(f)) counts.status.binary++;
+          }
+
+          // Cross-facet counts for action pills (applies ws + kind + status, ignores actionFilter)
+          if (wsOk && kindOk && statusOk) {
+            const actGroup = normalizeActionGroup(f.action);
+            if (actGroup in counts.action) counts.action[actGroup]++;
+          }
+
+          if (wsOk && kindOk && statusOk && actionOk) {
+            matchedFiles.push(f);
+            if (fAlert) clAlertCount++;
+            if (fOv) clOverlapCount++;
+          }
+        }
+
+        if (wsOk && kindOk) {
+          if (activeFileFilter && matchedFiles.length === 0) continue;
+          wsMatchedFiles += matchedFiles.length;
+          wsAlertCount += clAlertCount;
+          wsOverlapCount += clOverlapCount;
+          wsNonOvAlertCount += Math.max(0, clAlertCount - clOverlapCount);
+          matchedCls.push({
+            cl,
+            kind,
+            files: matchedFiles,
+            alertCount: clAlertCount,
+            overlapCount: clOverlapCount,
+          });
+        }
       }
-      if (this.filter === "alerts" && !matchedCls.length) continue;
+
+      counts.ws.set(ws.workspace_id, {
+        matched: wsCrossMatchedFiles,
+        total: ws.opened_total ?? wsTotalFiles,
+        hasOverlaps: wsOvFromTree > 0 || wsHasFileOverlap,
+        ovCount: wsOvFromTree,
+      });
+
+      if (!wsOk) continue;
+      if (activeNonWsFilter && matchedCls.length === 0) continue;
 
       const wsCollapsed = this.isWsCollapsed(ws.workspace_id);
       rows.push({
         kind: "ws",
         ws,
         collapsed: wsCollapsed,
-        fileCount: this.filter === "alerts" ? wsFileCount : (ws.opened_total ?? wsFileCount),
+        fileCount: activeNonWsFilter ? wsMatchedFiles : (ws.opened_total ?? wsMatchedFiles),
+        ovCount: wsOverlapCount,
+        alertCount: wsAlertCount,
+        nonOvAlertCount: wsNonOvAlertCount,
       });
       if (wsCollapsed) continue;
 
-      for (const { cl, files } of matchedCls) {
+      for (const { cl, kind, files, alertCount: clAlertCount, overlapCount: clOverlapCount } of matchedCls) {
         const clCollapsed = this.isClCollapsed(ws.workspace_id, cl);
-        rows.push({ kind: "cl", ws, cl, collapsed: clCollapsed, fileCount: files.length });
+        rows.push({
+          kind: "cl",
+          ws,
+          cl,
+          clKind: kind,
+          collapsed: clCollapsed,
+          fileCount: files.length,
+          alertCount: clAlertCount,
+          overlapCount: clOverlapCount,
+        });
         if (clCollapsed) continue;
         for (const f of files) {
           const fk = fileKey(ws.workspace_id, f.depot_path);
@@ -460,8 +837,106 @@ export class Panel {
       }
     }
 
+    this.filterCounts = counts;
     this.rows = rows;
     this.sizes = rows.map((r) => (r.kind === "ws" ? WS_ROW : r.kind === "cl" ? CL_ROW : FILE_ROW));
+  }
+
+  jumpToFile(entry, cx) {
+    if (!entry) return;
+    let filtersChanged = false;
+    if (!this.matchesWsFilter(entry.ws)) {
+      this.wsFilter.clear();
+      filtersChanged = true;
+    }
+    if (!this.matchesKindFilter(entry.ws, entry.cl)) {
+      this.kindFilter.clear();
+      filtersChanged = true;
+    }
+    if (!this.matchesStatusFilter(entry.f)) {
+      this.statusFilter.clear();
+      filtersChanged = true;
+    }
+    if (!this.matchesActionFilter(entry.f)) {
+      this.actionFilter.clear();
+      filtersChanged = true;
+    }
+    if (filtersChanged) this.saveFilters();
+
+    const wsKey = this.wsFoldKey(entry.ws.workspace_id);
+    const clKey = this.clFoldKey(entry.ws.workspace_id, entry.cl.change);
+    let foldChanged = false;
+    if (this.isWsCollapsed(entry.ws.workspace_id)) {
+      this.collapsed[wsKey] = false;
+      foldChanged = true;
+    }
+    if (this.isClCollapsed(entry.ws.workspace_id, entry.cl)) {
+      this.collapsed[clKey] = false;
+      foldChanged = true;
+    }
+    if (foldChanged) this.saveFold();
+
+    if (filtersChanged || foldChanged) this.rebuild();
+
+    this.picked = true;
+    this.select(entry);
+    this.loadDiff(cx);
+    this.scrollToRowKey("file", entry.fk);
+    cx.notify();
+  }
+
+  alertClick(key, cx) {
+    this.handle.focus();
+    if (!key || !key.startsWith("ov:")) return;
+    const idx = Number(key.slice(3));
+    const ov = Number.isInteger(idx) ? this.tree?.active_overlaps?.[idx] : null;
+    if (!ov) return;
+
+    const depotTarget = String(ov.depot_path || "");
+    const depotLower = depotTarget.toLowerCase();
+    const primaryLower = String(ov.primary_client || "").toLowerCase();
+    const conflictLower = String(ov.conflicting_client || "").toLowerCase();
+
+    let primaryMatch = null;
+    let conflictMatch = null;
+    let depotMatch = null;
+
+    for (const entry of this.fileBy.values()) {
+      const fDepot = String(entry.f.depot_path || "");
+      if (fDepot !== depotTarget && fDepot.toLowerCase() !== depotLower) continue;
+      if (!depotMatch) depotMatch = entry;
+      const wsClient = String(entry.ws.p4client || "").toLowerCase();
+      if (primaryLower && wsClient === primaryLower) {
+        primaryMatch = entry;
+        break;
+      }
+      if (conflictLower && wsClient === conflictLower && !conflictMatch) {
+        conflictMatch = entry;
+      }
+    }
+
+    const hit = primaryMatch || conflictMatch || depotMatch;
+    if (hit) this.jumpToFile(hit, cx);
+  }
+
+  jumpAlert(delta, cx) {
+    const matchingAlerts = [];
+    for (const entry of this.fileBy.values()) {
+      if (
+        isAlertFile(entry.f) &&
+        this.matchesWsFilter(entry.ws) &&
+        this.matchesKindFilter(entry.ws, entry.cl) &&
+        this.matchesStatusFilter(entry.f) &&
+        this.matchesActionFilter(entry.f)
+      ) {
+        matchingAlerts.push(entry);
+      }
+    }
+    if (!matchingAlerts.length) return;
+    const at = matchingAlerts.findIndex((e) => e.fk === this.selKey);
+    const n = matchingAlerts.length;
+    const to = at < 0 ? (delta >= 0 ? 0 : n - 1) : (at + delta + n) % n;
+    this.jumpToFile(matchingAlerts[to], cx);
   }
 
   firstFileEntry() {
@@ -667,9 +1142,15 @@ export class Panel {
   }
 
   // Keyboard: ↑/↓ (k/j) across files, Home/End first/last, ←/→ (h/l) fold/unfold,
-  // [/] (p/n) prev/next diff hunk, f cycle filter, c toggle CVD, Esc close diff or clear filter, Enter wide diff, r refresh.
+  // a/A next/prev alert file, [/] (p/n) prev/next diff hunk, f cycle filter preset,
+  // c toggle CVD, Esc close diff or clear filters, Enter wide diff, r refresh.
   key(e, cx) {
     if (e.modifiers?.control || e.modifiers?.alt || e.modifiers?.platform) return;
+    if (e.key === "A" || (e.key === "a" && e.modifiers?.shift)) {
+      cx.stop_propagation();
+      this.command("prev_alert", cx);
+      return;
+    }
     const map = {
       down: "next", j: "next",
       up: "prev", k: "prev",
@@ -682,6 +1163,7 @@ export class Panel {
       right: "unfold", l: "unfold",
       "[": "prev_hunk", p: "prev_hunk",
       "]": "next_hunk", n: "next_hunk",
+      a: "next_alert",
       f: "cycle_filter",
       c: "toggle_cvd",
     };
@@ -711,8 +1193,8 @@ export class Panel {
         this.picked = true;
         this.select(null);
         cx.notify();
-      } else if (this.filter !== "all") {
-        this.setFilter("all", cx);
+      } else if (this.hasActiveFilters()) {
+        this.clearFilters(cx);
       }
       return;
     }
@@ -724,11 +1206,22 @@ export class Panel {
       if (this.selKey) this.jumpHunk(1, cx);
       return;
     }
+    if (c === "next_alert") {
+      this.jumpAlert(1, cx);
+      return;
+    }
+    if (c === "prev_alert") {
+      this.jumpAlert(-1, cx);
+      return;
+    }
     if (c === "cycle_filter") {
-      const workspaces = this.tree?.workspaces ?? [];
-      if (workspaces.length <= 1 && this.alertFileCount === 0 && this.filter === "all") return;
-      const idx = FILTERS.indexOf(this.filter);
-      this.setFilter(FILTERS[(idx + 1) % FILTERS.length], cx);
+      const preset = this.currentPreset();
+      if (preset === null) {
+        this.applyPreset("all", cx);
+      } else {
+        const idx = FILTER_PRESETS.indexOf(preset);
+        this.applyPreset(FILTER_PRESETS[(idx + 1) % FILTER_PRESETS.length], cx);
+      }
       return;
     }
 
@@ -795,20 +1288,17 @@ export class Panel {
 
   wsRow(row, t) {
     const { ws, collapsed, fileCount } = row;
-    const isReviewer = String(ws.role || "").toLowerCase() === "reviewer";
-    const roleColor = isReviewer ? t.ansi5 : t.ansi2;
-    const clientLower = String(ws.p4client || "").toLowerCase();
-    const ovCount = clientLower
-      ? (this.tree?.active_overlaps ?? []).filter(
-          (o) =>
-            String(o.primary_client || "").toLowerCase() === clientLower ||
-            String(o.conflicting_client || "").toLowerCase() === clientLower
-        ).length
-      : 0;
+    const roleLower = String(ws.role || "").toLowerCase();
+    const showRoleBadge = Boolean(ws.role) && (roleLower !== "worker" || this.hasMixedRoles);
+    const roleColor = roleLower === "reviewer" ? t.ansi5 : roleLower === "integration" ? t.ansi4 : t.ansi2;
+    const ovCount = row.ovCount ?? 0;
+    const nonOvAlertCount = row.nonOvAlertCount ?? 0;
     const tip = [
-      `${ws.name} (${ws.role})`,
+      `${ws.name} (${ws.role || "worker"})`,
       `client: ${ws.p4client}`,
       `root: ${ws.root_path}`,
+      ...(ovCount > 0 ? [`overlaps: ${ovCount}`] : []),
+      ...(nonOvAlertCount > 0 ? [`other alerts (locks/outdated/unresolved): ${nonOvAlertCount}`] : []),
       ...(ws.error ? [`error: ${ws.error}`] : []),
     ].join("\n");
 
@@ -817,7 +1307,9 @@ export class Panel {
       .tooltip(tip)
       .child(svg(PX.icon(collapsed ? "chevron-right" : "chevron-down")).size(12).flex_none().text_color(t.dim))
       .child(div().flex_none().font_semibold().text_size(12).text_color(t.foreground).child(ws.name))
-      .child(div().flex_none().px(5).py(0.5).rounded(4).bg(roleColor + "22").text_size(9.5).font_semibold().text_color(roleColor).child(ws.role))
+      .when(showRoleBadge, (e) => e.child(
+        div().flex_none().px(5).py(0.5).rounded(4).bg(roleColor + "22").text_size(9.5).font_semibold().text_color(roleColor).child(ws.role)
+      ))
       .when(Boolean(ws.active_cl), (e) => e.child(div().flex_none().px(5).py(0.5).rounded(4).bg(t.ansi4 + "20").text_size(9.5).text_color(t.ansi4).child(`CL #${ws.active_cl}`)))
       .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(ws.p4client))
       .when(Boolean(ws.error), (e) => e.child(div().flex_none().tooltip(ws.error).child(svg(PX.icon("alert")).size(11).text_color(t.ansi3))))
@@ -827,22 +1319,53 @@ export class Panel {
           .child(svg(PX.icon("users")).size(11))
           .child(String(ovCount))
       ))
+      .when(nonOvAlertCount > 0, (e) => e.child(
+        h_flex().flex_none().gap(2).items_center().text_size(10).font_semibold().text_color(t.ansi3)
+          .tooltip(`${nonOvAlertCount} alert file${nonOvAlertCount === 1 ? "" : "s"} (lock/outdated/unresolved) in ${ws.name}`)
+          .child(svg(PX.icon("alert")).size(11))
+          .child(String(nonOvAlertCount))
+      ))
       .child(div().flex_none().text_size(10.5).text_color(t.muted).child(`${fileCount}f`));
   }
 
   clRow(row, t) {
     const { cl, collapsed, fileCount } = row;
+    const kind = row.clKind || clKind(row.ws, cl);
+    const isReview = kind === "review";
     const title = cl.change === "default" ? "default" : `CL #${cl.change}`;
     const first = (cl.description || "").split("\n")[0];
     const shelvedCount = Math.max(1, cl.shelved_count ?? 1);
+    const clOverlapCount = row.overlapCount ?? 0;
+    const clNonOvAlertCount = Math.max(0, (row.alertCount ?? 0) - clOverlapCount);
+    const clTip = [
+      cl.change === "default" ? `Default changelist (${isReview ? "Review" : "Work"})` : `CL #${cl.change} (${isReview ? "Review" : "Work"})`,
+      ...(cl.change !== "default" ? [cl.description || "(no description)"] : []),
+      ...(clOverlapCount > 0 ? [`${clOverlapCount} overlap file${clOverlapCount === 1 ? "" : "s"}`] : []),
+      ...(clNonOvAlertCount > 0 ? [`${clNonOvAlertCount} alert file${clNonOvAlertCount === 1 ? "" : "s"} (lock/outdated/unresolved)`] : []),
+    ].join("\n");
 
     return h_flex().w_full().overflow_hidden().h(CL_ROW).flex_none().pl(13).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
       .hover((s) => s.bg(t.hover))
-      .tooltip(cl.change === "default" ? "Default changelist" : `CL #${cl.change}\n${cl.description || "(no description)"}`)
+      .tooltip(clTip)
       .child(div().w(1).h_full().flex_none().bg(t.border))
       .child(svg(PX.icon(collapsed ? "chevron-right" : "chevron-down")).size(12).flex_none().text_color(t.dim))
       .child(div().flex_none().font_semibold().text_size(11.5).text_color(t.foreground).child(title))
+      .when(isReview, (e) => e.child(
+        div().flex_none().px(5).py(0.5).rounded(4).bg(t.ansi5 + "22").text_size(9.5).font_semibold().text_color(t.ansi5).child("Review")
+      ))
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(cl.change === "default" ? "" : (first || "(no description)")))
+      .when(clOverlapCount > 0, (e) => e.child(
+        h_flex().flex_none().gap(2).items_center().text_size(10).font_semibold().text_color(t.ansi1)
+          .tooltip(`${clOverlapCount} overlap file${clOverlapCount === 1 ? "" : "s"} in ${title}`)
+          .child(svg(PX.icon("users")).size(11))
+          .child(String(clOverlapCount))
+      ))
+      .when(clNonOvAlertCount > 0, (e) => e.child(
+        h_flex().flex_none().gap(2).items_center().text_size(10).font_semibold().text_color(t.ansi3)
+          .tooltip(`${clNonOvAlertCount} alert file${clNonOvAlertCount === 1 ? "" : "s"} (lock/outdated/unresolved) in ${title}`)
+          .child(svg(PX.icon("alert")).size(11))
+          .child(String(clNonOvAlertCount))
+      ))
       .when(Boolean(cl.shelved), (e) => e.child(
         h_flex().flex_none().gap(3).px(5).py(0.5).rounded(4).items_center().bg(t.ansi5 + "22").text_size(10).text_color(t.ansi5)
           .tooltip(`${shelvedCount} shelved file${shelvedCount === 1 ? "" : "s"}`)
@@ -938,15 +1461,20 @@ export class Panel {
     const hiddenCount = (overlaps.length - shownOverlaps.length) + (approvals.length - shownApprovals.length);
 
     const alertItems = [];
-    for (const ov of shownOverlaps) alertItems.push({ kind: "ov", ov });
-    for (const ap of shownApprovals) alertItems.push({ kind: "ap", ap });
+    for (let i = 0; i < shownOverlaps.length; i++) {
+      alertItems.push({ kind: "ov", key: `ov:${i}`, ov: shownOverlaps[i] });
+    }
+    for (let i = 0; i < shownApprovals.length; i++) {
+      alertItems.push({ kind: "ap", key: `ap:${i}`, ap: shownApprovals[i] });
+    }
 
     const renderAlertItem = (item) => {
       if (item.kind === "ov") {
         const ov = item.ov;
         const file = String(ov.depot_path || "").split("/").pop() || ov.depot_path;
-        return h_flex().w_full().h(22).px(10).gap(6).items_center().text_size(10.5)
-          .tooltip(`${ov.depot_path}\n${ov.primary_client} ↔ ${ov.conflicting_client}\n${ov.conflict_type}${ov.details ? ` · ${ov.details}` : ""}`)
+        return h_flex().w_full().h(22).px(10).gap(6).items_center().text_size(10.5).cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .tooltip(`${ov.depot_path}\n${ov.primary_client} ↔ ${ov.conflicting_client}\n${ov.conflict_type}${ov.details ? ` · ${ov.details}` : ""}\nClick to jump to diff`)
           .child(svg(PX.icon("users")).size(11).flex_none().text_color(t.ansi1))
           .child(div().flex_none().font_semibold().text_color(t.foreground).child(file))
           .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(`${ov.primary_client} ↔ ${ov.conflicting_client}`))
@@ -967,7 +1495,7 @@ export class Panel {
     const el = v_flex().flex_none().border_b(1).border_color(t.border)
       .child(h_flex().id("px-alerts-toggle").h(26).px(10).gap(6).items_center().cursor_pointer()
         .bg(accent + "1a").hover((s) => s.bg(accent + "28"))
-        .tooltip("Click to inspect overlap alerts and pending policy gates")
+        .tooltip("Click to inspect overlap alerts and pending policy gates (a/A to step alert files)")
         .on_click((_e, cx) => {
           this.alertsOpen = !this.alertsOpen;
           if (!this.alertsOpen) this.alertsShowAll = false;
@@ -983,9 +1511,11 @@ export class Panel {
               "px-alerts-list",
               alertItems.length,
               22,
-              (i) => `al:${i}`,
+              (i) => alertItems[i].key,
               (range) => alertItems.slice(range.start, range.end).map(renderAlertItem)
-            ).size_full())
+            )
+              .on_item_click((key, cx) => this.alertClick(key, cx))
+              .size_full())
             .child(Scrollbar.vertical("px-alerts-list").absolute().inset_0()))
           .when(hasMore, (el2) => el2.child(
             h_flex().w_full().h(24).px(10).gap(6).items_center()
@@ -1010,17 +1540,30 @@ export class Panel {
     if (!this.loaded) {
       return div().p(12).text_size(11.5).text_color(t.dim).child("Loading workspaces…");
     }
-    if (this.filter !== "all") {
+    if (this.hasActiveFilters()) {
+      const entries = this.activeFilterEntries();
+      const labels = entries.map((e) => e.label);
       return v_flex().p(12).gap(8)
-        .child(div().text_size(11.5).text_color(t.muted).child(`No files match "${this.filter}" filter`))
+        .child(div().text_size(11.5).text_color(t.muted).child(`No files match: ${labels.join(" · ")}`))
+        .child(h_flex().id("px-empty-remove-row").w_full().gap(4).items_center().overflow_x_scrollbar()
+          .children(entries.map((entry) =>
+            h_flex().id(`px-empty-remove-${entry.id}`).h(22).px(7).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
+              .bg(t.selected).border_1().border_color(t.border)
+              .text_size(10.5).text_color(t.foreground)
+              .hover((s) => s.bg(t.hover))
+              .tooltip(`Remove "${entry.label}" filter`)
+              .on_click((_e, cx) => entry.remove(cx))
+              .child(entry.label)
+              .child(svg(PX.icon("x")).size(10).flex_none().text_color(t.muted))
+          )))
         .child(h_flex().gap(8).items_center()
-          .child(h_flex().id("px-empty-show-all").h(22).px(8).rounded(5).items_center().cursor_pointer()
+          .child(h_flex().id("px-empty-clear-filters").h(22).px(8).rounded(5).items_center().cursor_pointer()
             .bg(t.raised).border_1().border_color(t.border)
             .text_size(10.5).font_semibold().text_color(t.foreground)
             .hover((s) => s.bg(t.hover))
-            .tooltip("Reset filter to All (Esc)")
-            .on_click((_e, cx) => this.setFilter("all", cx))
-            .child("Show All"))
+            .tooltip("Clear all active filters (Esc)")
+            .on_click((_e, cx) => this.clearFilters(cx))
+            .child("Clear all"))
           .child(div().text_size(10.5).text_color(t.dim).child("or press Esc")));
     }
     return div().p(12).text_size(11.5).text_color(t.dim)
@@ -1083,7 +1626,9 @@ export class Panel {
     const approvals = this.tree?.pending_approvals ?? [];
     const totalFiles = workspaces.reduce((acc, w) => acc + (w.opened_total ?? 0), 0);
     const sel = this.selKey ? this.fileBy.get(this.selKey) : null;
-    const showFilters = this.loaded && (workspaces.length > 1 || this.alertFileCount > 0 || this.filter !== "all");
+    const activeFilters = this.hasActiveFilters();
+    const showWsStrip = this.loaded && workspaces.length > 1;
+    const showFacetStrip = this.loaded && (totalFiles > 0 || activeFilters);
     const actionErr = shared(ACTION_ERROR);
     const actionErrorMsg = actionErr?.message ? String(actionErr.message) : null;
     if ((actionErr?.at ?? 0) !== this.lastActionErrorAt) {
@@ -1095,7 +1640,8 @@ export class Panel {
     const diffNoteOverhead = sel && this.diff.note && this.diff.rows.length > 0 ? 24 : 0;
 
     const overhead = 40
-      + (showFilters ? 28 : 0)
+      + (showWsStrip ? 28 : 0)
+      + (showFacetStrip ? 28 : 0)
       + (this.error ? 28 : 0)
       + (actionErrorMsg ? 28 : 0)
       + alertOverhead
@@ -1114,16 +1660,48 @@ export class Panel {
     const hunkPos = hunkCount > 0 ? Math.max(1, this.diff.hunkCursor + 1) : 0;
     const allFolded = this.allCollapsed();
     const spinning = this.manual || (this.busy && !this.loaded);
+    const counts = this.filterCounts;
+    const nonWsFilterActive = this.kindFilter.size > 0 || this.statusFilter.size > 0 || this.actionFilter.size > 0;
+    const showActionEdit = counts.action.edit > 0 || this.actionFilter.has("edit");
+    const showActionAdd = counts.action.add > 0 || this.actionFilter.has("add");
+    const showActionDelete = counts.action.delete > 0 || this.actionFilter.has("delete");
+    const showActionMove = counts.action.move > 0 || this.actionFilter.has("move");
+    const hasActionPills = showActionEdit || showActionAdd || showActionDelete || showActionMove;
 
-    const filterPill = (id, label, badge = 0) => {
-      const on = this.filter === id;
-      return h_flex().id(`px-filter-${id}`).h(20).px(7).gap(4).items_center().rounded(5).cursor_pointer().text_size(10.5)
+    const wsPill = (ws) => {
+      const on = this.wsFilter.has(ws.workspace_id);
+      const meta = counts.ws.get(ws.workspace_id) ?? { matched: 0, total: ws.opened_total ?? 0, hasOverlaps: false };
+      const countNum = nonWsFilterActive ? meta.matched : meta.total;
+      const dimmed = !on && countNum === 0;
+      const tip = `${ws.name} (${ws.p4client}) — ${meta.matched}/${meta.total} files${meta.hasOverlaps ? " · has overlaps" : ""}`;
+      return h_flex().id(`px-ws-pill-${ws.workspace_id}`).h(20).px(6).gap(4).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
         .when(on, (e) => e.bg(t.selected).font_semibold().text_color(t.foreground))
-        .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-        .tooltip(`Show ${label.toLowerCase()} (f to cycle)`)
-        .on_click((_e, cx) => this.setFilter(id, cx))
+        .when(!on && !dimmed, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .when(dimmed, (e) => e.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.muted)))
+        .tooltip(tip)
+        .on_click((_e, cx) => this.toggleWsFilter(ws.workspace_id, cx))
+        .when(meta.hasOverlaps, (e) => e.child(div().size(5).flex_none().rounded(3).bg(t.ansi1)))
+        .child(ws.name)
+        .child(div().text_size(9.5).text_color(on ? t.muted : t.dim).child(String(countNum)));
+    };
+
+    const facetPill = (id, label, count, on, onClick, opts = {}) => {
+      const dimmed = !on && count === 0;
+      const badgeColor = opts.badgeColor ?? t.ansi4;
+      const showAlertBadge = Boolean(opts.alertBadge) && count > 0;
+      return h_flex().id(id).h(20).px(6).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+        .when(on, (e) => e.bg(t.selected).font_semibold().text_color(opts.activeColor ?? t.foreground))
+        .when(!on && !dimmed, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .when(dimmed, (e) => e.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.muted)))
+        .tooltip(opts.tip ?? `Toggle ${label} filter (f cycles presets)`)
+        .on_click(onClick)
         .child(label)
-        .when(badge > 0, (e) => e.child(div().px(4).rounded(4).bg(t.ansi1 + "28").text_size(9.5).font_semibold().text_color(t.ansi1).child(String(badge))));
+        .when(showAlertBadge, (e) => e.child(
+          div().px(3.5).rounded(4).bg(badgeColor + "28").text_size(9).font_semibold().text_color(badgeColor).child(String(count))
+        ))
+        .when(!showAlertBadge, (e) => e.child(
+          div().text_size(9.5).text_color(on ? t.muted : t.dim).child(String(count))
+        ));
     };
 
     return v_flex().id("perforce-sidecar").size_full().min_h(0).rounded(10).overflow_hidden()
@@ -1163,13 +1741,68 @@ export class Panel {
           t,
           { spin: spinning ? 900 : 0 },
         )))
-      // Quick Filter Strip (28px, compact)
-      .when(showFilters, (e) => e.child(
-        h_flex().h(28).flex_none().px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.raised)
-          .child(filterPill("all", "All"))
-          .child(filterPill("alerts", "Alerts", this.alertFileCount))
-          .child(filterPill("workers", "Workers"))
-          .child(filterPill("reviewers", "Reviewers"))
+      // Workspace Filter Strip (28px, shown when >1 workspaces)
+      .when(showWsStrip, (e) => e.child(
+        h_flex().id("px-ws-strip").h(28).flex_none().px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.raised)
+          .child(
+            h_flex().id("px-ws-scroll").flex_1().min_w(0).h_full().gap(4).items_center().overflow_x_scrollbar()
+              .child(
+                h_flex().id("px-ws-pill-all").h(20).px(6).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+                  .when(this.wsFilter.size === 0, (el) => el.bg(t.selected).font_semibold().text_color(t.foreground))
+                  .when(this.wsFilter.size > 0, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+                  .tooltip("Show all workspaces")
+                  .on_click((_e, cx) => this.clearWsFilter(cx))
+                  .child("All")
+              )
+              .children(workspaces.map(wsPill))
+          )
+      ))
+      // Facet Filter Strip (28px, Status + CL Kind + Action + pinned Reset)
+      .when(showFacetStrip, (e) => e.child(
+        h_flex().id("px-facet-strip").h(28).flex_none().px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.raised)
+          .child(
+            h_flex().id("px-facet-scroll").flex_1().min_w(0).h_full().gap(3).items_center().overflow_x_scrollbar()
+              .child(facetPill("px-filter-alerts", "Alerts", counts.status.alerts, this.statusFilter.has("alerts"), (_e, cx) => this.toggleStatusFilter("alerts", cx), { alertBadge: true, badgeColor: t.ansi1 }))
+              .child(facetPill("px-filter-overlaps", "Overlaps", counts.status.overlaps, this.statusFilter.has("overlaps"), (_e, cx) => this.toggleStatusFilter("overlaps", cx), { alertBadge: true, badgeColor: t.ansi1 }))
+              .child(facetPill("px-filter-locked", "Locks", counts.status.locked, this.statusFilter.has("locked"), (_e, cx) => this.toggleStatusFilter("locked", cx), { alertBadge: true, badgeColor: t.ansi3 }))
+              .child(facetPill("px-filter-outdated", "Outdated", counts.status.outdated, this.statusFilter.has("outdated"), (_e, cx) => this.toggleStatusFilter("outdated", cx), { alertBadge: true, badgeColor: t.ansi3 }))
+              .when(counts.status.unresolved > 0 || this.statusFilter.has("unresolved"), (el) => el.child(
+                facetPill("px-filter-unresolved", "Unresolved", counts.status.unresolved, this.statusFilter.has("unresolved"), (_e, cx) => this.toggleStatusFilter("unresolved", cx), { alertBadge: true, badgeColor: t.ansi1 })
+              ))
+              .when(counts.status.binary > 0 || this.statusFilter.has("binary"), (el) => el.child(
+                facetPill("px-filter-binary", "Binary", counts.status.binary, this.statusFilter.has("binary"), (_e, cx) => this.toggleStatusFilter("binary", cx))
+              ))
+              .child(div().w(1).h(14).mx(2).flex_none().bg(t.border))
+              .child(facetPill("px-filter-work", "Work", counts.kind.work, this.kindFilter.has("work"), (_e, cx) => this.toggleKindFilter("work", cx)))
+              .child(facetPill("px-filter-review", "Review", counts.kind.review, this.kindFilter.has("review"), (_e, cx) => this.toggleKindFilter("review", cx), { activeColor: t.ansi5 }))
+              .child(facetPill("px-filter-shelved", "Shelved", counts.kind.shelved, this.kindFilter.has("shelved"), (_e, cx) => this.toggleKindFilter("shelved", cx)))
+              .when(counts.kind.default > 0 || this.kindFilter.has("default"), (el) => el.child(
+                facetPill("px-filter-default", "Default", counts.kind.default, this.kindFilter.has("default"), (_e, cx) => this.toggleKindFilter("default", cx))
+              ))
+              .when(hasActionPills, (el) => el
+                .child(div().w(1).h(14).mx(2).flex_none().bg(t.border))
+                .when(showActionEdit, (a) => a.child(
+                  facetPill("px-filter-action-edit", "Edit", counts.action.edit, this.actionFilter.has("edit"), (_e, cx) => this.toggleActionFilter("edit", cx))
+                ))
+                .when(showActionAdd, (a) => a.child(
+                  facetPill("px-filter-action-add", "Add", counts.action.add, this.actionFilter.has("add"), (_e, cx) => this.toggleActionFilter("add", cx))
+                ))
+                .when(showActionDelete, (a) => a.child(
+                  facetPill("px-filter-action-delete", "Delete", counts.action.delete, this.actionFilter.has("delete"), (_e, cx) => this.toggleActionFilter("delete", cx))
+                ))
+                .when(showActionMove, (a) => a.child(
+                  facetPill("px-filter-action-move", "Move/Int", counts.action.move, this.actionFilter.has("move"), (_e, cx) => this.toggleActionFilter("move", cx))
+                ))
+              )
+          )
+          .when(activeFilters, (el) => el.child(
+            h_flex().id("px-filter-reset").h(20).px(6).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+              .text_color(t.ansi4).hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("Reset all active filters (Esc)")
+              .on_click((_e, cx) => this.clearFilters(cx))
+              .child(svg(PX.icon("x")).size(10).flex_none())
+              .child("Reset")
+          ))
       ))
       // Error banner
       .when(Boolean(this.error), (e) => e.child(

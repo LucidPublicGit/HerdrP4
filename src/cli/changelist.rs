@@ -1,8 +1,10 @@
 use crate::cli::{AppContext, EXIT_OK};
 use crate::config::HerdrContext;
 use crate::p4::{P4Client, P4Runner, P4Scope};
-use crate::store::{ChangelistRecord, OverlapEvent, SessionRecord, Store, WorkspaceRecord};
-use anyhow::Result;
+use crate::store::{
+    effective_cl_kind, ChangelistRecord, OverlapEvent, SessionRecord, Store, WorkspaceRecord,
+};
+use anyhow::{anyhow, Result};
 use chrono::Utc;
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,10 @@ pub struct ClaimClArgs {
     /// Agent name label (e.g. "claude-code", "codex")
     #[arg(long)]
     pub agent: Option<String>,
+
+    /// Optional changelist kind: work | review (defaults to workspace role or convention)
+    #[arg(long)]
+    pub kind: Option<String>,
 
     /// Move any files currently in `default` CL into the claimed numbered CL
     #[arg(long)]
@@ -61,8 +67,21 @@ pub struct ClaimClResult {
     pub p4client: String,
     pub session_id: String,
     pub task_key: String,
+    #[serde(default)]
+    pub kind: String,
     pub description: String,
     pub reopened_from_default: usize,
+}
+
+pub fn normalize_cl_kind(kind: Option<&str>) -> Result<String> {
+    match kind.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(String::new()),
+        Some(s) if s.eq_ignore_ascii_case("work") => Ok("work".to_string()),
+        Some(s) if s.eq_ignore_ascii_case("review") => Ok("review".to_string()),
+        Some(other) => Err(anyhow!(
+            "invalid --kind `{other}`: expected `work` or `review`"
+        )),
+    }
 }
 
 pub fn claim_cl_core(
@@ -75,6 +94,32 @@ pub fn claim_cl_core(
     agent_name: Option<&str>,
     reopen_default: bool,
 ) -> Result<ClaimClResult> {
+    claim_cl_core_with_kind(
+        store,
+        runner,
+        ws,
+        task_key,
+        description,
+        session_id,
+        agent_name,
+        reopen_default,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn claim_cl_core_with_kind(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws: &WorkspaceRecord,
+    task_key: &str,
+    description: Option<&str>,
+    session_id: Option<&str>,
+    agent_name: Option<&str>,
+    reopen_default: bool,
+    kind: Option<&str>,
+) -> Result<ClaimClResult> {
+    let normalized_kind = normalize_cl_kind(kind)?;
     let herdr = HerdrContext::from_env();
     let effective_session = session_id
         .map(str::to_string)
@@ -95,6 +140,10 @@ pub fn claim_cl_core(
 
     // Idempotent check: reuse an existing pending CL for this (workspace, task_key) if still pending on server
     let existing = store.find_claimed_cl(&ws.id, Some(&effective_session), Some(task_key))?;
+    let prev_kind = existing
+        .as_ref()
+        .map(|p| p.kind.clone())
+        .unwrap_or_default();
     let (cl_number, created, final_desc) = if let Some(prev) = existing {
         // Verify against pending list if reachable; if mock/offline or still pending, reuse it
         let server_pending = p4.pending_changes(&ws.p4client).ok();
@@ -137,6 +186,7 @@ pub fn claim_cl_core(
         workspace_id: ws.id.clone(),
         session_id: Some(effective_session.clone()),
         task_key: Some(task_key.to_string()),
+        kind: normalized_kind.clone(),
         status: "pending".to_string(),
         description: final_desc.clone(),
         shelved: false,
@@ -144,6 +194,15 @@ pub fn claim_cl_core(
         opened_count: 0,
         updated_at: now,
     })?;
+
+    let persisted_kind = if !normalized_kind.is_empty() {
+        normalized_kind.as_str()
+    } else if !created {
+        prev_kind.as_str()
+    } else {
+        ""
+    };
+    let resolved_kind = effective_cl_kind(persisted_kind, &final_desc, Some(task_key), &ws.role);
 
     let mut reopened = 0usize;
     if reopen_default {
@@ -184,6 +243,7 @@ pub fn claim_cl_core(
         p4client: ws.p4client.clone(),
         session_id: effective_session,
         task_key: task_key.to_string(),
+        kind: resolved_kind.to_string(),
         description: final_desc,
         reopened_from_default: reopened,
     })
@@ -191,7 +251,7 @@ pub fn claim_cl_core(
 
 pub fn cmd_claim_cl(ctx: &AppContext, args: ClaimClArgs) -> Result<i32> {
     let ws = ctx.resolve_workspace()?;
-    let res = claim_cl_core(
+    let res = claim_cl_core_with_kind(
         &ctx.store,
         ctx.runner(),
         &ws,
@@ -200,6 +260,7 @@ pub fn cmd_claim_cl(ctx: &AppContext, args: ClaimClArgs) -> Result<i32> {
         args.session.as_deref(),
         args.agent.as_deref(),
         args.reopen_default,
+        args.kind.as_deref(),
     )?;
 
     if ctx.json {
@@ -396,4 +457,52 @@ pub fn cmd_revert_unchanged(ctx: &AppContext, args: RevertUnchangedArgs) -> Resu
         }
     }
     Ok(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::p4::MockP4Runner;
+
+    #[test]
+    fn test_normalize_cl_kind_and_claim_persists_kind() {
+        assert_eq!(normalize_cl_kind(None).unwrap(), "");
+        assert_eq!(normalize_cl_kind(Some("work")).unwrap(), "work");
+        assert_eq!(normalize_cl_kind(Some("REVIEW")).unwrap(), "review");
+        assert!(normalize_cl_kind(Some("bogus")).is_err());
+
+        let store = Store::open_in_memory().unwrap();
+        let ws = WorkspaceRecord {
+            id: "ws-peer".into(),
+            name: "peer-1".into(),
+            root_path: "/tmp/peer-1".into(),
+            p4client: "dev_peer_1".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        };
+        store.upsert_workspace(&ws).unwrap();
+
+        let runner = MockP4Runner::default().with_response("change -i", "Change 310 created.\n");
+        let res = claim_cl_core_with_kind(
+            &store,
+            &runner,
+            &ws,
+            "inspect-peer",
+            Some("Checking teammate patch"),
+            None,
+            Some("claude"),
+            false,
+            Some("REVIEW"),
+        )
+        .unwrap();
+        assert_eq!(res.cl_number, 310);
+        assert_eq!(res.kind, "review");
+
+        let cls = store.list_changelists(Some("ws-peer")).unwrap();
+        assert_eq!(cls.len(), 1);
+        assert_eq!(cls[0].kind, "review");
+    }
 }

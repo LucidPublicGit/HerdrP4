@@ -44,7 +44,7 @@ pub struct InitArgs {
     #[arg(long)]
     pub stream: Option<String>,
 
-    /// Workspace role: worker | reviewer | integration
+    /// Optional workspace default role: worker | reviewer | integration (individual CLs can also be classified as work or review)
     #[arg(long, default_value = "worker")]
     pub role: String,
 
@@ -90,12 +90,24 @@ pub struct EnvIssue {
     pub remediation: String,
 }
 
+pub fn normalize_workspace_role(role: &str) -> Result<String> {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "worker" => Ok("worker".to_string()),
+        "reviewer" => Ok("reviewer".to_string()),
+        "integration" => Ok("integration".to_string()),
+        other => Err(anyhow!(
+            "invalid --role `{other}`: expected `worker`, `reviewer`, or `integration`"
+        )),
+    }
+}
+
 pub fn cmd_init(ctx: &AppContext, args: InitArgs) -> Result<i32> {
     let mut registered = Vec::new();
 
     if let Some(cfg_path) = args.from_config {
         let imported = load_config(Some(&cfg_path))?;
         for w in imported.workspaces {
+            let role = normalize_workspace_role(&w.role)?;
             let rec = WorkspaceRecord {
                 id: w.id,
                 name: w.name,
@@ -104,13 +116,14 @@ pub fn cmd_init(ctx: &AppContext, args: InitArgs) -> Result<i32> {
                 p4port: w.p4port,
                 p4user: w.p4user,
                 stream_or_depot: w.stream_or_depot,
-                role: w.role,
+                role,
                 updated_at: Utc::now().to_rfc3339(),
             };
             ctx.store.upsert_workspace(&rec)?;
             registered.push(rec);
         }
     } else {
+        let role = normalize_workspace_role(&args.role)?;
         let root_candidate = args.root.clone().unwrap_or_else(|| ctx.cwd.clone());
         let p4cfg = discover_p4config(&root_candidate);
 
@@ -188,7 +201,7 @@ pub fn cmd_init(ctx: &AppContext, args: InitArgs) -> Result<i32> {
             p4port,
             p4user,
             stream_or_depot: stream,
-            role: args.role,
+            role,
             updated_at: Utc::now().to_rfc3339(),
         };
         ctx.store.upsert_workspace(&rec)?;
@@ -483,4 +496,18 @@ pub fn cmd_env(ctx: &AppContext, args: EnvArgs) -> Result<i32> {
     } else {
         EXIT_ENV_OR_POLICY_DRIFT
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_workspace_role() {
+        assert_eq!(normalize_workspace_role("worker").unwrap(), "worker");
+        assert_eq!(normalize_workspace_role("REVIEWER").unwrap(), "reviewer");
+        assert_eq!(normalize_workspace_role(" Integration ").unwrap(), "integration");
+        let err = normalize_workspace_role("admin").unwrap_err().to_string();
+        assert!(err.contains("invalid --role"));
+    }
 }

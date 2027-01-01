@@ -28,6 +28,8 @@ pub struct DashboardFileDiff {
     pub role: String,
     pub cl: String,
     pub cl_description: String,
+    #[serde(default)]
+    pub cl_kind: String,
     pub depot_path: String,
     pub rel_path: String,
     pub action: String,
@@ -352,6 +354,51 @@ fn action_class_and_letter(action: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn normalize_action_group(action: &str) -> &'static str {
+    match action {
+        "edit" => "edit",
+        "add" | "import" => "add",
+        "delete" | "purge" | "archive" => "delete",
+        "move/add" | "move/delete" => "move",
+        "integrate" => "integrate",
+        "branch" => "branch",
+        _ => "other",
+    }
+}
+
+fn extract_file_ext(depot_path: &str) -> String {
+    let fname = depot_path.rsplit('/').next().unwrap_or(depot_path);
+    let clean = fname
+        .split('#')
+        .next()
+        .unwrap_or(fname)
+        .split('@')
+        .next()
+        .unwrap_or(fname);
+    match clean.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+fn normalize_ws_role(role: &str) -> &'static str {
+    if role.trim().eq_ignore_ascii_case("reviewer") {
+        "reviewer"
+    } else if role.trim().eq_ignore_ascii_case("integration") {
+        "integration"
+    } else {
+        "worker"
+    }
+}
+
+fn role_tooltip(role_norm: &str) -> &'static str {
+    match role_norm {
+        "reviewer" => "Reviewer workspace — CLs default to Review kind and are excluded from work-vs-work overlap alerts",
+        "integration" => "Integration workspace — used for branch and integrate workflows",
+        _ => "Peer workspace — CLs default to Work kind unless marked as Review",
+    }
+}
+
 fn split_display_path(depot_path: &str) -> (String, String) {
     match depot_path.rsplit_once('/') {
         Some((d, name)) => {
@@ -661,6 +708,39 @@ pub fn render_dashboard_html_interactive_with_review_url(
     let mut tree_html = String::new();
     let mut first_focus_assigned = selected_key.is_some();
 
+    let has_mixed_roles = snap
+        .workspaces
+        .iter()
+        .map(|w| normalize_ws_role(&w.role))
+        .collect::<BTreeSet<_>>()
+        .len()
+        > 1;
+
+    struct WsStripEntry {
+        id: String,
+        name: String,
+        p4client: String,
+        file_count: usize,
+        has_overlap: bool,
+    }
+    let mut ws_strip_entries: Vec<WsStripEntry> = Vec::with_capacity(snap.workspaces.len());
+
+    // SSR initial facet counts
+    let mut cnt_work: usize = 0;
+    let mut cnt_review: usize = 0;
+    let mut cnt_shelved: usize = 0;
+    let mut cnt_default: usize = 0;
+    let mut cnt_alerts: usize = 0;
+    let mut cnt_overlaps: usize = 0;
+    let mut cnt_locked: usize = 0;
+    let mut cnt_outdated: usize = 0;
+    let mut cnt_unresolved: usize = 0;
+    let mut cnt_binary: usize = 0;
+    let mut cnt_act_edit: usize = 0;
+    let mut cnt_act_add: usize = 0;
+    let mut cnt_act_delete: usize = 0;
+    let mut cnt_act_move: usize = 0;
+
     for ws in &snap.workspaces {
         let ws_files: Vec<&CachedOpenedFile> = snap
             .opened_files
@@ -681,147 +761,248 @@ pub fn render_dashboard_html_interactive_with_review_url(
             .and_then(|s| s.active_cl)
             .map(|cl| format!("<span class='chip chip-accent'>CL #{cl}</span>"))
             .unwrap_or_default();
-        let is_reviewer = ws.role.eq_ignore_ascii_case("reviewer");
-        let role_norm = if is_reviewer { "reviewer" } else { "worker" };
-        let role_class = if is_reviewer { "chip-purple" } else { "chip-ok" };
-
-        let render_file_row = |f: &CachedOpenedFile| -> String {
-            let key = dashboard_diff_key(&ws.id, &f.depot_path);
-            let diff_entry = diff_map.get(key.as_str()).copied();
-            let is_selected = selected_key == Some(key.as_str());
-            let (act_class, act_letter) = action_class_and_letter(&f.action);
-            let has_lock = f.exclusive || f.our_lock || f.other_lock;
-            let lock_tag = if has_lock {
-                let (lbl, cls) = if f.other_lock {
-                    ("LOCK(other)", "ico-badge ico-danger")
-                } else if f.exclusive {
-                    ("+l", "ico-badge ico-warn")
-                } else {
-                    ("LOCK", "ico-badge ico-warn")
-                };
-                format!(
-                    "<span class='{cls}' title='{}'><svg class='ico' viewBox='0 0 16 16' aria-hidden='true'><rect x='3.5' y='7' width='9' height='6.5' rx='1.4'/><path d='M5.5 7V5a2.5 2.5 0 0 1 5 0v2'/></svg><span>{lbl}</span></span>",
-                    if f.other_lock {
-                        "Locked by another client"
-                    } else if f.exclusive {
-                        "Exclusive lock (+l)"
-                    } else {
-                        "Locked"
-                    }
-                )
-            } else {
-                String::new()
-            };
-
-            let has_ovl = !is_reviewer
-                && snap.active_overlaps.iter().any(|o| {
-                    o.depot_path.eq_ignore_ascii_case(&f.depot_path)
-                        && (o.primary_client.eq_ignore_ascii_case(&ws.p4client)
-                            || o.conflicting_client.eq_ignore_ascii_case(&ws.p4client))
-                });
-            let ovl_tag = if has_ovl {
-                "<span class='ico-badge ico-danger' title='Active cross-workspace overlap'><svg class='ico' viewBox='0 0 16 16' aria-hidden='true'><path d='M8 2.5L14 13H2L8 2.5z'/><path d='M8 6.5v3'/><circle cx='8' cy='11.2' r='.6' fill='currentColor'/></svg><span>OVL</span></span>"
-            } else {
-                ""
-            };
-
-            let outdated = match (f.have_rev, f.head_rev) {
-                (Some(have), Some(head)) if have < head => true,
-                _ => false,
-            };
-            let outdated_tag = if outdated {
-                format!(
-                    "<span class='ico-badge ico-warn' title='Outdated: have #{} < head #{}'><svg class='ico' viewBox='0 0 16 16' aria-hidden='true'><path d='M8 3v8.5M4.8 8.5L8 11.8l3.2-3.3M3.5 13.5h9'/></svg></span>",
-                    f.have_rev.unwrap_or(0),
-                    f.head_rev.unwrap_or(0)
-                )
-            } else {
-                String::new()
-            };
-
-            let unresolved_tag = if f.unresolved {
-                "<span class='ico-badge ico-danger' title='Unresolved integration'>UNRES</span>"
-            } else {
-                ""
-            };
-
-            let stat_tags = if let Some(d) = diff_entry {
-                let mut s = String::new();
-                if d.is_binary {
-                    s.push_str("<span class='chip chip-muted'>bin</span>");
-                } else if d.added > 0 || d.deleted > 0 {
-                    s.push_str(&render_diffstat_pips_html(d.added, d.deleted));
-                    if d.added > 0 {
-                        s.push_str(&format!("<span class='stat-add'>+{}</span>", d.added));
-                    }
-                    if d.deleted > 0 {
-                        s.push_str(&format!("<span class='stat-del'>−{}</span>", d.deleted));
-                    }
-                }
-                s
-            } else {
-                String::new()
-            };
-
-            let (dir_part, file_part) = split_display_path(&f.depot_path);
-            let dir_trimmed = dir_part.trim_end_matches('/');
-            let dir_html = if dir_trimmed.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "<span class='file-dir'><bdi>{}</bdi></span><span class='file-sep'>/</span>",
-                    escape_html(dir_trimmed)
-                )
-            };
-            let is_alert = has_ovl || has_lock || f.unresolved || outdated;
-            let search_hay = format!(
-                "{} {} {} {} {} {}",
-                f.depot_path, ws.name, ws.p4client, f.cl_number, f.action, f.file_type
-            )
-            .to_ascii_lowercase();
-
-            let row_classes = if diff_entry.is_some() {
-                if is_selected {
-                    "tree-item file-row clickable selected"
-                } else {
-                    "tree-item file-row clickable"
-                }
-            } else {
-                "tree-item file-row"
-            };
-            let tab_idx = if is_selected { "0" } else { "-1" };
-            let aria_sel = if is_selected { "true" } else { "false" };
-            let diff_attr = if diff_entry.is_some() {
-                format!(" data-diff-key='{}'", escape_html(&key))
-            } else {
-                String::new()
-            };
-
-            format!(
-                "<div class='{row_classes}' role='treeitem' aria-level='3' aria-selected='{aria_sel}' tabindex='{tab_idx}'{diff_attr} data-search='{}' data-role='{role_norm}' data-alert='{}'><span class='act {act_class}' title='{}'>{act_letter}</span><span class='file-path' title='{}'>{dir_html}<span class='file-name'>{}</span></span><span class='file-meta'>{stat_tags}{lock_tag}{ovl_tag}{outdated_tag}{unresolved_tag}</span></div>",
-                escape_html(&search_hay),
-                if is_alert { "1" } else { "0" },
-                escape_html(&f.action),
-                escape_html(&f.depot_path),
-                escape_html(&file_part),
-            )
+        let role_norm = normalize_ws_role(&ws.role);
+        let role_class = match role_norm {
+            "reviewer" => "chip-purple",
+            "integration" => "chip-info",
+            _ => "chip-ok",
         };
+        let role_chip_html = if role_norm != "worker" || has_mixed_roles {
+            format!(
+                "<span class='chip {role_class}' title='{}'>{}</span>",
+                escape_html(role_tooltip(role_norm)),
+                escape_html(&ws.role)
+            )
+        } else {
+            String::new()
+        };
+
+        let mut ws_alert_count: usize = 0;
+        let mut ws_has_overlap = false;
+        let mut ws_has_severe_alert = false;
+
+        let mut render_file_row =
+            |f: &CachedOpenedFile, cl_kind: &str, cl_shelved: bool, cl_desc: &str| -> (String, bool, bool, bool) {
+                let key = dashboard_diff_key(&ws.id, &f.depot_path);
+                let diff_entry = diff_map.get(key.as_str()).copied();
+                let is_selected = selected_key == Some(key.as_str());
+                let (act_class, act_letter) = action_class_and_letter(&f.action);
+                let act_group = normalize_action_group(&f.action);
+                let ext = extract_file_ext(&f.depot_path);
+                let has_lock = f.exclusive || f.our_lock || f.other_lock;
+                let lock_tag = if has_lock {
+                    let (lbl, cls) = if f.other_lock {
+                        ("LOCK(other)", "ico-badge ico-danger")
+                    } else if f.exclusive {
+                        ("+l", "ico-badge ico-warn")
+                    } else {
+                        ("LOCK", "ico-badge ico-warn")
+                    };
+                    format!(
+                        "<span class='{cls}' title='{}'><svg class='ico' viewBox='0 0 16 16' aria-hidden='true'><rect x='3.5' y='7' width='9' height='6.5' rx='1.4'/><path d='M5.5 7V5a2.5 2.5 0 0 1 5 0v2'/></svg><span>{lbl}</span></span>",
+                        if f.other_lock {
+                            "Locked by another client"
+                        } else if f.exclusive {
+                            "Exclusive lock (+l)"
+                        } else {
+                            "Locked"
+                        }
+                    )
+                } else {
+                    String::new()
+                };
+
+                let has_ovl = cl_kind != "review"
+                    && snap.active_overlaps.iter().any(|o| {
+                        o.depot_path.eq_ignore_ascii_case(&f.depot_path)
+                            && (o.primary_client.eq_ignore_ascii_case(&ws.p4client)
+                                || o.conflicting_client.eq_ignore_ascii_case(&ws.p4client))
+                    });
+                let ovl_tag = if has_ovl {
+                    "<span class='ico-badge ico-danger' title='Active cross-workspace overlap'><svg class='ico' viewBox='0 0 16 16' aria-hidden='true'><path d='M8 2.5L14 13H2L8 2.5z'/><path d='M8 6.5v3'/><circle cx='8' cy='11.2' r='.6' fill='currentColor'/></svg><span>OVL</span></span>"
+                } else {
+                    ""
+                };
+
+                let outdated = match (f.have_rev, f.head_rev) {
+                    (Some(have), Some(head)) if have < head => true,
+                    _ => false,
+                };
+                let outdated_tag = if outdated {
+                    format!(
+                        "<span class='ico-badge ico-warn' title='Outdated: have #{} < head #{}'><svg class='ico' viewBox='0 0 16 16' aria-hidden='true'><path d='M8 3v8.5M4.8 8.5L8 11.8l3.2-3.3M3.5 13.5h9'/></svg></span>",
+                        f.have_rev.unwrap_or(0),
+                        f.head_rev.unwrap_or(0)
+                    )
+                } else {
+                    String::new()
+                };
+
+                let unresolved_tag = if f.unresolved {
+                    "<span class='ico-badge ico-danger' title='Unresolved integration'>UNRES</span>"
+                } else {
+                    ""
+                };
+
+                let is_binary = diff_entry.map(|d| d.is_binary).unwrap_or_else(|| {
+                    let ft = f.file_type.to_ascii_lowercase();
+                    ft.contains("binary")
+                        || ft.contains("ubinary")
+                        || ft.contains("apple")
+                        || ft.contains("resource")
+                });
+
+                let stat_tags = if let Some(d) = diff_entry {
+                    let mut s = String::new();
+                    if d.is_binary {
+                        s.push_str("<span class='chip chip-muted'>bin</span>");
+                    } else if d.added > 0 || d.deleted > 0 {
+                        s.push_str(&render_diffstat_pips_html(d.added, d.deleted));
+                        if d.added > 0 {
+                            s.push_str(&format!("<span class='stat-add'>+{}</span>", d.added));
+                        }
+                        if d.deleted > 0 {
+                            s.push_str(&format!("<span class='stat-del'>−{}</span>", d.deleted));
+                        }
+                    }
+                    s
+                } else {
+                    String::new()
+                };
+
+                let (dir_part, file_part) = split_display_path(&f.depot_path);
+                let dir_trimmed = dir_part.trim_end_matches('/');
+                let dir_html = if dir_trimmed.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<span class='file-dir'><bdi>{}</bdi></span><span class='file-sep'>/</span>",
+                        escape_html(dir_trimmed)
+                    )
+                };
+                let is_alert = has_ovl || has_lock || f.unresolved || outdated;
+                let is_severe = has_ovl || f.unresolved || f.other_lock;
+
+                // Accumulate SSR facet counts
+                if cl_kind == "review" {
+                    cnt_review += 1;
+                } else {
+                    cnt_work += 1;
+                }
+                if cl_shelved {
+                    cnt_shelved += 1;
+                }
+                if f.cl_number == "default" {
+                    cnt_default += 1;
+                }
+                if is_alert {
+                    cnt_alerts += 1;
+                }
+                if has_ovl {
+                    cnt_overlaps += 1;
+                }
+                if has_lock {
+                    cnt_locked += 1;
+                }
+                if outdated {
+                    cnt_outdated += 1;
+                }
+                if f.unresolved {
+                    cnt_unresolved += 1;
+                }
+                if is_binary {
+                    cnt_binary += 1;
+                }
+                match act_group {
+                    "edit" => cnt_act_edit += 1,
+                    "add" => cnt_act_add += 1,
+                    "delete" => cnt_act_delete += 1,
+                    "move" | "integrate" | "branch" => cnt_act_move += 1,
+                    _ => {}
+                }
+
+                let first_cl_desc = cl_desc.lines().next().unwrap_or("");
+                let search_hay = format!(
+                    "{} {} {} {} {} {} {} {}",
+                    f.depot_path,
+                    ws.name,
+                    ws.p4client,
+                    f.cl_number,
+                    first_cl_desc,
+                    f.action,
+                    f.file_type,
+                    cl_kind
+                )
+                .to_ascii_lowercase();
+
+                let row_classes = if diff_entry.is_some() {
+                    if is_selected {
+                        "tree-item file-row clickable selected"
+                    } else {
+                        "tree-item file-row clickable"
+                    }
+                } else {
+                    "tree-item file-row"
+                };
+                let tab_idx = if is_selected { "0" } else { "-1" };
+                let aria_sel = if is_selected { "true" } else { "false" };
+                let diff_attr = if diff_entry.is_some() {
+                    format!(" data-diff-key='{}'", escape_html(&key))
+                } else {
+                    String::new()
+                };
+
+                let row_html = format!(
+                    "<div class='{row_classes}' role='treeitem' aria-level='3' aria-selected='{aria_sel}' tabindex='{tab_idx}'{diff_attr} data-ws-id='{}' data-ws-name='{}' data-client='{}' data-cl='{}' data-cl-kind='{cl_kind}' data-role='{role_norm}' data-action='{act_group}' data-action-raw='{}' data-ext='{}' data-overlap='{}' data-locked='{}' data-outdated='{}' data-unresolved='{}' data-shelved='{}' data-binary='{}' data-alert='{}' data-depot='{}' data-search='{}'><span class='act {act_class}' title='{}'>{act_letter}</span><span class='file-path' title='{}'>{dir_html}<span class='file-name'>{}</span></span><span class='file-meta'>{stat_tags}{lock_tag}{ovl_tag}{outdated_tag}{unresolved_tag}</span></div>",
+                    escape_html(&ws.id),
+                    escape_html(&ws.name),
+                    escape_html(&ws.p4client),
+                    escape_html(&f.cl_number),
+                    escape_html(&f.action),
+                    escape_html(&ext),
+                    if has_ovl { "1" } else { "0" },
+                    if has_lock { "1" } else { "0" },
+                    if outdated { "1" } else { "0" },
+                    if f.unresolved { "1" } else { "0" },
+                    if cl_shelved { "1" } else { "0" },
+                    if is_binary { "1" } else { "0" },
+                    if is_alert { "1" } else { "0" },
+                    escape_html(&f.depot_path),
+                    escape_html(&search_hay),
+                    escape_html(&f.action),
+                    escape_html(&f.depot_path),
+                    escape_html(&file_part),
+                );
+                (row_html, is_alert, has_ovl, is_severe)
+            };
 
         let mut cl_blocks = String::new();
         let mut seen_cl_keys: BTreeSet<String> = BTreeSet::new();
 
         let mut append_numeric_cl_block =
             |cl_number: i64,
+             explicit_kind: &str,
              description: &str,
              task_key: Option<&str>,
              shelved: bool,
              shelved_count: i64| {
                 let cl_str = cl_number.to_string();
+                let cl_kind = crate::store::effective_cl_kind(
+                    explicit_kind,
+                    description,
+                    task_key,
+                    &ws.role,
+                );
                 let cl_files: Vec<&CachedOpenedFile> = ws_files
                     .iter()
                     .copied()
                     .filter(|f| f.cl_number == cl_str)
                     .collect();
+                let kind_badge = if cl_kind == "review" {
+                    "<span class='chip chip-purple' title='Review CL — excluded from work-vs-work overlap alerts'>Review</span>"
+                } else {
+                    ""
+                };
                 let shelve_badge = if shelved {
                     format!(
                         "<span class='chip chip-purple' title='{} shelved files'><svg class='ico' viewBox='0 0 16 16' aria-hidden='true'><path d='M2.5 5.5h11v7.5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V5.5zM2 3h12v2.5H2zM6 8.5h4'/></svg>{}</span>",
@@ -836,14 +1017,42 @@ pub fn render_dashboard_html_interactive_with_review_url(
                     .unwrap_or_default();
 
                 let mut file_lis = String::new();
+                let mut cl_alert_count: usize = 0;
+                let mut cl_has_severe = false;
                 for f in &cl_files {
-                    file_lis.push_str(&render_file_row(f));
+                    let (row_html, is_alert, has_ovl, is_severe) =
+                        render_file_row(f, cl_kind, shelved, description);
+                    file_lis.push_str(&row_html);
+                    if is_alert {
+                        cl_alert_count += 1;
+                        ws_alert_count += 1;
+                    }
+                    if has_ovl {
+                        ws_has_overlap = true;
+                    }
+                    if is_severe {
+                        cl_has_severe = true;
+                        ws_has_severe_alert = true;
+                    }
                 }
                 if cl_files.is_empty() {
                     file_lis.push_str(
                         "<div class='file-empty'>No opened files (shelved or empty)</div>",
                     );
                 }
+
+                let cl_alert_badge = if cl_alert_count > 0 {
+                    let cls = if cl_has_severe {
+                        "badge-danger"
+                    } else {
+                        "badge-warn"
+                    };
+                    format!(
+                        "<span class='{cls}' title='{cl_alert_count} alert file(s) in CL #{cl_number}'>!{cl_alert_count}</span>"
+                    )
+                } else {
+                    String::new()
+                };
 
                 let first_line = description.lines().next().unwrap_or("(no description)");
                 let review_url = review_url_template.and_then(|tmpl| {
@@ -874,25 +1083,27 @@ pub fn render_dashboard_html_interactive_with_review_url(
                     .unwrap_or_default();
 
                 let cl_search = format!(
-                    "cl {} {} {} {} {}",
+                    "cl {} {} {} {} {} {}",
                     cl_number,
                     first_line,
                     task_key.unwrap_or(""),
                     ws.name,
-                    ws.p4client
+                    ws.p4client,
+                    cl_kind
                 )
                 .to_ascii_lowercase();
 
                 cl_blocks.push_str(&format!(
-                    "<div class='tree-cl' data-cl-search='{}'>
+                    "<div class='tree-cl' data-cl='{cl_number}' data-cl-kind='{cl_kind}' data-shelved='{}' data-default='0' data-alert-count='{cl_alert_count}' data-cl-search='{}'>
                        <div class='tree-item cl-node' role='treeitem' aria-level='2' aria-expanded='true' tabindex='-1'>
                          <svg class='ico ico-chev' viewBox='0 0 16 16' aria-hidden='true'><path d='M4.5 6l3.5 4 3.5-4'/></svg>
                          <span class='cl-num'>CL #{}</span>
                          <span class='cl-desc' title='{}'>{}</span>
-                         <span class='cl-badges'>{task_badge}{shelve_badge}{review_link}<span class='count-pill'>{}</span></span>
+                         <span class='cl-badges'>{kind_badge}{task_badge}{shelve_badge}{cl_alert_badge}{review_link}<span class='count-pill'>{}</span></span>
                        </div>
                        <div class='tree-group cl-files' role='group'>{file_lis}</div>
                      </div>",
+                    if shelved { "1" } else { "0" },
                     escape_html(&cl_search),
                     cl_number,
                     escape_html(first_line),
@@ -905,6 +1116,7 @@ pub fn render_dashboard_html_interactive_with_review_url(
             seen_cl_keys.insert(cl.cl_number.to_string());
             append_numeric_cl_block(
                 cl.cl_number,
+                &cl.kind,
                 &cl.description,
                 cl.task_key.as_deref(),
                 cl.shelved,
@@ -922,7 +1134,7 @@ pub fn render_dashboard_html_interactive_with_review_url(
         extra_numeric.dedup_by(|a, b| a.0 == b.0);
         for (cl_num, cl_key) in extra_numeric {
             if seen_cl_keys.insert(cl_key) {
-                append_numeric_cl_block(cl_num, "", None, false, 0);
+                append_numeric_cl_block(cl_num, "", "", None, false, 0);
             }
         }
 
@@ -933,19 +1145,55 @@ pub fn render_dashboard_html_interactive_with_review_url(
             .filter(|f| f.cl_number == "default")
             .collect();
         if !default_files.is_empty() {
+            let def_cl_kind = crate::store::effective_cl_kind("", "", None, &ws.role);
             let mut fl = String::new();
+            let mut def_alert_count: usize = 0;
+            let mut def_has_severe = false;
             for f in &default_files {
-                fl.push_str(&render_file_row(f));
+                let (row_html, is_alert, has_ovl, is_severe) =
+                    render_file_row(f, def_cl_kind, false, "Unclaimed edits");
+                fl.push_str(&row_html);
+                if is_alert {
+                    def_alert_count += 1;
+                    ws_alert_count += 1;
+                }
+                if has_ovl {
+                    ws_has_overlap = true;
+                }
+                if is_severe {
+                    def_has_severe = true;
+                    ws_has_severe_alert = true;
+                }
             }
-            let def_search = format!("default unclaimed {} {}", ws.name, ws.p4client)
-                .to_ascii_lowercase();
+            let def_kind_badge = if def_cl_kind == "review" {
+                "<span class='chip chip-purple' title='Review CL — excluded from work-vs-work overlap alerts'>Review</span>"
+            } else {
+                ""
+            };
+            let def_alert_badge = if def_alert_count > 0 {
+                let cls = if def_has_severe {
+                    "badge-danger"
+                } else {
+                    "badge-warn"
+                };
+                format!(
+                    "<span class='{cls}' title='{def_alert_count} alert file(s) in default CL'>!{def_alert_count}</span>"
+                )
+            } else {
+                String::new()
+            };
+            let def_search = format!(
+                "default unclaimed {} {} {}",
+                ws.name, ws.p4client, def_cl_kind
+            )
+            .to_ascii_lowercase();
             cl_blocks.push_str(&format!(
-                "<div class='tree-cl' data-cl-search='{}'>
+                "<div class='tree-cl' data-cl='default' data-cl-kind='{def_cl_kind}' data-shelved='0' data-default='1' data-alert-count='{def_alert_count}' data-cl-search='{}'>
                    <div class='tree-item cl-node' role='treeitem' aria-level='2' aria-expanded='true' tabindex='-1'>
                      <svg class='ico ico-chev' viewBox='0 0 16 16' aria-hidden='true'><path d='M4.5 6l3.5 4 3.5-4'/></svg>
                      <span class='cl-num cl-default'>default</span>
                      <span class='cl-desc'>Unclaimed edits</span>
-                     <span class='cl-badges'><span class='count-pill'>{}</span></span>
+                     <span class='cl-badges'>{def_kind_badge}{def_alert_badge}<span class='count-pill'>{}</span></span>
                    </div>
                    <div class='tree-group cl-files' role='group'>{fl}</div>
                  </div>",
@@ -960,6 +1208,19 @@ pub fn render_dashboard_html_interactive_with_review_url(
             );
         }
 
+        let ws_alert_badge = if ws_alert_count > 0 {
+            let cls = if ws_has_severe_alert {
+                "badge-danger"
+            } else {
+                "badge-warn"
+            };
+            format!(
+                "<span class='{cls}' title='{ws_alert_count} alert file(s) in workspace'>!{ws_alert_count}</span>"
+            )
+        } else {
+            String::new()
+        };
+
         let ws_tab = if !first_focus_assigned {
             first_focus_assigned = true;
             "0"
@@ -967,15 +1228,23 @@ pub fn render_dashboard_html_interactive_with_review_url(
             "-1"
         };
 
+        ws_strip_entries.push(WsStripEntry {
+            id: ws.id.clone(),
+            name: ws.name.clone(),
+            p4client: ws.p4client.clone(),
+            file_count: ws_files.len(),
+            has_overlap: ws_has_overlap,
+        });
+
         tree_html.push_str(&format!(
-            "<div class='tree-ws' data-role='{role_norm}'>
+            "<div class='tree-ws' data-ws-id='{}' data-ws-name='{}' data-client='{}' data-role='{role_norm}' data-alert-count='{ws_alert_count}'>
                <div class='tree-item ws-node' role='treeitem' aria-level='1' aria-expanded='true' tabindex='{ws_tab}' title='client: {} · root: {}'>
                  <svg class='ico ico-chev' viewBox='0 0 16 16' aria-hidden='true'><path d='M4.5 6l3.5 4 3.5-4'/></svg>
                  <div class='ws-node-main'>
                    <div class='ws-node-top'>
                      <span class='ws-name'>{}</span>
-                     <span class='chip {role_class}'>{}</span>
-                     {active_cl_badge}{herdr_badge}
+                     {role_chip_html}
+                     {active_cl_badge}{herdr_badge}{ws_alert_badge}
                    </div>
                    <div class='ws-node-sub'><code>{}</code></div>
                  </div>
@@ -983,14 +1252,41 @@ pub fn render_dashboard_html_interactive_with_review_url(
                </div>
                <div class='tree-group ws-children' role='group'>{cl_blocks}</div>
              </div>",
+            escape_html(&ws.id),
+            escape_html(&ws.name),
+            escape_html(&ws.p4client),
             escape_html(&ws.p4client),
             escape_html(&ws.root_path),
             escape_html(&ws.name),
-            escape_html(&ws.role),
             escape_html(&ws.p4client),
             ws_files.len(),
         ));
     }
+
+    let ws_strip_html = if ws_strip_entries.len() > 1 {
+        let mut s = format!(
+            "<div class='ws-strip' id='px-ws-strip' role='toolbar' aria-label='Workspace filter'><button type='button' class='ws-pill active' data-facet='ws' data-value='all' aria-pressed='true' tabindex='0'>All <span class='f-cnt'>{total_files}</span></button>"
+        );
+        for entry in &ws_strip_entries {
+            let dot = if entry.has_overlap {
+                "<span class='ws-dot' aria-hidden='true'></span>"
+            } else {
+                ""
+            };
+            s.push_str(&format!(
+                "<button type='button' class='ws-pill' data-facet='ws' data-value='{}' aria-pressed='false' tabindex='-1' title='{} ({})'>{dot}<span class='ws-pill-lbl'>{}</span><span class='f-cnt'>{}</span></button>",
+                escape_html(&entry.id),
+                escape_html(&entry.name),
+                escape_html(&entry.p4client),
+                escape_html(&entry.name),
+                entry.file_count,
+            ));
+        }
+        s.push_str("</div>");
+        s
+    } else {
+        String::new()
+    };
 
     if tree_html.is_empty() {
         tree_html.push_str(
@@ -1000,6 +1296,14 @@ pub fn render_dashboard_html_interactive_with_review_url(
 
     // Guardrails drawer content (Overlaps & Policy Gates)
     let mut overlap_rows = String::new();
+    if !snap.active_overlaps.is_empty() {
+        overlap_rows.push_str(
+            "<div class='gr-panel-hdr'>
+               <span class='gr-panel-hint'>Select an overlap to inspect its diff</span>
+               <button type='button' class='gr-filter-btn' id='px-gr-filter-overlaps' aria-pressed='false'>Filter tree to overlaps</button>
+             </div>",
+        );
+    }
     for ov in &snap.active_overlaps {
         let sev_class = if ov.conflict_type.contains("lock") {
             "badge-danger"
@@ -1007,12 +1311,15 @@ pub fn render_dashboard_html_interactive_with_review_url(
             "badge-warn"
         };
         overlap_rows.push_str(&format!(
-            "<div class='gr-item'>
-               <div class='gr-item-top'><span class='{sev_class}'>{}</span><code class='gr-path' title='{}'>{}</code></div>
+            "<button type='button' class='gr-item gr-clickable' data-gr-depot='{}' data-gr-primary='{}' data-gr-conflict='{}' title='Jump to diff for {}'>
+               <div class='gr-item-top'><span class='{sev_class}'>{}</span><code class='gr-path'>{}</code></div>
                <div class='gr-item-sub'><code>{}</code> vs <code>{}</code> · {}</div>
-             </div>",
-            escape_html(&ov.conflict_type),
+             </button>",
             escape_html(&ov.depot_path),
+            escape_html(&ov.primary_client),
+            escape_html(&ov.conflicting_client),
+            escape_html(&ov.depot_path),
+            escape_html(&ov.conflict_type),
             escape_html(&ov.depot_path),
             escape_html(&ov.primary_client),
             escape_html(&ov.conflicting_client),
@@ -1083,6 +1390,11 @@ pub fn render_dashboard_html_interactive_with_review_url(
             escape_html(&sel.p4client),
             escape_html(&cl_label),
         );
+        if sel.cl_kind.eq_ignore_ascii_case("review") {
+            badges.push_str(
+                "<span class='chip chip-purple' title='Review CL — excluded from work-vs-work overlap alerts'>Review</span>",
+            );
+        }
         if sel.exclusive || sel.our_lock || sel.other_lock {
             let lock_lbl = if sel.other_lock {
                 "LOCKED(other)"
@@ -1307,6 +1619,8 @@ pub fn render_dashboard_html_interactive_with_review_url(
   <div class="pop-grid">
     <div><kbd>/</kbd><span>Focus file &amp; CL search</span></div>
     <div><kbd>Esc</kbd><span>Clear search / filter / overlay</span></div>
+    <div><kbd>a</kbd> / <kbd>A</kbd><span>Next / previous alert file</span></div>
+    <div><kbd>f</kbd><span>Cycle quick filters</span></div>
     <div><kbd>j</kbd> <kbd>k</kbd> / <kbd>↑</kbd> <kbd>↓</kbd><span>Step through workspace tree</span></div>
     <div><kbd>←</kbd> <kbd>→</kbd><span>Collapse / expand tree node</span></div>
     <div><kbd>Home</kbd> / <kbd>End</kbd><span>Jump to first / last tree item</span></div>
@@ -1314,6 +1628,8 @@ pub fn render_dashboard_html_interactive_with_review_url(
     <div><kbd>u</kbd> / <kbd>s</kbd><span>Unified / Split diff view</span></div>
     <div><kbd>c</kbd><span>Toggle CVD-safe diff palette</span></div>
     <div><kbd>?</kbd><span>Toggle shortcuts reference</span></div>
+    <div class="pop-sep"></div>
+    <div class="pop-hint"><strong>Search qualifiers:</strong> <code>ws:</code> <code>cl:</code> <code>kind:</code> <code>role:</code> <code>is:</code> <code>action:</code> <code>ext:</code> <code>-term</code></div>
   </div>
 </div>
 
@@ -1322,18 +1638,40 @@ pub fn render_dashboard_html_interactive_with_review_url(
     <div class="rail-controls">
       <div class="search-box">
         <svg class="ico search-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
-        <input id="px-search" type="search" autocomplete="off" spellcheck="false" placeholder="Filter path, workspace, CL, action… ( / )" aria-label="Filter files, workspaces, changelists, and actions" />
-        <span class="search-count" id="px-search-count" aria-live="polite"></span>
+        <input id="px-search" type="search" autocomplete="off" spellcheck="false" placeholder="Search path, ws:, kind:, is:, -term… ( / )" aria-label="Filter files, workspaces, changelists, and actions" />
+        <span class="search-count" id="px-search-count"></span>
         <button type="button" class="search-clear hidden" id="px-search-clear" aria-label="Clear search" title="Clear search (Esc)">×</button>
       </div>
+      <span id="px-filter-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
+      {ws_strip_html}
       <div class="filter-bar">
-        <div class="filter-pills" role="group" aria-label="Tree filter">
-          <button type="button" class="f-pill active" data-filter="all" aria-pressed="true">All</button>
-          <button type="button" class="f-pill" data-filter="alerts" aria-pressed="false">Alerts</button>
-          <button type="button" class="f-pill" data-filter="worker" aria-pressed="false">Workers</button>
-          <button type="button" class="f-pill" data-filter="reviewer" aria-pressed="false">Reviewers</button>
+        <div class="filter-toolbar" id="px-filter-toolbar" role="toolbar" aria-label="Tree filters">
+          <button type="button" class="f-pill active" data-facet="reset" data-value="all" aria-pressed="true" tabindex="0">All <span class="f-cnt">{total_files}</span></button>
+          <span class="f-sep" aria-hidden="true"></span>
+          <button type="button" class="f-pill" data-facet="kind" data-value="work" aria-pressed="false" tabindex="-1">Work <span class="f-cnt">{cnt_work}</span></button>
+          <button type="button" class="f-pill" data-facet="kind" data-value="review" aria-pressed="false" tabindex="-1">Review <span class="f-cnt">{cnt_review}</span></button>
+          <button type="button" class="f-pill" data-facet="kind" data-value="shelved" aria-pressed="false" tabindex="-1">Shelved <span class="f-cnt">{cnt_shelved}</span></button>
+          <button type="button" class="f-pill" data-facet="kind" data-value="default" aria-pressed="false" tabindex="-1">Default <span class="f-cnt">{cnt_default}</span></button>
+          <span class="f-sep" aria-hidden="true"></span>
+          <button type="button" class="f-pill" data-facet="status" data-value="alerts" aria-pressed="false" tabindex="-1">Alerts <span class="f-cnt">{cnt_alerts}</span></button>
+          <button type="button" class="f-pill" data-facet="status" data-value="overlaps" aria-pressed="false" tabindex="-1">Overlaps <span class="f-cnt">{cnt_overlaps}</span></button>
+          <button type="button" class="f-pill" data-facet="status" data-value="locked" aria-pressed="false" tabindex="-1">Locked <span class="f-cnt">{cnt_locked}</span></button>
+          <button type="button" class="f-pill" data-facet="status" data-value="outdated" aria-pressed="false" tabindex="-1">Outdated <span class="f-cnt">{cnt_outdated}</span></button>
+          <button type="button" class="f-pill" data-facet="status" data-value="unresolved" aria-pressed="false" tabindex="-1">Unresolved <span class="f-cnt">{cnt_unresolved}</span></button>
+          <button type="button" class="f-pill" data-facet="status" data-value="binary" aria-pressed="false" tabindex="-1">Binary <span class="f-cnt">{cnt_binary}</span></button>
+          <span class="f-sep" aria-hidden="true"></span>
+          <button type="button" class="f-pill" data-facet="action" data-value="edit" aria-pressed="false" tabindex="-1">Edit <span class="f-cnt">{cnt_act_edit}</span></button>
+          <button type="button" class="f-pill" data-facet="action" data-value="add" aria-pressed="false" tabindex="-1">Add <span class="f-cnt">{cnt_act_add}</span></button>
+          <button type="button" class="f-pill" data-facet="action" data-value="delete" aria-pressed="false" tabindex="-1">Delete <span class="f-cnt">{cnt_act_delete}</span></button>
+          <button type="button" class="f-pill" data-facet="action" data-value="move" aria-pressed="false" tabindex="-1">Move/Int <span class="f-cnt">{cnt_act_move}</span></button>
         </div>
         <div class="tree-actions">
+          <button type="button" class="ico-btn" id="px-alert-prev" title="Previous alert file (A)" aria-label="Previous alert file">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2L13 12H3L8 3.2z"/><path d="M8 6.4v2.6"/></svg>
+          </button>
+          <button type="button" class="ico-btn" id="px-alert-next" title="Next alert file (a)" aria-label="Next alert file">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.8L13 4H3l5 8.8z"/><path d="M8 7v2.6"/></svg>
+          </button>
           <button type="button" class="ico-btn" id="px-expand-all" title="Expand all workspaces and CLs" aria-label="Expand all">
             <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5L8 3l3.5 3.5M4.5 9.5L8 13l3.5-3.5"/></svg>
           </button>
@@ -1342,13 +1680,16 @@ pub fn render_dashboard_html_interactive_with_review_url(
           </button>
         </div>
       </div>
+      <div id="px-active-chips" class="active-chips hidden" aria-label="Active filters"></div>
     </div>
 
     <div class="tree-scroll">
       <div id="px-tree" class="tree" role="tree" aria-label="Workspaces, pending changelists, and opened files">{tree_html}</div>
       <div id="px-tree-empty" class="tree-empty hidden">
-        <span>No files match the active filter.</span>
-        <button type="button" class="link-btn" id="px-reset-filters">Reset filters</button>
+        <div id="px-tree-empty-msg" class="tree-empty-msg">No files match the active filter.</div>
+        <div id="px-tree-empty-actions" class="tree-empty-actions">
+          <button type="button" class="link-btn" id="px-reset-filters">Reset all filters</button>
+        </div>
       </div>
     </div>
 
@@ -1553,6 +1894,7 @@ mod tests {
                 workspace_id: "ws-combat".into(),
                 session_id: Some("sess-1".into()),
                 task_key: Some("feat-dash".into()),
+                kind: String::new(),
                 status: "pending".into(),
                 description: "Implement dash burst & stamina tuning".into(),
                 shelved: true,
@@ -1637,6 +1979,7 @@ mod tests {
                 role: "worker".into(),
                 cl: "420".into(),
                 cl_description: "Implement dash burst".into(),
+                cl_kind: "work".into(),
                 depot_path: "//depot/Game/Source/Player/Dash.cpp".into(),
                 rel_path: "Game/Source/Player/Dash.cpp".into(),
                 action: "edit".into(),
@@ -1668,6 +2011,7 @@ mod tests {
                 role: "worker".into(),
                 cl: "420".into(),
                 cl_description: "Implement dash burst".into(),
+                cl_kind: "work".into(),
                 depot_path: "//depot/Game/Content/Maps/Arena.umap".into(),
                 rel_path: "Game/Content/Maps/Arena.umap".into(),
                 action: "branch".into(),
@@ -1902,6 +2246,7 @@ mod tests {
             role: "worker".into(),
             cl: "420".into(),
             cl_description: "Add-only change".into(),
+            cl_kind: "work".into(),
             depot_path: "//depot/Game/Source/Player/Dash.cpp".into(),
             rel_path: "Game/Source/Player/Dash.cpp".into(),
             action: "edit".into(),
@@ -1940,6 +2285,7 @@ mod tests {
             role: "worker".into(),
             cl: "420".into(),
             cl_description: "Delete-only change".into(),
+            cl_kind: "work".into(),
             depot_path: "//depot/Game/Source/Player/Dash.cpp".into(),
             rel_path: "Game/Source/Player/Dash.cpp".into(),
             action: "edit".into(),
@@ -1979,6 +2325,7 @@ mod tests {
             role: "worker".into(),
             cl: "420".into(),
             cl_description: String::new(),
+            cl_kind: "work".into(),
             depot_path: "//depot/Game/Content/Maps/Arena.umap".into(),
             rel_path: "Game/Content/Maps/Arena.umap".into(),
             action: "edit".into(),
@@ -2001,5 +2348,80 @@ mod tests {
         assert!(html.contains("Exclusive lock (+l) held by you"));
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
+    }
+
+    #[test]
+    fn test_composable_facets_review_cl_badges_and_interactive_guardrails() {
+        let mut snap = sample_snapshot();
+        // Add a Review CL inside the worker workspace editing the same overlapping path
+        snap.changelists.push(ChangelistRecord {
+            cl_number: 421,
+            workspace_id: "ws-combat".into(),
+            session_id: None,
+            task_key: Some("review-dash".into()),
+            kind: "review".into(),
+            status: "pending".into(),
+            description: "Review handoff for Dash".into(),
+            shelved: false,
+            shelved_count: 0,
+            opened_count: 1,
+            updated_at: "2026-12-31T14:22:05Z".into(),
+        });
+        snap.opened_files.push(CachedOpenedFile {
+            depot_path: "//depot/Game/Source/Player/Dash.cpp".into(),
+            p4client: "dev_combat".into(),
+            p4user: "alex".into(),
+            action: "edit".into(),
+            cl_number: "421".into(),
+            file_type: "text".into(),
+            have_rev: Some(5),
+            head_rev: Some(5),
+            our_lock: false,
+            other_lock: false,
+            exclusive: false,
+            unresolved: false,
+            local_path: None,
+            client_file: None,
+            updated_at: "2026-12-31T14:22:05Z".into(),
+        });
+
+        let html = render_dashboard_html_interactive(&snap, &[], None, None, None);
+
+        // Workspace strip & composable toolbar with live counts
+        assert!(html.contains("id='px-ws-strip'"));
+        assert!(html.contains("data-facet='ws' data-value='ws-combat'"));
+        assert!(html.contains("role=\"toolbar\" aria-label=\"Tree filters\""));
+        assert!(html.contains("data-facet=\"reset\" data-value=\"all\""));
+        assert!(html.contains("data-facet=\"kind\" data-value=\"review\""));
+        assert!(html.contains("data-facet=\"status\" data-value=\"overlaps\""));
+        assert!(html.contains("data-facet=\"action\" data-value=\"move\""));
+        assert!(html.contains("id=\"px-active-chips\""));
+        assert!(html.contains("id=\"px-filter-status\" class=\"sr-only\" role=\"status\" aria-live=\"polite\""));
+
+        // Rich data-* attributes on tree nodes and file rows
+        assert!(html.contains("data-ws-id='ws-combat'"));
+        assert!(html.contains("data-cl='421' data-cl-kind='review'"));
+        assert!(html.contains("data-action='branch' data-action-raw='branch' data-ext='umap'"));
+        assert!(html.contains("data-binary='1'"));
+        assert!(html.contains("Review CL — excluded from work-vs-work overlap alerts"));
+
+        // Review CL #421 is excluded from OVL badge; only Work CL #420 gets OVL
+        assert_eq!(html.matches("<span>OVL</span>").count(), 1);
+
+        // Interactive Guardrails overlap button + filter button
+        assert!(html.contains("id='px-gr-filter-overlaps'"));
+        assert!(html.contains("class='gr-item gr-clickable' data-gr-depot='//depot/Game/Source/Player/Dash.cpp'"));
+        assert!(html.contains("data-gr-primary='dev_combat' data-gr-conflict='dev_weapons'"));
+
+        // Shortcuts modal documents a/A, f, and search qualifiers
+        assert!(html.contains("Next / previous alert file"));
+        assert!(html.contains("Cycle quick filters"));
+        assert!(html.contains("Search qualifiers:"));
+
+        // Peer workspaces with uniform default 'worker' role omit redundant role chip
+        let mut peer_snap = sample_snapshot();
+        peer_snap.workspaces[1].role = "worker".into();
+        let peer_html = render_dashboard_html_interactive(&peer_snap, &[], None, None, None);
+        assert!(!peer_html.contains(">worker</span>"));
     }
 }

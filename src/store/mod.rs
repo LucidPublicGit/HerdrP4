@@ -42,12 +42,65 @@ pub struct ChangelistRecord {
     pub workspace_id: String,
     pub session_id: Option<String>,
     pub task_key: Option<String>,
+    #[serde(default)]
+    pub kind: String,
     pub status: String,
     pub description: String,
     pub shelved: bool,
     pub shelved_count: i64,
     pub opened_count: i64,
     pub updated_at: String,
+}
+
+/// Resolve the effective classification (`"work"` or `"review"`) for a changelist.
+///
+/// Priority:
+/// 1. Explicit `explicit_kind` (`"review"` -> `"review"`, `"work"` -> `"work"`).
+/// 2. Automatic Perforce conventions (case-insensitive):
+///    - `task_key` starting with `"review"` or containing `"review-"`
+///    - `description` containing `#review`, `[review]`, `review:` (at start of line or after whitespace),
+///      `review handoff`, or `unshelved from`
+/// 3. Workspace role fallback: `"reviewer"` -> `"review"`, otherwise `"work"`.
+pub fn effective_cl_kind(
+    explicit_kind: &str,
+    description: &str,
+    task_key: Option<&str>,
+    ws_role: &str,
+) -> &'static str {
+    let trimmed = explicit_kind.trim();
+    if trimmed.eq_ignore_ascii_case("review") {
+        return "review";
+    }
+    if trimmed.eq_ignore_ascii_case("work") {
+        return "work";
+    }
+
+    if let Some(tk) = task_key {
+        let tk_lower = tk.trim().to_ascii_lowercase();
+        if tk_lower.starts_with("review") || tk_lower.contains("review-") {
+            return "review";
+        }
+    }
+
+    if !description.is_empty() {
+        let desc_lower = description.to_ascii_lowercase();
+        if desc_lower.contains("#review")
+            || desc_lower.contains("[review]")
+            || desc_lower.contains("review handoff")
+            || desc_lower.contains("unshelved from")
+            || desc_lower
+                .lines()
+                .any(|line| line.split_whitespace().any(|tok| tok.starts_with("review:")))
+        {
+            return "review";
+        }
+    }
+
+    if ws_role.trim().eq_ignore_ascii_case("reviewer") {
+        "review"
+    } else {
+        "work"
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +205,18 @@ impl Store {
         if !cols.iter().any(|c| c == "client_file") {
             self.conn.execute(
                 "ALTER TABLE opened_files_cache ADD COLUMN client_file TEXT",
+                [],
+            )?;
+        }
+        // Safe forward migration for existing DBs created before changelists.kind was added
+        let mut cl_stmt = self.conn.prepare("PRAGMA table_info(changelists)")?;
+        let cl_cols: Vec<String> = cl_stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !cl_cols.iter().any(|c| c == "kind") {
+            self.conn.execute(
+                "ALTER TABLE changelists ADD COLUMN kind TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
         }
@@ -315,7 +380,7 @@ impl Store {
     ) -> Result<Option<ChangelistRecord>> {
         if let Some(tk) = task_key {
             let mut stmt = self.conn.prepare(
-                "SELECT cl_number, workspace_id, session_id, task_key, status, description, shelved, shelved_count, opened_count, updated_at
+                "SELECT cl_number, workspace_id, session_id, task_key, kind, status, description, shelved, shelved_count, opened_count, updated_at
                  FROM changelists
                  WHERE workspace_id = ?1 AND task_key = ?2 AND status = 'pending'
                  ORDER BY updated_at DESC LIMIT 1",
@@ -329,7 +394,7 @@ impl Store {
         }
         if let Some(sid) = session_id {
             let mut stmt = self.conn.prepare(
-                "SELECT cl_number, workspace_id, session_id, task_key, status, description, shelved, shelved_count, opened_count, updated_at
+                "SELECT cl_number, workspace_id, session_id, task_key, kind, status, description, shelved, shelved_count, opened_count, updated_at
                  FROM changelists
                  WHERE workspace_id = ?1 AND session_id = ?2 AND status = 'pending'
                  ORDER BY updated_at DESC LIMIT 1",
@@ -347,12 +412,13 @@ impl Store {
     pub fn upsert_changelist(&self, cl: &ChangelistRecord) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
-            "INSERT INTO changelists (cl_number, workspace_id, session_id, task_key, status, description, shelved, shelved_count, opened_count, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO changelists (cl_number, workspace_id, session_id, task_key, kind, status, description, shelved, shelved_count, opened_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(cl_number) DO UPDATE SET
                workspace_id = excluded.workspace_id,
                session_id = COALESCE(excluded.session_id, changelists.session_id),
                task_key = COALESCE(excluded.task_key, changelists.task_key),
+               kind = CASE WHEN excluded.kind != '' THEN excluded.kind ELSE changelists.kind END,
                status = excluded.status,
                description = excluded.description,
                shelved = excluded.shelved,
@@ -364,6 +430,7 @@ impl Store {
                 cl.workspace_id,
                 cl.session_id,
                 cl.task_key,
+                cl.kind,
                 cl.status,
                 cl.description,
                 if cl.shelved { 1 } else { 0 },
@@ -379,7 +446,7 @@ impl Store {
         let mut out = Vec::new();
         if let Some(ws_id) = workspace_id {
             let mut stmt = self.conn.prepare(
-                "SELECT cl_number, workspace_id, session_id, task_key, status, description, shelved, shelved_count, opened_count, updated_at
+                "SELECT cl_number, workspace_id, session_id, task_key, kind, status, description, shelved, shelved_count, opened_count, updated_at
                  FROM changelists WHERE workspace_id = ?1 ORDER BY cl_number DESC",
             )?;
             let rows = stmt.query_map(params![ws_id], row_to_cl)?;
@@ -388,7 +455,7 @@ impl Store {
             }
         } else {
             let mut stmt = self.conn.prepare(
-                "SELECT cl_number, workspace_id, session_id, task_key, status, description, shelved, shelved_count, opened_count, updated_at
+                "SELECT cl_number, workspace_id, session_id, task_key, kind, status, description, shelved, shelved_count, opened_count, updated_at
                  FROM changelists ORDER BY cl_number DESC",
             )?;
             let rows = stmt.query_map([], row_to_cl)?;
@@ -570,21 +637,41 @@ impl Store {
     }
 
     /// Recompute cross-workspace overlaps across all cached local workspaces.
-    /// Reviewer workspaces unshelving CLs for inspection are excluded from worker-vs-worker collision alerts.
+    /// Reviewer workspaces and changelists effectively classified as `"review"` are excluded
+    /// from worker-vs-worker collision alerts.
     pub fn recompute_local_overlaps(&self) -> Result<Vec<OverlapEvent>> {
-        let reviewer_clients: std::collections::HashSet<String> = self
-            .list_workspaces()?
+        let workspaces = self.list_workspaces()?;
+        let ws_by_client: std::collections::HashMap<String, WorkspaceRecord> = workspaces
             .into_iter()
-            .filter(|w| w.role.eq_ignore_ascii_case("reviewer"))
-            .map(|w| w.p4client.to_ascii_lowercase())
+            .map(|w| (w.p4client.to_ascii_lowercase(), w))
+            .collect();
+
+        let cls = self.list_changelists(None)?;
+        let cl_by_ws_num: std::collections::HashMap<(String, String), ChangelistRecord> = cls
+            .into_iter()
+            .map(|c| ((c.workspace_id.clone(), c.cl_number.to_string()), c))
             .collect();
 
         let files = self.list_cached_opened_files(None)?;
         let mut by_depot: std::collections::BTreeMap<String, Vec<CachedOpenedFile>> =
             std::collections::BTreeMap::new();
         for f in files {
-            if reviewer_clients.contains(&f.p4client.to_ascii_lowercase()) {
-                continue;
+            if let Some(ws) = ws_by_client.get(&f.p4client.to_ascii_lowercase()) {
+                if ws.role.eq_ignore_ascii_case("reviewer") {
+                    continue;
+                }
+                let kind = match cl_by_ws_num.get(&(ws.id.clone(), f.cl_number.clone())) {
+                    Some(cl) => effective_cl_kind(
+                        &cl.kind,
+                        &cl.description,
+                        cl.task_key.as_deref(),
+                        &ws.role,
+                    ),
+                    None => effective_cl_kind("", "", None, &ws.role),
+                };
+                if kind == "review" {
+                    continue;
+                }
             }
             by_depot
                 .entry(f.depot_path.clone())
@@ -859,12 +946,13 @@ fn row_to_cl(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChangelistRecord> {
         workspace_id: r.get(1)?,
         session_id: r.get(2)?,
         task_key: r.get(3)?,
-        status: r.get(4)?,
-        description: r.get(5)?,
-        shelved: r.get::<_, i64>(6)? != 0,
-        shelved_count: r.get(7)?,
-        opened_count: r.get(8)?,
-        updated_at: r.get(9)?,
+        kind: r.get(4)?,
+        status: r.get(5)?,
+        description: r.get(6)?,
+        shelved: r.get::<_, i64>(7)? != 0,
+        shelved_count: r.get(8)?,
+        opened_count: r.get(9)?,
+        updated_at: r.get(10)?,
     })
 }
 
@@ -914,5 +1002,272 @@ fn depot_path_matches(query: &str, depot_path: &str) -> bool {
             || depot_path
                 .to_ascii_lowercase()
                 .ends_with(&format!("/{}", query.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ws(id: &str, client: &str, role: &str) -> WorkspaceRecord {
+        WorkspaceRecord {
+            id: id.into(),
+            name: id.into(),
+            root_path: format!("/tmp/{id}"),
+            p4client: client.into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: role.into(),
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        }
+    }
+
+    fn sample_opened(depot: &str, client: &str, cl: &str) -> OpenedFile {
+        OpenedFile {
+            depot_file: depot.into(),
+            client_file: None,
+            local_path: None,
+            rev: Some(1),
+            have_rev: Some(1),
+            head_rev: Some(1),
+            action: "edit".into(),
+            change: cl.into(),
+            file_type: "text".into(),
+            user: "alex".into(),
+            client: client.into(),
+            our_lock: false,
+            other_lock: false,
+            exclusive: false,
+            unresolved: false,
+            other_opens: vec![],
+        }
+    }
+
+    #[test]
+    fn test_effective_cl_kind_priority_and_conventions() {
+        // Explicit kind has top priority
+        assert_eq!(effective_cl_kind("review", "normal work", None, "worker"), "review");
+        assert_eq!(effective_cl_kind("REVIEW", "normal work", None, "worker"), "review");
+        assert_eq!(
+            effective_cl_kind("work", "[review] override", Some("review-cl-1"), "reviewer"),
+            "work"
+        );
+
+        // Task key conventions
+        assert_eq!(effective_cl_kind("", "", Some("review-cl-42"), "worker"), "review");
+        assert_eq!(effective_cl_kind("", "", Some("ReviewTask"), "worker"), "review");
+        assert_eq!(effective_cl_kind("", "", Some("peer-review-99"), "worker"), "review");
+
+        // Description conventions
+        assert_eq!(effective_cl_kind("", "Check player movement #Review", None, "worker"), "review");
+        assert_eq!(effective_cl_kind("", "[REVIEW] Inspect shaders", None, "worker"), "review");
+        assert_eq!(effective_cl_kind("", "Review: dash tuning", None, "worker"), "review");
+        assert_eq!(effective_cl_kind("", "Notes:\n  review: check bounds", None, "worker"), "review");
+        assert_eq!(effective_cl_kind("", "Review handoff of CL #10", None, "worker"), "review");
+        assert_eq!(effective_cl_kind("", "Unshelved from CL 55", None, "worker"), "review");
+
+        // Non-matching prefixes should not false-positive
+        assert_eq!(effective_cl_kind("", "preview: lighting pass", None, "worker"), "work");
+        assert_eq!(effective_cl_kind("", "code_review: not matched", None, "worker"), "work");
+
+        // Workspace role fallback
+        assert_eq!(effective_cl_kind("", "plain desc", None, "reviewer"), "review");
+        assert_eq!(effective_cl_kind("", "plain desc", None, "worker"), "work");
+        assert_eq!(effective_cl_kind("", "plain desc", None, "integration"), "work");
+    }
+
+    #[test]
+    fn test_migrate_adds_kind_column_to_legacy_db() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE workspaces (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, root_path TEXT NOT NULL,
+                p4client TEXT NOT NULL UNIQUE, p4port TEXT NOT NULL, p4user TEXT NOT NULL,
+                stream_or_depot TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'worker',
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY, herdr_ref TEXT,
+                workspace_id TEXT NOT NULL, agent_name TEXT NOT NULL DEFAULT 'agent',
+                task_key TEXT, state TEXT NOT NULL DEFAULT 'active', active_cl INTEGER,
+                started_at TEXT NOT NULL, last_seen_at TEXT NOT NULL
+            );
+            CREATE TABLE changelists (
+                cl_number INTEGER PRIMARY KEY, workspace_id TEXT NOT NULL, session_id TEXT,
+                task_key TEXT, status TEXT NOT NULL DEFAULT 'pending',
+                description TEXT NOT NULL DEFAULT '', shelved INTEGER NOT NULL DEFAULT 0,
+                shelved_count INTEGER NOT NULL DEFAULT 0, opened_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        let store = Store { conn };
+        store.migrate().unwrap();
+
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+        store
+            .upsert_changelist(&ChangelistRecord {
+                cl_number: 50,
+                workspace_id: "ws-1".into(),
+                session_id: None,
+                task_key: None,
+                kind: "review".into(),
+                status: "pending".into(),
+                description: "Legacy migration check".into(),
+                shelved: false,
+                shelved_count: 0,
+                opened_count: 0,
+                updated_at: "2026-12-31T00:00:00Z".into(),
+            })
+            .unwrap();
+        let cls = store.list_changelists(Some("ws-1")).unwrap();
+        assert_eq!(cls.len(), 1);
+        assert_eq!(cls[0].kind, "review");
+    }
+
+    #[test]
+    fn test_upsert_changelist_preserves_existing_kind_when_empty() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        store
+            .upsert_changelist(&ChangelistRecord {
+                cl_number: 77,
+                workspace_id: "ws-1".into(),
+                session_id: None,
+                task_key: Some("feat-a".into()),
+                kind: "review".into(),
+                status: "pending".into(),
+                description: "Initial".into(),
+                shelved: false,
+                shelved_count: 0,
+                opened_count: 1,
+                updated_at: "2026-12-31T00:00:00Z".into(),
+            })
+            .unwrap();
+
+        // Simulate watcher poll upserting with empty kind
+        store
+            .upsert_changelist(&ChangelistRecord {
+                cl_number: 77,
+                workspace_id: "ws-1".into(),
+                session_id: None,
+                task_key: None,
+                kind: String::new(),
+                status: "pending".into(),
+                description: "Updated by poll".into(),
+                shelved: true,
+                shelved_count: 1,
+                opened_count: 1,
+                updated_at: "2026-12-31T00:01:00Z".into(),
+            })
+            .unwrap();
+
+        let cls = store.list_changelists(Some("ws-1")).unwrap();
+        assert_eq!(cls[0].kind, "review");
+        assert_eq!(cls[0].description, "Updated by poll");
+
+        // Explicit non-empty kind overwrites
+        store
+            .upsert_changelist(&ChangelistRecord {
+                cl_number: 77,
+                workspace_id: "ws-1".into(),
+                session_id: None,
+                task_key: None,
+                kind: "work".into(),
+                status: "pending".into(),
+                description: "Promoted to work".into(),
+                shelved: true,
+                shelved_count: 1,
+                opened_count: 1,
+                updated_at: "2026-12-31T00:02:00Z".into(),
+            })
+            .unwrap();
+        let cls = store.list_changelists(Some("ws-1")).unwrap();
+        assert_eq!(cls[0].kind, "work");
+    }
+
+    #[test]
+    fn test_recompute_local_overlaps_excludes_review_cls_in_worker_workspaces() {
+        let store = Store::open_in_memory().unwrap();
+        let ws_a = sample_ws("ws-a", "client_a", "worker");
+        let ws_b = sample_ws("ws-b", "client_b", "worker");
+        store.upsert_workspace(&ws_a).unwrap();
+        store.upsert_workspace(&ws_b).unwrap();
+
+        // ws-a has work CL 10 editing Foo.cpp and Bar.cpp
+        store
+            .upsert_changelist(&ChangelistRecord {
+                cl_number: 10,
+                workspace_id: "ws-a".into(),
+                session_id: None,
+                task_key: Some("feat-a".into()),
+                kind: "work".into(),
+                status: "pending".into(),
+                description: "Feature A".into(),
+                shelved: false,
+                shelved_count: 0,
+                opened_count: 2,
+                updated_at: "2026-12-31T00:00:00Z".into(),
+            })
+            .unwrap();
+
+        // ws-b has review CL 20 editing Foo.cpp AND work CL 21 editing Bar.cpp
+        store
+            .upsert_changelist(&ChangelistRecord {
+                cl_number: 20,
+                workspace_id: "ws-b".into(),
+                session_id: None,
+                task_key: Some("review-cl-10".into()),
+                kind: "review".into(),
+                status: "pending".into(),
+                description: "Review handoff of CL #10".into(),
+                shelved: false,
+                shelved_count: 0,
+                opened_count: 1,
+                updated_at: "2026-12-31T00:00:00Z".into(),
+            })
+            .unwrap();
+        store
+            .upsert_changelist(&ChangelistRecord {
+                cl_number: 21,
+                workspace_id: "ws-b".into(),
+                session_id: None,
+                task_key: Some("feat-b".into()),
+                kind: String::new(),
+                status: "pending".into(),
+                description: "Feature B".into(),
+                shelved: false,
+                shelved_count: 0,
+                opened_count: 1,
+                updated_at: "2026-12-31T00:00:00Z".into(),
+            })
+            .unwrap();
+
+        store
+            .replace_opened_files_for_client(
+                "client_a",
+                &[
+                    sample_opened("//depot/Game/Foo.cpp", "client_a", "10"),
+                    sample_opened("//depot/Game/Bar.cpp", "client_a", "10"),
+                ],
+            )
+            .unwrap();
+        store
+            .replace_opened_files_for_client(
+                "client_b",
+                &[
+                    sample_opened("//depot/Game/Foo.cpp", "client_b", "20"),
+                    sample_opened("//depot/Game/Bar.cpp", "client_b", "21"),
+                ],
+            )
+            .unwrap();
+
+        let overlaps = store.recompute_local_overlaps().unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].depot_path, "//depot/Game/Bar.cpp");
     }
 }

@@ -790,6 +790,7 @@ test("GPUI mod static audit: zero .on_click( calls inside virtual-list row rende
     ["panel.js:wsRow", extractBraceBlock(panelSrc, /\bwsRow\s*\([^)]*\)\s*\{/, "panel.js:wsRow")],
     ["panel.js:clRow", extractBraceBlock(panelSrc, /\bclRow\s*\([^)]*\)\s*\{/, "panel.js:clRow")],
     ["panel.js:fileRow", extractBraceBlock(panelSrc, /\bfileRow\s*\([^)]*\)\s*\{/, "panel.js:fileRow")],
+    ["panel.js:renderAlertItem", extractBraceBlock(panelSrc, /\bconst\s+renderAlertItem\s*=\s*\([^)]*\)\s*=>\s*\{/, "panel.js:renderAlertItem")],
     ["px.js:diffRow", extractBraceBlock(pxSrc, /\bexport\s+function\s+diffRow\s*\([^)]*\)\s*\{/, "px.js:diffRow")],
     ["px.js:splitDiffRow", extractBraceBlock(pxSrc, /\bexport\s+function\s+splitDiffRow\s*\([^)]*\)\s*\{/, "px.js:splitDiffRow")],
     ["px.js:renderHunkRow", extractBraceBlock(pxSrc, /\bfunction\s+renderHunkRow\s*\([^)]*\)\s*\{/, "px.js:renderHunkRow")],
@@ -1243,13 +1244,18 @@ test("HTML workbench dashboard.css WCAG 2.2 AA contrast audit across ALL 4 modes
   const lightCvdOverrides = parseVars(/html\[data-theme="light"\]\[data-cvd="true"\]\s*\{([^}]+)\}/);
   const lightCvd = { ...light, ...darkCvd, ...lightCvdOverrides };
   // Preserve light base surfaces/syntax not overridden by light+cvd while keeping light+cvd CVD badge tokens
-  for (const k of ["--bg", "--surf-1", "--surf-2", "--fg", "--mut", "--wrn", "--wrn-bg", "--acc", "--acc-bg", "--purp", "--purp-bg", "--syn-kw", "--syn-type", "--syn-str", "--syn-num", "--syn-cmt", "--syn-fn", "--syn-pre"]) {
+  for (const k of ["--bg", "--surf-1", "--surf-2", "--surf-3", "--fg", "--fg-2", "--mut", "--wrn", "--wrn-bg", "--acc", "--acc-bg", "--acc-bg-2", "--purp", "--purp-bg", "--syn-kw", "--syn-type", "--syn-str", "--syn-num", "--syn-cmt", "--syn-fn", "--syn-pre"]) {
     if (!(k in lightCvdOverrides)) lightCvd[k] = light[k];
   }
 
   assert.notEqual(dark["--syn-kw"].toLowerCase(), dark["--err"].toLowerCase());
   assert.notEqual(light["--syn-kw"].toLowerCase(), light["--err"].toLowerCase());
   assert.ok(contrastRatio(light["--mut"], light["--surf-2"]) >= 4.5, "light --mut on --surf-2 must be >= 4.5:1");
+
+  // Verify new Wave 2 CSS classes are present in dashboard.css
+  for (const cls of [".ws-pill", ".f-pill", ".f-cnt", ".is-zero", ".active-chip", ".gr-item.gr-clickable", ".gr-filter-btn"]) {
+    assert.ok(css.includes(cls), `expected ${cls} selector in dashboard.css`);
+  }
 
   const synKeys = ["--fg", "--syn-kw", "--syn-type", "--syn-str", "--syn-num", "--syn-cmt", "--syn-fn", "--syn-pre"];
   for (const [label, themeVars] of [["dark", dark], ["light", light], ["dark+cvd", darkCvd], ["light+cvd", lightCvd]]) {
@@ -1284,5 +1290,1004 @@ test("HTML workbench dashboard.css WCAG 2.2 AA contrast audit across ALL 4 modes
         `${label} badge ${fgKey} (${themeVars[fgKey]}) on blended ${bgKey} (${blended}) has contrast ${ratio.toFixed(2)} < 4.5`
       );
     }
+
+    // Wave 2 new UI controls: active filter chips, workspace/filter pills, .f-cnt, .is-zero, clickable guardrails, alert badges on --surf-2
+    const uiPairs = [
+      ["active-chip / active pill", themeVars["--acc"], compositeOver(themeVars["--acc-bg"], themeVars["--surf-1"])],
+      ["active-chip:hover", themeVars["--acc"], compositeOver(themeVars["--acc-bg-2"], themeVars["--surf-1"])],
+      ["ws-pill default", themeVars["--fg-2"], themeVars["--surf-2"]],
+      ["f-pill default", themeVars["--fg-2"], themeVars["--surf-1"]],
+      ["ws-pill/f-pill .is-zero", themeVars["--mut"], themeVars["--surf-1"]],
+      ["f-cnt default", themeVars["--mut"], themeVars["--surf-2"]],
+      ["f-cnt active", themeVars["--acc"], themeVars["--surf-1"]],
+      ["active-chip-clear", themeVars["--mut"], themeVars["--surf-1"]],
+      ["link-btn / gr-filter-btn", themeVars["--acc"], themeVars["--surf-2"]],
+      ["gr-item.gr-clickable fg", themeVars["--fg"], themeVars["--surf-2"]],
+      ["gr-item.gr-clickable sub", themeVars["--mut"], themeVars["--surf-2"]],
+      ["badge-danger on surf-2", themeVars["--err"], compositeOver(themeVars["--err-bg"], themeVars["--surf-2"])],
+      ["badge-warn on surf-2", themeVars["--wrn"], compositeOver(themeVars["--wrn-bg"], themeVars["--surf-2"])],
+    ];
+    for (const [desc, fgHex, bgHex] of uiPairs) {
+      const ratio = contrastRatio(fgHex, bgHex);
+      assert.ok(
+        ratio >= 4.5,
+        `${label} ${desc} (${fgHex} on ${bgHex}) has contrast ${ratio.toFixed(2)} < 4.5`
+      );
+    }
   }
+});
+
+/* -------------------------------------------------------------------------- */
+/* 9. HTML Workbench Real DOM Tests (Composable Facets, Query, Chips, Hash)   */
+/* -------------------------------------------------------------------------- */
+
+function createWorkbenchDomHarness({ initialHash = "" } = {}) {
+  const composed = composeProductionWorkbenchScript();
+
+  class FakeClassList {
+    constructor(initial = []) { this.set = new Set(initial); }
+    add(...c) { c.filter(Boolean).forEach((x) => this.set.add(x)); }
+    remove(...c) { c.filter(Boolean).forEach((x) => this.set.delete(x)); }
+    contains(c) { return this.set.has(c); }
+    toggle(c, force) {
+      const on = force === undefined ? !this.set.has(c) : Boolean(force);
+      if (on) this.set.add(c); else this.set.delete(c);
+      return on;
+    }
+    toString() { return [...this.set].join(" "); }
+  }
+
+  let activeEl = null;
+  const docListeners = new Map();
+  const winListeners = new Map();
+
+  class FakeTextNode {
+    constructor(text) {
+      this.nodeType = 3;
+      this.textContent = String(text ?? "");
+      this.parentElement = null;
+    }
+  }
+
+  class FakeFragment {
+    constructor() {
+      this.nodeType = 11;
+      this.children = [];
+    }
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    }
+  }
+
+  function matchSingleSelector(el, sel) {
+    if (el.nodeType !== 1) return false;
+    const s = sel.trim();
+    if (!s) return false;
+    if (s.includes(",")) {
+      return s.split(",").some((part) => matchSingleSelector(el, part));
+    }
+    // Parse tag, #id, .classes, [attr] or [attr="val"]
+    let rem = s;
+    const tagM = /^[a-z0-9-]+/i.exec(rem);
+    if (tagM) {
+      if (el.tagName !== tagM[0].toUpperCase()) return false;
+      rem = rem.slice(tagM[0].length);
+    }
+    while (rem.length > 0) {
+      if (rem[0] === "#") {
+        const m = /^#([a-z0-9_-]+)/i.exec(rem);
+        if (!m || el.id !== m[1]) return false;
+        rem = rem.slice(m[0].length);
+      } else if (rem[0] === ".") {
+        const m = /^\.([a-z0-9_-]+)/i.exec(rem);
+        if (!m || !el.classList.contains(m[1])) return false;
+        rem = rem.slice(m[0].length);
+      } else if (rem[0] === "[") {
+        const m = /^\[([a-z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/i.exec(rem);
+        if (!m) return false;
+        const attrName = m[1];
+        const expected = m[2] ?? m[3] ?? m[4];
+        if (!el.hasAttribute(attrName)) return false;
+        if (expected !== undefined && el.getAttribute(attrName) !== expected) return false;
+        rem = rem.slice(m[0].length);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  class FakeEl {
+    constructor(tag, { id = "", classes = [], attrs = {}, text = "" } = {}) {
+      this.nodeType = 1;
+      this.tagName = tag.toUpperCase();
+      this.id = id;
+      this.classList = new FakeClassList(classes);
+      this.attrs = { ...attrs };
+      this.children = [];
+      this.parentElement = null;
+      this._text = text;
+      this.value = "";
+      this.title = attrs.title ?? "";
+      this.type = attrs.type ?? "";
+      this.href = "";
+      this.scrollLeft = 0;
+      this.scrollTop = 0;
+      this.style = { setProperty() {} };
+      this.listeners = new Map();
+    }
+    get className() { return this.classList.toString(); }
+    set className(v) { this.classList = new FakeClassList(String(v || "").split(/\s+/).filter(Boolean)); }
+    get textContent() {
+      if (this.children.length === 0) return this._text;
+      return this.children.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      this.children = [];
+      this._text = String(v ?? "");
+    }
+    appendChild(child) {
+      if (child instanceof FakeFragment) {
+        for (const ch of child.children) this.appendChild(ch);
+        child.children = [];
+        return child;
+      }
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) {
+        this.children.splice(idx, 1);
+        child.parentElement = null;
+      }
+      return child;
+    }
+    cloneNode() {
+      return new FakeEl(this.tagName, { classes: [...this.classList.set], attrs: { ...this.attrs }, text: this._text });
+    }
+    setAttribute(k, v) {
+      if (k === "id") this.id = String(v);
+      this.attrs[k] = String(v);
+    }
+    removeAttribute(k) { delete this.attrs[k]; }
+    getAttribute(k) {
+      if (k === "id" && this.id) return this.id;
+      return k in this.attrs ? this.attrs[k] : null;
+    }
+    hasAttribute(k) { return k in this.attrs; }
+    addEventListener(ev, fn) {
+      if (!this.listeners.has(ev)) this.listeners.set(ev, []);
+      this.listeners.get(ev).push(fn);
+    }
+    dispatch(ev, payload = {}, { bubble = true } = {}) {
+      const evt = {
+        target: this,
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+        ...payload,
+      };
+      let cur = this;
+      while (cur) {
+        for (const fn of cur.listeners?.get(ev) ?? []) fn.call(cur, evt);
+        cur = bubble ? cur.parentElement : null;
+      }
+      if (bubble) {
+        for (const fn of docListeners.get(ev) ?? []) fn.call(documentObj, evt);
+      }
+      return evt;
+    }
+    focus() { activeEl = this; }
+    select() {}
+    blur() { if (activeEl === this) activeEl = null; }
+    scrollIntoView() {}
+    contains(node) {
+      let cur = node;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    get nextElementSibling() {
+      if (!this.parentElement) return null;
+      const elems = this.parentElement.children.filter((c) => c.nodeType === 1);
+      const idx = elems.indexOf(this);
+      return elems[idx + 1] ?? null;
+    }
+    get previousElementSibling() {
+      if (!this.parentElement) return null;
+      const elems = this.parentElement.children.filter((c) => c.nodeType === 1);
+      const idx = elems.indexOf(this);
+      return idx > 0 ? elems[idx - 1] : null;
+    }
+    matches(sel) { return matchSingleSelector(this, sel); }
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (cur.nodeType === 1 && cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const ch of n.children) {
+          if (ch.nodeType === 1) {
+            if (ch.matches(sel)) out.push(ch);
+            walk(ch);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
+  }
+
+  const byId = new Map();
+  const reg = (el) => { if (el.id) byId.set(el.id, el); return el; };
+
+  const rootEl = new FakeEl("html");
+  const bodyEl = new FakeEl("body");
+  rootEl.appendChild(bodyEl);
+
+  const searchInput = reg(new FakeEl("input", { id: "px-search", attrs: { type: "search" } }));
+  const searchCount = reg(new FakeEl("span", { id: "px-search-count" }));
+  const searchClear = reg(new FakeEl("button", { id: "px-search-clear", classes: ["hidden"] }));
+  const filterStatus = reg(new FakeEl("span", { id: "px-filter-status", attrs: { role: "status", "aria-live": "polite" } }));
+  const activeChips = reg(new FakeEl("div", { id: "px-active-chips", classes: ["active-chips", "hidden"] }));
+
+  // Workspace filter strip (#px-ws-strip)
+  const wsStrip = reg(new FakeEl("div", { id: "px-ws-strip", classes: ["ws-strip"], attrs: { role: "toolbar" } }));
+  const addWsPill = (val, label, active = false) => {
+    const b = new FakeEl("button", {
+      classes: active ? ["ws-pill", "active"] : ["ws-pill"],
+      attrs: { "data-facet": "ws", "data-value": val, "aria-pressed": String(active), tabindex: active ? "0" : "-1" },
+    });
+    b.appendChild(new FakeEl("span", { classes: ["ws-pill-lbl"], text: label }));
+    b.appendChild(new FakeEl("span", { classes: ["f-cnt"], text: "0" }));
+    wsStrip.appendChild(b);
+    return b;
+  };
+  const wsPillAll = addWsPill("all", "All", true);
+  const wsPill1 = addWsPill("ws-1", "peer-alpha");
+  const wsPill2 = addWsPill("ws-2", "peer-beta");
+  const wsPill3 = addWsPill("ws-3", "peer-gamma");
+
+  // Composable filter toolbar (#px-filter-toolbar)
+  const filterToolbar = reg(new FakeEl("div", { id: "px-filter-toolbar", classes: ["filter-toolbar"], attrs: { role: "toolbar" } }));
+  const addFacetPill = (facet, val, label, active = false) => {
+    const b = new FakeEl("button", {
+      classes: active ? ["f-pill", "active"] : ["f-pill"],
+      attrs: { "data-facet": facet, "data-value": val, "aria-pressed": String(active), tabindex: active ? "0" : "-1" },
+    });
+    b.appendChild(new FakeTextNode(label + " "));
+    b.appendChild(new FakeEl("span", { classes: ["f-cnt"], text: "0" }));
+    filterToolbar.appendChild(b);
+    return b;
+  };
+  const pillReset = addFacetPill("reset", "all", "All", true);
+  const pillWork = addFacetPill("kind", "work", "Work");
+  const pillReview = addFacetPill("kind", "review", "Review");
+  const pillShelved = addFacetPill("kind", "shelved", "Shelved");
+  const pillAlerts = addFacetPill("status", "alerts", "Alerts");
+  const pillOverlaps = addFacetPill("status", "overlaps", "Overlaps");
+  const pillOutdated = addFacetPill("status", "outdated", "Outdated");
+  const pillBinary = addFacetPill("status", "binary", "Binary");
+  const pillEdit = addFacetPill("action", "edit", "Edit");
+  const pillAdd = addFacetPill("action", "add", "Add");
+  const pillDelete = addFacetPill("action", "delete", "Delete");
+
+  const treeEl = reg(new FakeEl("div", { id: "px-tree", attrs: { role: "tree" } }));
+  const treeEmpty = reg(new FakeEl("div", { id: "px-tree-empty", classes: ["tree-empty", "hidden"] }));
+  const treeEmptyMsg = reg(new FakeEl("div", { id: "px-tree-empty-msg", classes: ["tree-empty-msg"] }));
+  const treeEmptyActions = reg(new FakeEl("div", { id: "px-tree-empty-actions", classes: ["tree-empty-actions"] }));
+  const resetFiltersBtn = reg(new FakeEl("button", { id: "px-reset-filters", classes: ["link-btn"], text: "Reset all filters" }));
+  treeEmptyActions.appendChild(resetFiltersBtn);
+  treeEmpty.appendChild(treeEmptyMsg);
+  treeEmpty.appendChild(treeEmptyActions);
+
+  const mkWs = (id, name, client) => {
+    const ws = new FakeEl("div", { classes: ["tree-ws"], attrs: { "data-ws-id": id, "data-ws-name": name, "data-client": client, "data-role": "worker" } });
+    const node = new FakeEl("div", { classes: ["tree-item", "ws-node"], attrs: { role: "treeitem", "aria-expanded": "true", tabindex: "-1" } });
+    const grp = new FakeEl("div", { classes: ["tree-group", "ws-children"], attrs: { role: "group" } });
+    ws.appendChild(node);
+    ws.appendChild(grp);
+    treeEl.appendChild(ws);
+    return { ws, node, grp };
+  };
+
+  const mkCl = (wsObj, clNum, clKindVal, shelved, desc) => {
+    const cl = new FakeEl("div", {
+      classes: ["tree-cl"],
+      attrs: {
+        "data-cl": clNum,
+        "data-cl-kind": clKindVal,
+        "data-shelved": shelved ? "1" : "0",
+        "data-default": clNum === "default" ? "1" : "0",
+        "data-cl-search": `${clNum} ${desc} ${clKindVal}`.toLowerCase(),
+      },
+    });
+    const node = new FakeEl("div", { classes: ["tree-item", "cl-node"], attrs: { role: "treeitem", "aria-expanded": "true", tabindex: "-1" } });
+    const grp = new FakeEl("div", { classes: ["tree-group", "cl-files"], attrs: { role: "group" } });
+    cl.appendChild(node);
+    cl.appendChild(grp);
+    wsObj.grp.appendChild(cl);
+    return { cl, node, grp };
+  };
+
+  const mkFile = (clObj, attrs, selected = false) => {
+    const row = new FakeEl("div", {
+      classes: selected ? ["tree-item", "file-row", "selected"] : ["tree-item", "file-row"],
+      attrs: { role: "treeitem", tabindex: selected ? "0" : "-1", "aria-selected": String(selected), ...attrs },
+    });
+    clObj.grp.appendChild(row);
+    return row;
+  };
+
+  // Build 3 peer workspaces with 5 files total
+  const ws1 = mkWs("ws-1", "peer-alpha", "dev_peer_1");
+  const cl401 = mkCl(ws1, "401", "work", false, "Weapon recoil pass");
+  const f1 = mkFile(cl401, {
+    "data-diff-key": "k1",
+    "data-ws-id": "ws-1", "data-ws-name": "peer-alpha", "data-client": "dev_peer_1",
+    "data-cl": "401", "data-cl-kind": "work", "data-role": "worker",
+    "data-action": "edit", "data-action-raw": "edit", "data-ext": "cpp",
+    "data-overlap": "1", "data-locked": "0", "data-outdated": "0", "data-unresolved": "0", "data-shelved": "0", "data-binary": "0", "data-alert": "1",
+    "data-depot": "//depot/Game/Source/Weapons/Weapon.cpp",
+    "data-search": "peer-alpha dev_peer_1 401 weapon recoil pass //depot/game/source/weapons/weapon.cpp edit cpp",
+  }, true);
+  const f2 = mkFile(cl401, {
+    "data-diff-key": "k2",
+    "data-ws-id": "ws-1", "data-ws-name": "peer-alpha", "data-client": "dev_peer_1",
+    "data-cl": "401", "data-cl-kind": "work", "data-role": "worker",
+    "data-action": "add", "data-action-raw": "add", "data-ext": "uasset",
+    "data-overlap": "0", "data-locked": "0", "data-outdated": "0", "data-unresolved": "0", "data-shelved": "0", "data-binary": "1", "data-alert": "0",
+    "data-depot": "//depot/Game/Content/UI/Hud.uasset",
+    "data-search": "peer-alpha dev_peer_1 401 weapon recoil pass //depot/game/content/ui/hud.uasset add uasset",
+  });
+
+  const ws2 = mkWs("ws-2", "peer-beta", "dev_peer_2");
+  const cl402 = mkCl(ws2, "402", "work", false, "Weapon damage curve");
+  const f3 = mkFile(cl402, {
+    "data-diff-key": "k3",
+    "data-ws-id": "ws-2", "data-ws-name": "peer-beta", "data-client": "dev_peer_2",
+    "data-cl": "402", "data-cl-kind": "work", "data-role": "worker",
+    "data-action": "edit", "data-action-raw": "edit", "data-ext": "cpp",
+    "data-overlap": "1", "data-locked": "0", "data-outdated": "0", "data-unresolved": "0", "data-shelved": "0", "data-binary": "0", "data-alert": "1",
+    "data-depot": "//depot/Game/Source/Weapons/Weapon.cpp",
+    "data-search": "peer-beta dev_peer_2 402 weapon damage curve //depot/game/source/weapons/weapon.cpp edit cpp",
+  });
+  const f4 = mkFile(cl402, {
+    "data-diff-key": "k4",
+    "data-ws-id": "ws-2", "data-ws-name": "peer-beta", "data-client": "dev_peer_2",
+    "data-cl": "402", "data-cl-kind": "work", "data-role": "worker",
+    "data-action": "delete", "data-action-raw": "delete", "data-ext": "h",
+    "data-overlap": "0", "data-locked": "0", "data-outdated": "1", "data-unresolved": "0", "data-shelved": "0", "data-binary": "0", "data-alert": "1",
+    "data-depot": "//depot/Game/Source/Audio/Sound.h",
+    "data-search": "peer-beta dev_peer_2 402 weapon damage curve //depot/game/source/audio/sound.h delete h",
+  });
+
+  const ws3 = mkWs("ws-3", "peer-gamma", "dev_peer_3");
+  const cl403 = mkCl(ws3, "403", "review", true, "Inspect weapon recoil");
+  const f5 = mkFile(cl403, {
+    "data-diff-key": "k5",
+    "data-ws-id": "ws-3", "data-ws-name": "peer-gamma", "data-client": "dev_peer_3",
+    "data-cl": "403", "data-cl-kind": "review", "data-role": "worker",
+    "data-action": "edit", "data-action-raw": "edit", "data-ext": "cpp",
+    "data-overlap": "0", "data-locked": "0", "data-outdated": "0", "data-unresolved": "0", "data-shelved": "1", "data-binary": "0", "data-alert": "0",
+    "data-depot": "//depot/Game/Source/Weapons/Weapon.cpp",
+    "data-search": "peer-gamma dev_peer_3 403 inspect weapon recoil //depot/game/source/weapons/weapon.cpp edit cpp review",
+  });
+
+  // Guardrails overlap button
+  const grPanel = reg(new FakeEl("div", { id: "px-panel-overlaps" }));
+  const grBtn = new FakeEl("button", {
+    classes: ["gr-item", "gr-clickable"],
+    attrs: {
+      "data-gr-depot": "//depot/Game/Source/Weapons/Weapon.cpp",
+      "data-gr-primary": "dev_peer_1",
+      "data-gr-conflict": "dev_peer_2",
+    },
+  });
+  grPanel.appendChild(grBtn);
+
+  // Diff viewer DOM
+  const diffAct = reg(new FakeEl("span", { id: "px-diff-act" }));
+  const diffPath = reg(new FakeEl("div", { id: "px-diff-path" }));
+  const diffDir = reg(new FakeEl("span", { id: "px-diff-dir" }));
+  const diffName = reg(new FakeEl("span", { id: "px-diff-name" }));
+  const diffBadges = reg(new FakeEl("div", { id: "px-diff-badges" }));
+  const diffRevs = reg(new FakeEl("span", { id: "px-diff-revs" }));
+  const diffSubbar = reg(new FakeEl("span", { id: "px-diff-subbar" }));
+  const diffStat = reg(new FakeEl("span", { id: "px-diff-stat" }));
+  const diffBody = reg(new FakeEl("div", { id: "px-diff-body" }));
+  const hunkPos = reg(new FakeEl("span", { id: "px-hunk-pos" }));
+
+  bodyEl.appendChild(searchInput);
+  bodyEl.appendChild(wsStrip);
+  bodyEl.appendChild(filterToolbar);
+  bodyEl.appendChild(activeChips);
+  bodyEl.appendChild(treeEl);
+  bodyEl.appendChild(treeEmpty);
+  bodyEl.appendChild(grPanel);
+  bodyEl.appendChild(diffBody);
+
+  const diffsPayload = {
+    k1: { key: "k1", workspace_id: "ws-1", workspace_name: "peer-alpha", p4client: "dev_peer_1", role: "worker", cl: "401", cl_description: "Weapon recoil pass", cl_kind: "work", depot_path: "//depot/Game/Source/Weapons/Weapon.cpp", rel_path: "Game/Source/Weapons/Weapon.cpp", action: "edit", file_type: "text", have_rev: 2, head_rev: 2, overlaps: ["dev_peer_2"], is_binary: false, added: 1, deleted: 0, lines: ["@@ -1,1 +1,2 @@ void UWeapon::Fire()", "+float Recoil = 1.5f;"] },
+    k2: { key: "k2", workspace_id: "ws-1", workspace_name: "peer-alpha", p4client: "dev_peer_1", role: "worker", cl: "401", cl_description: "Weapon recoil pass", cl_kind: "work", depot_path: "//depot/Game/Content/UI/Hud.uasset", rel_path: "Game/Content/UI/Hud.uasset", action: "add", file_type: "binary+l", have_rev: 1, head_rev: 1, overlaps: [], is_binary: true, added: 0, deleted: 0, lines: [] },
+    k3: { key: "k3", workspace_id: "ws-2", workspace_name: "peer-beta", p4client: "dev_peer_2", role: "worker", cl: "402", cl_description: "Weapon damage curve", cl_kind: "work", depot_path: "//depot/Game/Source/Weapons/Weapon.cpp", rel_path: "Game/Source/Weapons/Weapon.cpp", action: "edit", file_type: "text", have_rev: 2, head_rev: 2, overlaps: ["dev_peer_1"], is_binary: false, added: 1, deleted: 0, lines: ["@@ -1,1 +1,2 @@ void UWeapon::Damage()", "+float Damage = 25.f;"] },
+    k4: { key: "k4", workspace_id: "ws-2", workspace_name: "peer-beta", p4client: "dev_peer_2", role: "worker", cl: "402", cl_description: "Weapon damage curve", cl_kind: "work", depot_path: "//depot/Game/Source/Audio/Sound.h", rel_path: "Game/Source/Audio/Sound.h", action: "delete", file_type: "text", have_rev: 1, head_rev: 3, overlaps: [], is_binary: false, added: 0, deleted: 1, lines: ["@@ -1,2 +1,1 @@", "-void PlayOld();"] },
+    k5: { key: "k5", workspace_id: "ws-3", workspace_name: "peer-gamma", p4client: "dev_peer_3", role: "worker", cl: "403", cl_description: "Inspect weapon recoil", cl_kind: "review", depot_path: "//depot/Game/Source/Weapons/Weapon.cpp", rel_path: "Game/Source/Weapons/Weapon.cpp", action: "edit", file_type: "text", have_rev: 2, head_rev: 2, overlaps: [], is_binary: false, added: 1, deleted: 0, lines: ["@@ -1,1 +1,2 @@ void UWeapon::Review()", "+// review note"] },
+  };
+  const diffsData = reg(new FakeEl("script", { id: "px-diffs-data", text: JSON.stringify(diffsPayload) }));
+  const metaData = reg(new FakeEl("script", { id: "px-meta-data", text: JSON.stringify({ initial_key: "k1", review_urls: {} }) }));
+  bodyEl.appendChild(diffsData);
+  bodyEl.appendChild(metaData);
+
+  const locationObj = { pathname: "/workbench.html", search: "", hash: initialHash };
+  const historyObj = {
+    replaceState(_state, _title, url) {
+      const idx = String(url).indexOf("#");
+      locationObj.hash = idx >= 0 ? String(url).slice(idx) : "";
+    },
+  };
+
+  const documentObj = {
+    documentElement: rootEl,
+    body: bodyEl,
+    get activeElement() { return activeEl; },
+    getElementById: (id) => byId.get(id) ?? null,
+    querySelector: (sel) => rootEl.querySelector(sel),
+    querySelectorAll: (sel) => rootEl.querySelectorAll(sel),
+    contains: (node) => rootEl.contains(node),
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+    createElement: (tag) => new FakeEl(tag),
+    createTextNode: (txt) => new FakeTextNode(txt),
+    createDocumentFragment: () => new FakeFragment(),
+  };
+
+  const windowObj = {
+    location: locationObj,
+    history: historyObj,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    matchMedia: () => ({ matches: false }),
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+    removeEventListener() {},
+  };
+
+  const sandbox = {
+    document: documentObj,
+    window: windowObj,
+    localStorage: windowObj.localStorage,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(composed, sandbox, { filename: "workbench-bundle.js" });
+
+  const fireDocKey = (key, target) => {
+    const evt = {
+      key,
+      target: target ?? activeEl ?? bodyEl,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+    };
+    for (const fn of docListeners.get("keydown") ?? []) fn(evt);
+    return evt;
+  };
+
+  const fireHashChange = (nextHash) => {
+    locationObj.hash = nextHash;
+    for (const fn of winListeners.get("hashchange") ?? []) fn({});
+  };
+
+  const visibleFileKeys = () =>
+    [f1, f2, f3, f4, f5]
+      .filter((r) => !r.classList.contains("hidden") && !r.closest(".tree-cl").classList.contains("hidden") && !r.closest(".tree-ws").classList.contains("hidden"))
+      .map((r) => r.getAttribute("data-diff-key"));
+
+  return {
+    document: documentObj,
+    window: windowObj,
+    location: locationObj,
+    getActiveElement: () => activeEl,
+    searchInput, searchCount, searchClear, filterStatus, activeChips,
+    wsStrip, wsPillAll, wsPill1, wsPill2, wsPill3,
+    filterToolbar, pillReset, pillWork, pillReview, pillShelved, pillAlerts, pillOverlaps, pillOutdated, pillBinary, pillEdit, pillAdd, pillDelete,
+    treeEl, treeEmpty, treeEmptyMsg, treeEmptyActions,
+    ws1, ws2, ws3, cl401, cl402, cl403, f1, f2, f3, f4, f5,
+    grBtn, diffAct, diffPath, diffDir, diffName, diffBadges, diffRevs, diffSubbar, diffStat, diffBody, hunkPos,
+    fireDocKey, fireHashChange, visibleFileKeys,
+  };
+}
+
+test("HTML workbench: composable multi-facet OR-within / AND-across filtering and live dynamic counts", () => {
+  const h = createWorkbenchDomHarness();
+
+  // Initial state: all 5 files visible
+  assert.deepEqual(h.visibleFileKeys(), ["k1", "k2", "k3", "k4", "k5"]);
+  assert.equal(h.pillWork.querySelector(".f-cnt").textContent, "4");
+  assert.equal(h.pillReview.querySelector(".f-cnt").textContent, "1");
+  assert.equal(h.pillOverlaps.querySelector(".f-cnt").textContent, "2");
+
+  // Select 2 workspaces (OR within ws facet): ws-1 OR ws-2 -> 4 files visible, ws-3 hidden
+  h.wsPill1.dispatch("click");
+  h.wsPill2.dispatch("click");
+  assert.deepEqual(h.visibleFileKeys(), ["k1", "k2", "k3", "k4"]);
+  assert.equal(h.ws3.ws.classList.contains("hidden"), true);
+
+  // Combine with status=overlaps (AND across facets): only k1 and k3 remain
+  h.pillOverlaps.dispatch("click");
+  assert.deepEqual(h.visibleFileKeys(), ["k1", "k3"]);
+
+  // Dynamic cross-faceted counts update & 0-match pills get .is-zero
+  assert.equal(h.pillWork.querySelector(".f-cnt").textContent, "2");
+  assert.equal(h.pillReview.querySelector(".f-cnt").textContent, "0");
+  assert.equal(h.pillReview.classList.contains("is-zero"), true);
+  assert.equal(h.wsPill3.querySelector(".f-cnt").textContent, "0");
+  assert.equal(h.wsPill3.classList.contains("is-zero"), true);
+
+  // Reset all, then combine kind=review -> only k5 visible
+  h.pillReset.dispatch("click");
+  h.pillReview.dispatch("click");
+  assert.deepEqual(h.visibleFileKeys(), ["k5"]);
+});
+
+test("HTML workbench: tokenized search query engine (multi-word AND, quoted phrase, -negation, qualifiers)", () => {
+  const h = createWorkbenchDomHarness();
+
+  // Multi-word AND
+  h.searchInput.value = "weapon edit";
+  h.searchInput.dispatch("input");
+  assert.deepEqual(h.visibleFileKeys(), ["k1", "k3", "k5"]);
+
+  // Quoted phrase
+  h.searchInput.value = '"weapon recoil"';
+  h.searchInput.dispatch("input");
+  assert.deepEqual(h.visibleFileKeys(), ["k1", "k2", "k5"]);
+
+  // -negation (-ext:uasset)
+  h.searchInput.value = "-ext:uasset";
+  h.searchInput.dispatch("input");
+  assert.deepEqual(h.visibleFileKeys(), ["k1", "k3", "k4", "k5"]);
+
+  // Qualifiers: ws:, cl:, kind:, action:, is:, ext:
+  h.searchInput.value = "ws:peer-gamma";
+  h.searchInput.dispatch("input");
+  assert.deepEqual(h.visibleFileKeys(), ["k5"]);
+
+  h.searchInput.value = "cl:402 action:delete";
+  h.searchInput.dispatch("input");
+  assert.deepEqual(h.visibleFileKeys(), ["k4"]);
+
+  h.searchInput.value = "kind:review ext:cpp";
+  h.searchInput.dispatch("input");
+  assert.deepEqual(h.visibleFileKeys(), ["k5"]);
+
+  h.searchInput.value = "is:overlap ws:peer-alpha";
+  h.searchInput.dispatch("input");
+  assert.deepEqual(h.visibleFileKeys(), ["k1"]);
+});
+
+test("HTML workbench: active filter chips and guided zero-result recovery", () => {
+  const h = createWorkbenchDomHarness();
+
+  // Combine ws-1 + kind=review + query "nope" -> 0 matches
+  h.wsPill1.dispatch("click");
+  h.pillReview.dispatch("click");
+  h.searchInput.value = "nope";
+  h.searchInput.dispatch("input");
+
+  assert.deepEqual(h.visibleFileKeys(), []);
+  assert.equal(h.activeChips.classList.contains("hidden"), false);
+  const chips = h.activeChips.querySelectorAll(".active-chip");
+  assert.equal(chips.length, 3);
+  assert.ok(chips[0].textContent.includes("peer-alpha"));
+  assert.ok(chips[1].textContent.includes("Review"));
+  assert.ok(chips[2].textContent.includes('"nope"'));
+
+  // Zero-result recovery card explains active constraints with one-click removal buttons
+  assert.equal(h.treeEmpty.classList.contains("hidden"), false);
+  assert.equal(h.treeEmptyMsg.textContent, 'No files match: peer-alpha + Review + query "nope"');
+  const recoveryBtns = h.treeEmptyActions.querySelectorAll(".link-btn");
+  assert.equal(recoveryBtns.length, 4);
+  assert.equal(recoveryBtns[0].textContent, 'Remove "peer-alpha"');
+  assert.equal(recoveryBtns[1].textContent, 'Remove "Review"');
+  assert.equal(recoveryBtns[2].textContent, "Clear search");
+  assert.equal(recoveryBtns[3].textContent, "Reset all filters");
+
+  // Click chip for "nope" -> still 0 matches (peer-alpha + Review)
+  chips[2].dispatch("click");
+  assert.equal(h.searchInput.value, "");
+  assert.equal(h.treeEmpty.classList.contains("hidden"), false);
+
+  // Click one-click recovery button Remove "Review" -> recovers k1, k2 and hides empty state
+  const removeReviewBtn = h.treeEmptyActions.querySelectorAll(".link-btn").find((b) => b.textContent === 'Remove "Review"');
+  assert.ok(removeReviewBtn);
+  removeReviewBtn.dispatch("click");
+  assert.equal(h.treeEmpty.classList.contains("hidden"), true);
+  assert.deepEqual(h.visibleFileKeys(), ["k1", "k2"]);
+});
+
+test("HTML workbench: interactive Guardrails overlap jump and a/A alert navigation", () => {
+  const h = createWorkbenchDomHarness();
+
+  // Apply blocking filter (kind=review) and collapse ws-1 & cl-401
+  h.pillReview.dispatch("click");
+  h.ws1.node.setAttribute("aria-expanded", "false");
+  h.ws1.grp.classList.add("collapsed");
+  h.cl401.node.setAttribute("aria-expanded", "false");
+  h.cl401.grp.classList.add("collapsed");
+  assert.deepEqual(h.visibleFileKeys(), ["k5"]);
+
+  // Click Guardrails overlap button -> clears blocking filter, expands ancestors, selects k1, renders diff
+  h.grBtn.dispatch("click");
+  assert.equal(h.ws1.node.getAttribute("aria-expanded"), "true");
+  assert.equal(h.cl401.node.getAttribute("aria-expanded"), "true");
+  assert.equal(h.f1.classList.contains("selected"), true);
+  assert.equal(h.diffName.textContent, "Weapon.cpp");
+  assert.ok(h.diffBody.textContent.includes("Recoil = 1.5f"));
+
+  // Press `a` / `A` to step forward/backward through visible alert files (k1 -> k3 -> k4 -> k1)
+  h.fireDocKey("a", h.f1);
+  assert.equal(h.f3.classList.contains("selected"), true);
+  assert.ok(h.diffBody.textContent.includes("Damage = 25.f"));
+
+  h.fireDocKey("a", h.f3);
+  assert.equal(h.f4.classList.contains("selected"), true);
+  assert.equal(h.diffName.textContent, "Sound.h");
+
+  h.fireDocKey("A", h.f4);
+  assert.equal(h.f3.classList.contains("selected"), true);
+});
+
+test("HTML workbench: URL hash state persistence and hashchange restore", () => {
+  const h = createWorkbenchDomHarness();
+
+  // Updating filters + search + file syncs location.hash
+  h.wsPill1.dispatch("click");
+  h.pillOverlaps.dispatch("click");
+  h.searchInput.value = "weapon";
+  h.searchInput.dispatch("input");
+  assert.equal(h.location.hash, "#ws=ws-1&status=overlaps&q=weapon&file=k1");
+
+  // Booting a fresh workbench from a pre-populated location.hash restores filter + diff
+  const h2 = createWorkbenchDomHarness({ initialHash: "#kind=review&file=k5" });
+  assert.deepEqual(h2.visibleFileKeys(), ["k5"]);
+  assert.equal(h2.f5.classList.contains("selected"), true);
+  assert.ok(h2.diffBody.textContent.includes("review note"));
+
+  // Firing hashchange updates filters and selected diff
+  h2.fireHashChange("#status=outdated&file=k4");
+  assert.deepEqual(h2.visibleFileKeys(), ["k4"]);
+  assert.equal(h2.f4.classList.contains("selected"), true);
+  assert.equal(h2.diffName.textContent, "Sound.h");
+
+  // Bogus hash facet values are ignored cleanly without phantom chips or 0-match lockouts
+  h2.fireHashChange("#status=bogus&kind=nope&action=invalid");
+  assert.deepEqual(h2.visibleFileKeys(), ["k1", "k2", "k3", "k4", "k5"]);
+  assert.equal(h2.activeChips.classList.contains("hidden"), true);
+
+  // Navigating back to empty hash "" resets active filters and search query
+  h2.fireHashChange("#status=outdated&q=sound");
+  assert.deepEqual(h2.visibleFileKeys(), ["k4"]);
+  h2.fireHashChange("");
+  assert.deepEqual(h2.visibleFileKeys(), ["k1", "k2", "k3", "k4", "k5"]);
+  assert.equal(h2.searchInput.value, "");
+});
+
+test("HTML workbench: uppercase wsId matching, quoted literal tokens, and empty shelved CL qualifiers", () => {
+  const h = createWorkbenchDomHarness();
+  // Mutate ws1 + its pill and rows to uppercase workspace ID ("WS-Alpha")
+  h.ws1.ws.setAttribute("data-ws-id", "WS-Alpha");
+  h.wsPill1.setAttribute("data-value", "WS-Alpha");
+  h.f1.setAttribute("data-ws-id", "WS-Alpha");
+  h.f2.setAttribute("data-ws-id", "WS-Alpha");
+
+  // Add an empty shelved CL (cl-420) under ws1
+  const ElCtor = h.ws1.ws.constructor;
+  const emptyCl = new ElCtor("div", {
+    classes: ["tree-cl"],
+    attrs: {
+      "data-cl": "420",
+      "data-cl-kind": "work",
+      "data-shelved": "1",
+      "data-default": "0",
+      "data-cl-search": "cl 420 shelved wip peer-alpha dev_peer_1",
+    },
+  });
+  const emptyClNode = new ElCtor("div", { classes: ["tree-item", "cl-node"], attrs: { role: "treeitem", "aria-expanded": "true" } });
+  const emptyClGrp = new ElCtor("div", { classes: ["tree-group", "cl-files"] });
+  emptyCl.appendChild(emptyClNode);
+  emptyCl.appendChild(emptyClGrp);
+  h.ws1.grp.appendChild(emptyCl);
+
+  // Selecting uppercase workspace pill shows WS-Alpha files (not hidden by case mismatch)
+  h.wsPill1.dispatch("click");
+  assert.deepEqual(h.visibleFileKeys(), ["k1", "k2"]);
+  assert.equal(h.ws1.ws.classList.contains("hidden"), false);
+  h.wsPill1.dispatch("click"); // toggle off
+
+  // Quoted literal "ws:foo" is treated as literal text (matches nothing), not as ws: qualifier
+  h.searchInput.value = '"ws:peer-alpha"';
+  h.searchInput.dispatch("input");
+  assert.deepEqual(h.visibleFileKeys(), []);
+
+  // Structured CL-level qualifiers match empty shelved CL 420, while file-only qualifiers hide it
+  h.searchInput.value = "cl:420 kind:shelved";
+  h.searchInput.dispatch("input");
+  assert.equal(emptyCl.classList.contains("hidden"), false);
+
+  h.searchInput.value = "cl:420 ext:cpp";
+  h.searchInput.dispatch("input");
+  assert.equal(emptyCl.classList.contains("hidden"), true);
+});
+
+test("HTML workbench: WAI-ARIA toolbar roving tabindex and polite live status without stealing search focus", () => {
+  const h = createWorkbenchDomHarness();
+
+  // Roving tabindex inside #px-filter-toolbar via ArrowRight / ArrowLeft / End / Home
+  h.pillReset.focus();
+  assert.equal(h.pillReset.getAttribute("tabindex"), "0");
+  h.pillReset.dispatch("keydown", { key: "ArrowRight" });
+  assert.equal(h.getActiveElement(), h.pillWork);
+  assert.equal(h.pillWork.getAttribute("tabindex"), "0");
+  assert.equal(h.pillReset.getAttribute("tabindex"), "-1");
+
+  h.pillWork.dispatch("keydown", { key: "End" });
+  assert.equal(h.getActiveElement(), h.pillDelete);
+  assert.equal(h.pillDelete.getAttribute("tabindex"), "0");
+
+  h.pillDelete.dispatch("keydown", { key: "ArrowLeft" });
+  assert.equal(h.getActiveElement(), h.pillAdd);
+  assert.equal(h.pillAdd.getAttribute("tabindex"), "0");
+
+  h.pillAdd.dispatch("keydown", { key: "Home" });
+  assert.equal(h.getActiveElement(), h.pillReset);
+  assert.equal(h.pillReset.getAttribute("tabindex"), "0");
+
+  // Typing in search must NOT steal focus and must update polite live status cleanly
+  h.searchInput.focus();
+  h.searchInput.value = "sound";
+  h.searchInput.dispatch("input");
+  assert.equal(h.getActiveElement(), h.searchInput);
+  assert.equal(h.filterStatus.textContent, "Showing 1 of 5 files across 1 workspace");
+
+  h.searchInput.value = "does-not-exist";
+  h.searchInput.dispatch("input");
+  assert.equal(h.getActiveElement(), h.searchInput);
+  assert.equal(h.filterStatus.textContent, "No files match the active filters");
+});
+
+/* -------------------------------------------------------------------------- */
+/* 10. GPUI panel.js Unit & Behavior Tests (clKind, Facets, Overlaps, Keys)   */
+/* -------------------------------------------------------------------------- */
+
+function loadPanelModule() {
+  const src = fs.readFileSync(path.join(MOD_DIR, "panel.js"), "utf8");
+  const stripped = src
+    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "")
+    .replace(/^export\s+function\s+/gm, "function ")
+    .replace(/^export\s+class\s+/gm, "class ");
+
+  const sharedState = new Map();
+  const storage = new Map();
+  const diffLoads = [];
+
+  const mockEnv = {
+    div: () => ({}),
+    svg: () => ({}),
+    v_flex: () => ({}),
+    h_flex: () => ({}),
+    Scrollbar: {},
+    v_virtual_list: () => ({}),
+    VirtualListScrollHandle: {
+      new: () => ({ scrolledTo: [], scroll_to_item(idx, align) { this.scrolledTo.push({ idx, align }); } }),
+    },
+    spaces: () => [{ id: "sp-1", active: true, tabs: [{ id: "t-1", active: true }] }],
+    panes: () => [],
+    focused: () => null,
+    layout: () => null,
+    window: () => ({ active: true }),
+    theme: () => ({}),
+    settings: () => ({}),
+    run: () => {},
+    shared: (k) => sharedState.get(k),
+    setShared: (k, v) => sharedState.set(k, v),
+    openOverlay: () => {},
+    closeOverlay: () => {},
+    props: () => ({}),
+    nextCommand: () => new Promise(() => {}),
+    PX: {
+      MOD: "perforce-sidecar",
+      SELECTION: "perforce-sidecar.selection",
+      explain: (e) => String(e),
+      activeTarget: () => ({ cwd: "/tmp/p1", on: null }),
+      fetchFileDiff: async (_t, wsId, depot) => {
+        diffLoads.push({ wsId, depot });
+        return { lines: ["@@ -1,1 +1,2 @@", "+ok"], added: 1, deleted: 0, is_binary: false };
+      },
+      buildUnifiedRows,
+      diffWidth,
+    },
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+    },
+    console,
+  };
+
+  const wrapped = `${stripped}\n;({ clKind, Panel });`;
+  const exports = vm.runInNewContext(wrapped, mockEnv, { filename: "panel.js" });
+  return { ...exports, sharedState, storage, diffLoads };
+}
+
+test("GPUI panel.js: clKind(ws, cl) priority (explicit kind, task_key, description conventions, workspace role)", () => {
+  const { clKind } = loadPanelModule();
+
+  // Explicit cl.kind wins over description and workspace role
+  assert.equal(clKind({ role: "reviewer" }, { kind: "work", description: "#review", task_key: "review-1" }), "work");
+  assert.equal(clKind({ role: "worker" }, { kind: "review", description: "normal task", task_key: "feat-1" }), "review");
+
+  // task_key convention
+  assert.equal(clKind({ role: "worker" }, { kind: "", task_key: "review-dash", description: "check" }), "review");
+  assert.equal(clKind({ role: "worker" }, { kind: "", task_key: "qa-review-pass", description: "check" }), "review");
+
+  // description conventions: #review, [review], review:, review handoff, unshelved from
+  assert.equal(clKind({ role: "worker" }, { kind: "", description: "Inspect recoil #review" }), "review");
+  assert.equal(clKind({ role: "worker" }, { kind: "", description: "[Review] Weapon balance" }), "review");
+  assert.equal(clKind({ role: "worker" }, { kind: "", description: "review: check shader" }), "review");
+  assert.equal(clKind({ role: "worker" }, { kind: "", description: "Review handoff from peer-1" }), "review");
+  assert.equal(clKind({ role: "worker" }, { kind: "", description: "Unshelved from CL 401" }), "review");
+
+  // Workspace role fallback
+  assert.equal(clKind({ role: "reviewer" }, { kind: "", description: "General check" }), "review");
+  assert.equal(clKind({ role: "worker" }, { kind: "", description: "General work" }), "work");
+});
+
+test("GPUI panel.js: composable ws/kind/status filters, cross-faceted counts, alertClick, a/A, f, and two-stage Esc", () => {
+  const { Panel, diffLoads } = loadPanelModule();
+  const panel = new Panel();
+  const cx = {
+    focus_handle: () => ({ focus() {} }),
+    timer: { every() {} },
+    spawn(fn) { fn(cx); },
+    notify() { cx.notifies++; },
+    stop_propagation() { cx.stopped++; },
+    notifies: 0,
+    stopped: 0,
+  };
+  panel.init(cx);
+  panel.space = "sp-1";
+  panel.target = { cwd: "/tmp/p1", on: null };
+  panel.loaded = true;
+  panel.tree = {
+    workspaces: [
+      {
+        workspace_id: "ws-1", name: "peer-alpha", p4client: "dev_peer_1", role: "worker", opened_total: 2,
+        changelists: [{
+          change: "401", kind: "work", description: "Weapon recoil", shelved: false,
+          files: [
+            { depot_path: "//depot/Game/Source/Weapons/Weapon.cpp", rel_path: "Game/Source/Weapons/Weapon.cpp", action: "edit", overlaps: ["dev_peer_2"] },
+            { depot_path: "//depot/Game/Content/UI/Hud.uasset", rel_path: "Game/Content/UI/Hud.uasset", action: "add", overlaps: [] },
+          ],
+        }],
+      },
+      {
+        workspace_id: "ws-2", name: "peer-beta", p4client: "dev_peer_2", role: "worker", opened_total: 2,
+        changelists: [{
+          change: "402", kind: "work", description: "Weapon spread", shelved: false,
+          files: [
+            { depot_path: "//depot/Game/Source/Weapons/Weapon.cpp", rel_path: "Game/Source/Weapons/Weapon.cpp", action: "edit", overlaps: ["dev_peer_1"] },
+            { depot_path: "//depot/Game/Source/Audio/Sound.h", rel_path: "Game/Source/Audio/Sound.h", action: "edit", have_rev: 1, head_rev: 3, overlaps: [] },
+          ],
+        }],
+      },
+      {
+        workspace_id: "ws-3", name: "peer-gamma", p4client: "dev_peer_3", role: "worker", opened_total: 1,
+        changelists: [{
+          change: "403", kind: "review", description: "Inspect weapon", shelved: true,
+          files: [
+            { depot_path: "//depot/Game/Source/Weapons/Weapon.cpp", rel_path: "Game/Source/Weapons/Weapon.cpp", action: "edit", overlaps: [] },
+          ],
+        }],
+      },
+    ],
+    active_overlaps: [
+      { depot_path: "//depot/Game/Source/Weapons/Weapon.cpp", primary_client: "dev_peer_1", conflicting_client: "dev_peer_2" },
+    ],
+    pending_approvals: [],
+  };
+  panel.rebuild();
+
+  // Composable wsFilter (OR) + statusFilter (AND) + cross-faceted counts
+  panel.toggleWsFilter("ws-1", cx);
+  panel.toggleWsFilter("ws-2", cx);
+  panel.toggleStatusFilter("overlaps", cx);
+  const visibleFks = Array.from(panel.rows.filter((r) => r.kind === "file").map((r) => r.fk));
+  assert.deepEqual(visibleFks, [
+    "ws-1\0//depot/Game/Source/Weapons/Weapon.cpp",
+    "ws-2\0//depot/Game/Source/Weapons/Weapon.cpp",
+  ]);
+  // Cross-faceted counts: ws-3 has 0 overlap files, kind.work has 2, kind.review has 0, status.outdated has 1
+  assert.equal(panel.filterCounts.ws.get("ws-1").matched, 1);
+  assert.equal(panel.filterCounts.ws.get("ws-2").matched, 1);
+  assert.equal(panel.filterCounts.ws.get("ws-3").matched, 0);
+  assert.equal(panel.filterCounts.kind.work, 2);
+  assert.equal(panel.filterCounts.kind.review, 0);
+  assert.equal(panel.filterCounts.status.outdated, 1);
+
+  // alertClick("ov:0") clears blocking filter (kind=review), expands collapsed ws/cl, selects conflicting file
+  panel.clearFilters(cx);
+  panel.toggleKindFilter("review", cx);
+  panel.collapsed[panel.wsFoldKey("ws-1")] = true;
+  panel.collapsed[panel.clFoldKey("ws-1", "401")] = true;
+  panel.rebuild();
+  panel.alertClick("ov:0", cx);
+  assert.equal(panel.kindFilter.size, 0);
+  assert.equal(panel.isWsCollapsed("ws-1"), false);
+  assert.equal(panel.selKey, "ws-1\0//depot/Game/Source/Weapons/Weapon.cpp");
+  assert.ok(diffLoads.some((d) => d.wsId === "ws-1" && d.depot === "//depot/Game/Source/Weapons/Weapon.cpp"));
+
+  // `a` / `A` alert stepping through alert files (ws-1 Weapon.cpp -> ws-2 Weapon.cpp -> ws-2 Sound.h -> back)
+  panel.key({ key: "a" }, cx);
+  assert.equal(panel.selKey, "ws-2\0//depot/Game/Source/Weapons/Weapon.cpp");
+  panel.key({ key: "a" }, cx);
+  assert.equal(panel.selKey, "ws-2\0//depot/Game/Source/Audio/Sound.h");
+  panel.key({ key: "A" }, cx);
+  assert.equal(panel.selKey, "ws-2\0//depot/Game/Source/Weapons/Weapon.cpp");
+
+  // `f` preset cycling: all -> alerts -> overlaps -> work -> review -> shelved -> all
+  const visitedPresets = [];
+  for (let i = 0; i < 6; i++) {
+    panel.key({ key: "f" }, cx);
+    visitedPresets.push(panel.currentPreset());
+  }
+  assert.deepEqual(visitedPresets, ["alerts", "overlaps", "work", "review", "shelved", "all"]);
+
+  // `Esc` two-stage close/clear: 1st Esc closes diff (preserves active filter), 2nd Esc clears filters
+  panel.toggleStatusFilter("alerts", cx);
+  panel.select(panel.fileBy.get("ws-1\0//depot/Game/Source/Weapons/Weapon.cpp"));
+  assert.ok(panel.selKey);
+  assert.equal(panel.hasActiveFilters(), true);
+
+  panel.key({ key: "escape" }, cx);
+  assert.equal(panel.selKey, null, "1st Esc must close selected diff");
+  assert.equal(panel.hasActiveFilters(), true, "1st Esc must keep active filters intact");
+
+  panel.key({ key: "escape" }, cx);
+  assert.equal(panel.hasActiveFilters(), false, "2nd Esc must clear active filters");
+
+  // Binary + Action facets, cross-collapsed jumpAlert, and workspace/CL alert symmetry
+  panel.tree.workspaces[0].changelists[0].files[1].file_type = "binary+l";
+  panel.rebuild();
+  panel.toggleActionFilter("add", cx);
+  panel.toggleStatusFilter("binary", cx);
+  assert.deepEqual(
+    Array.from(panel.rows.filter((r) => r.kind === "file").map((r) => r.fk)),
+    ["ws-1\0//depot/Game/Content/UI/Hud.uasset"]
+  );
+  // Workspace row alert count matches filtered CL alert count under active filters
+  const ws1Row = panel.rows.find((r) => r.kind === "ws" && r.ws.workspace_id === "ws-1");
+  const cl401Row = panel.rows.find((r) => r.kind === "cl" && r.cl.change === "401");
+  assert.equal(ws1Row.ovCount, cl401Row.overlapCount);
+
+  // Cross-collapsed-workspace jumpAlert expands collapsed ws-2 to reach Sound.h
+  panel.clearFilters(cx);
+  panel.collapsed[panel.wsFoldKey("ws-2")] = true;
+  panel.rebuild();
+  panel.select(panel.fileBy.get("ws-1\0//depot/Game/Source/Weapons/Weapon.cpp"));
+  panel.key({ key: "a" }, cx);
+  assert.equal(panel.isWsCollapsed("ws-2"), false, "jumpAlert must expand collapsed workspace with alert");
+  assert.equal(panel.selKey, "ws-2\0//depot/Game/Source/Weapons/Weapon.cpp");
 });

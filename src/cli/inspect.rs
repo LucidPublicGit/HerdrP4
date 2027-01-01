@@ -2,7 +2,8 @@ use crate::cli::{AppContext, EXIT_OK};
 use crate::config::is_windows_path;
 use crate::p4::{P4Client, P4Runner, P4Scope};
 use crate::store::{
-    CachedOpenedFile, OverlapEvent, PolicyApproval, Store, WorkspaceRecord,
+    effective_cl_kind, CachedOpenedFile, ChangelistRecord, OverlapEvent, PolicyApproval, Store,
+    WorkspaceRecord,
 };
 use anyhow::Result;
 use chrono::Utc;
@@ -73,6 +74,8 @@ pub struct TreeChangelist {
     pub cl_number: Option<i64>,
     pub description: String,
     pub task_key: Option<String>,
+    #[serde(default)]
+    pub kind: String,
     pub status: String,
     pub shelved: bool,
     pub shelved_count: i64,
@@ -269,20 +272,38 @@ pub fn build_tree_report(
 
     let sessions = store.list_sessions()?;
     let all_opened = store.list_cached_opened_files(None)?;
+    let all_cls = store.list_changelists(None)?;
     let active_overlaps = store.list_active_overlaps()?;
     let pending_approvals = store.list_approvals(Some("pending"))?;
 
-    // Map worker clients per depot path (excluding reviewer workspaces)
-    let reviewer_clients: BTreeSet<String> = workspaces
+    let ws_by_client: HashMap<String, &WorkspaceRecord> = workspaces
         .iter()
-        .filter(|w| w.role.eq_ignore_ascii_case("reviewer"))
-        .map(|w| w.p4client.to_ascii_lowercase())
+        .map(|w| (w.p4client.to_ascii_lowercase(), w))
+        .collect();
+    let cl_by_ws_num: HashMap<(String, String), &ChangelistRecord> = all_cls
+        .iter()
+        .map(|c| ((c.workspace_id.clone(), c.cl_number.to_string()), c))
         .collect();
 
+    // Map worker clients per depot path (excluding reviewer workspaces and review CLs)
     let mut worker_opens_by_depot: HashMap<String, BTreeSet<String>> = HashMap::new();
     for f in &all_opened {
-        if reviewer_clients.contains(&f.p4client.to_ascii_lowercase()) {
-            continue;
+        if let Some(ws) = ws_by_client.get(&f.p4client.to_ascii_lowercase()) {
+            if ws.role.eq_ignore_ascii_case("reviewer") {
+                continue;
+            }
+            let kind = match cl_by_ws_num.get(&(ws.id.clone(), f.cl_number.clone())) {
+                Some(cl) => effective_cl_kind(
+                    &cl.kind,
+                    &cl.description,
+                    cl.task_key.as_deref(),
+                    &ws.role,
+                ),
+                None => effective_cl_kind("", "", None, &ws.role),
+            };
+            if kind == "review" {
+                continue;
+            }
         }
         worker_opens_by_depot
             .entry(f.depot_path.to_ascii_lowercase())
@@ -353,8 +374,17 @@ pub fn build_tree_report(
                 .clone()
                 .or_else(|| Some(format!("//{}/{}", ws.p4client, rel_path)));
 
+            let file_cl_kind = match cl_by_ws_num.get(&(ws.id.clone(), f.cl_number.clone())) {
+                Some(cl) => effective_cl_kind(
+                    &cl.kind,
+                    &cl.description,
+                    cl.task_key.as_deref(),
+                    &ws.role,
+                ),
+                None => effective_cl_kind("", "", None, &ws.role),
+            };
             let mut overlaps_set: BTreeSet<String> = BTreeSet::new();
-            if !is_reviewer {
+            if !is_reviewer && file_cl_kind != "review" {
                 if let Some(clients) = worker_opens_by_depot.get(&f.depot_path.to_ascii_lowercase())
                 {
                     for c in clients {
@@ -414,11 +444,19 @@ pub fn build_tree_report(
             let key = cl.cl_number.to_string();
             seen_cl_keys.insert(key.clone());
             let files = files_by_cl.remove(&key).unwrap_or_default();
+            let kind = effective_cl_kind(
+                &cl.kind,
+                &cl.description,
+                cl.task_key.as_deref(),
+                &ws.role,
+            )
+            .to_string();
             changelists.push(TreeChangelist {
                 change: key,
                 cl_number: Some(cl.cl_number),
                 description: cl.description.clone(),
                 task_key: cl.task_key.clone(),
+                kind,
                 status: cl.status.clone(),
                 shelved: cl.shelved,
                 shelved_count: cl.shelved_count,
@@ -431,6 +469,7 @@ pub fn build_tree_report(
             .keys()
             .filter_map(|k| k.parse::<i64>().ok().map(|n| (n, k.clone())))
             .collect();
+        let fallback_kind = effective_cl_kind("", "", None, &ws.role).to_string();
         for (cl_num, key) in extra_numeric {
             if seen_cl_keys.insert(key.clone()) {
                 let files = files_by_cl.remove(&key).unwrap_or_default();
@@ -439,6 +478,7 @@ pub fn build_tree_report(
                     cl_number: Some(cl_num),
                     description: String::new(),
                     task_key: None,
+                    kind: fallback_kind.clone(),
                     status: "pending".to_string(),
                     shelved: false,
                     shelved_count: 0,
@@ -455,6 +495,7 @@ pub fn build_tree_report(
                     cl_number: None,
                     description: "Default changelist".to_string(),
                     task_key: None,
+                    kind: fallback_kind,
                     status: "pending".to_string(),
                     shelved: false,
                     shelved_count: 0,
@@ -1030,4 +1071,108 @@ pub fn cmd_file_diff(ctx: &AppContext, args: FileDiffArgs) -> Result<i32> {
         }
     }
     Ok(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::p4::models::OpenedFile;
+    use crate::p4::MockP4Runner;
+
+    #[test]
+    fn test_build_tree_report_populates_cl_kind_and_excludes_review_cl_overlaps() {
+        let store = Store::open_in_memory().unwrap();
+        let ws_a = WorkspaceRecord {
+            id: "ws-a".into(),
+            name: "peer-a".into(),
+            root_path: "/tmp/peer-a".into(),
+            p4client: "client_a".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        };
+        let ws_b = WorkspaceRecord {
+            id: "ws-b".into(),
+            name: "peer-b".into(),
+            root_path: "/tmp/peer-b".into(),
+            p4client: "client_b".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        };
+        store.upsert_workspace(&ws_a).unwrap();
+        store.upsert_workspace(&ws_b).unwrap();
+
+        store
+            .upsert_changelist(&ChangelistRecord {
+                cl_number: 100,
+                workspace_id: "ws-a".into(),
+                session_id: None,
+                task_key: Some("feat-dash".into()),
+                kind: "work".into(),
+                status: "pending".into(),
+                description: "Dash work".into(),
+                shelved: false,
+                shelved_count: 0,
+                opened_count: 1,
+                updated_at: "2026-12-31T00:00:00Z".into(),
+            })
+            .unwrap();
+        store
+            .upsert_changelist(&ChangelistRecord {
+                cl_number: 200,
+                workspace_id: "ws-b".into(),
+                session_id: None,
+                task_key: None,
+                kind: String::new(),
+                status: "pending".into(),
+                description: "[review] Inspect Dash.cpp".into(),
+                shelved: false,
+                shelved_count: 0,
+                opened_count: 1,
+                updated_at: "2026-12-31T00:00:00Z".into(),
+            })
+            .unwrap();
+
+        let mk_file = |client: &str, cl: &str| OpenedFile {
+            depot_file: "//depot/Game/Source/Dash.cpp".into(),
+            client_file: Some(format!("//{client}/Game/Source/Dash.cpp")),
+            local_path: None,
+            rev: Some(1),
+            have_rev: Some(1),
+            head_rev: Some(1),
+            action: "edit".into(),
+            change: cl.into(),
+            file_type: "text".into(),
+            user: "alex".into(),
+            client: client.into(),
+            our_lock: false,
+            other_lock: false,
+            exclusive: false,
+            unresolved: false,
+            other_opens: vec![],
+        };
+        store
+            .replace_opened_files_for_client("client_a", &[mk_file("client_a", "100")])
+            .unwrap();
+        store
+            .replace_opened_files_for_client("client_b", &[mk_file("client_b", "200")])
+            .unwrap();
+        store.recompute_local_overlaps().unwrap();
+
+        let tree = build_tree_report(&store, &MockP4Runner::default(), true).unwrap();
+        assert!(tree.active_overlaps.is_empty());
+
+        let a = tree.workspaces.iter().find(|w| w.workspace_id == "ws-a").unwrap();
+        assert_eq!(a.changelists[0].kind, "work");
+        assert!(a.changelists[0].files[0].overlaps.is_empty());
+
+        let b = tree.workspaces.iter().find(|w| w.workspace_id == "ws-b").unwrap();
+        assert_eq!(b.changelists[0].kind, "review");
+        assert!(b.changelists[0].files[0].overlaps.is_empty());
+    }
 }

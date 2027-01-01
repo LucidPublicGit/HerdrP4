@@ -1,5 +1,6 @@
 use crate::cli::inspect::{compute_file_diff, derive_rel_path, is_binary_filetype};
 use crate::cli::{AppContext, EXIT_OK};
+use crate::store::effective_cl_kind;
 use crate::ui::{
     collect_dashboard_snapshot, dashboard_diff_key, format_prompt_segment,
     render_dashboard_html_interactive_with_review_url, DashboardFileDiff,
@@ -176,15 +177,26 @@ pub fn cmd_snapshot_html(ctx: &AppContext, args: SnapshotHtmlArgs) -> Result<i32
             .collect();
 
         for f in ws_files {
-            let cl_description = snap
+            let cl_rec = snap
                 .changelists
                 .iter()
-                .find(|c| c.workspace_id == ws.id && c.cl_number.to_string() == f.cl_number)
+                .find(|c| c.workspace_id == ws.id && c.cl_number.to_string() == f.cl_number);
+            let cl_description = cl_rec
                 .map(|c| c.description.clone())
                 .unwrap_or_default();
+            let cl_kind = match cl_rec {
+                Some(c) => effective_cl_kind(
+                    &c.kind,
+                    &c.description,
+                    c.task_key.as_deref(),
+                    &ws.role,
+                ),
+                None => effective_cl_kind("", "", None, &ws.role),
+            }
+            .to_string();
 
             let mut overlaps_set: BTreeSet<String> = BTreeSet::new();
-            if !is_reviewer {
+            if !is_reviewer && cl_kind != "review" {
                 for ov in &snap.active_overlaps {
                     if ov.depot_path.eq_ignore_ascii_case(&f.depot_path) {
                         if ov.primary_client.eq_ignore_ascii_case(&ws.p4client)
@@ -212,6 +224,7 @@ pub fn cmd_snapshot_html(ctx: &AppContext, args: SnapshotHtmlArgs) -> Result<i32
                         role: ws.role.clone(),
                         cl: f.cl_number.clone(),
                         cl_description,
+                        cl_kind,
                         depot_path: res.depot_path,
                         rel_path: res.rel_path,
                         action: res.action,
@@ -245,6 +258,7 @@ pub fn cmd_snapshot_html(ctx: &AppContext, args: SnapshotHtmlArgs) -> Result<i32
                         role: ws.role.clone(),
                         cl: f.cl_number.clone(),
                         cl_description,
+                        cl_kind,
                         depot_path: f.depot_path.clone(),
                         rel_path,
                         action: f.action.clone(),

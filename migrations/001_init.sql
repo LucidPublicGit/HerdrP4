@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS changelists (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     session_id TEXT REFERENCES sessions(session_id) ON DELETE SET NULL,
     task_key TEXT,
+    kind TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
     description TEXT NOT NULL DEFAULT '',
     shelved INTEGER NOT NULL DEFAULT 0,

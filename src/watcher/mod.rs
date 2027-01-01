@@ -118,6 +118,7 @@ pub fn poll_workspace(store: &Store, runner: &dyn P4Runner, ws: &WorkspaceRecord
             workspace_id: ws.id.clone(),
             session_id: None,
             task_key: None,
+            kind: String::new(),
             status: cl.status.clone(),
             description: cl.description.clone(),
             shelved: sc > 0,

@@ -1,3 +1,78 @@
+function parseSearchQuery(raw) {
+  var src = String(raw || '').trim();
+  if (!src) return [];
+  var rawTokens = [];
+  var text = '';
+  var started = false;
+  var inQuote = false;
+  var sawQuote = false;
+  var negated = false;
+  var unquotedColonIdx = -1;
+
+  for (var i = 0; i < src.length; i++) {
+    var ch = src.charAt(i);
+    if (!inQuote && /\s/.test(ch)) {
+      if (started) {
+        rawTokens.push({ negated: negated, text: text, unquotedColonIdx: unquotedColonIdx });
+        text = '';
+        started = false;
+        sawQuote = false;
+        negated = false;
+        unquotedColonIdx = -1;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuote = !inQuote;
+      sawQuote = true;
+      started = true;
+      continue;
+    }
+    if (!started && !inQuote && ch === '-' && i + 1 < src.length && !/\s/.test(src.charAt(i + 1))) {
+      negated = true;
+      started = true;
+      continue;
+    }
+    started = true;
+    if (!sawQuote && !inQuote && ch === ':' && unquotedColonIdx === -1) {
+      unquotedColonIdx = text.length;
+    }
+    text += ch;
+  }
+  if (started) {
+    rawTokens.push({ negated: negated, text: text, unquotedColonIdx: unquotedColonIdx });
+  }
+
+  var validQuals = {
+    ws: true,
+    cl: true,
+    kind: true,
+    role: true,
+    action: true,
+    is: true,
+    ext: true
+  };
+  var out = [];
+  for (var j = 0; j < rawTokens.length; j++) {
+    var item = rawTokens[j];
+    var tok = item.text;
+    var colonIdx = item.unquotedColonIdx;
+    var qualifier = null;
+    var val = tok;
+    if (colonIdx > 0) {
+      var maybeQual = tok.slice(0, colonIdx).toLowerCase();
+      if (validQuals[maybeQual]) {
+        qualifier = maybeQual;
+        val = tok.slice(colonIdx + 1);
+      }
+    }
+    val = val.toLowerCase();
+    if (!val) continue;
+    out.push({ negated: item.negated, qualifier: qualifier, value: val });
+  }
+  return out;
+}
+
 function pxInitWorkbench(engine) {
   if (typeof document === 'undefined' || !engine) return;
 
@@ -8,12 +83,18 @@ function pxInitWorkbench(engine) {
     wordDiff: true,
     syntax: true,
     wrap: false,
-    filter: 'all',
+    facets: {
+      ws: [],
+      kind: [],
+      status: [],
+      action: []
+    },
     query: '',
     currentKey: null,
     hunkIdx: 0,
     hunkCount: 0,
-    grTab: 'overlaps'
+    grTab: 'overlaps',
+    suppressHashSync: false
   };
 
   function actionMeta(action) {
@@ -49,14 +130,23 @@ function pxInitWorkbench(engine) {
   var workbench = document.getElementById('px-workbench');
   var treeEl = document.getElementById('px-tree');
   var treeEmptyEl = document.getElementById('px-tree-empty');
+  var treeEmptyMsgEl = document.getElementById('px-tree-empty-msg');
+  var treeEmptyActionsEl = document.getElementById('px-tree-empty-actions');
   var searchInput = document.getElementById('px-search');
   var searchCountEl = document.getElementById('px-search-count');
+  var filterStatusEl = document.getElementById('px-filter-status');
   var searchClearBtn = document.getElementById('px-search-clear');
+  var activeChipsEl = document.getElementById('px-active-chips');
+  var wsStripEl = document.getElementById('px-ws-strip');
+  var filterToolbarEl = document.getElementById('px-filter-toolbar');
   var resetFiltersBtn = document.getElementById('px-reset-filters');
+  var alertPrevBtn = document.getElementById('px-alert-prev');
+  var alertNextBtn = document.getElementById('px-alert-next');
   var expandAllBtn = document.getElementById('px-expand-all');
   var collapseAllBtn = document.getElementById('px-collapse-all');
   var guardrailsEl = document.getElementById('px-guardrails');
   var grToggleBtn = document.getElementById('px-gr-toggle');
+  var grFilterOverlapsBtn = document.getElementById('px-gr-filter-overlaps');
   var splitterEl = document.getElementById('px-splitter');
 
   var themeBtn = document.getElementById('px-btn-theme');
@@ -425,6 +515,7 @@ function pxInitWorkbench(engine) {
     var d = diffs[key];
     if (!d) return;
     state.currentKey = key;
+    syncHashState();
 
     // Update tree selection + aria-selected
     var rows = document.querySelectorAll('.file-row[data-diff-key]');
@@ -458,6 +549,9 @@ function pxInitWorkbench(engine) {
       badgesEl.appendChild(makeEl('span', roleCls, d.workspace_name || d.workspace_id || ''));
       badgesEl.appendChild(makeEl('span', 'chip chip-info', d.p4client || ''));
       badgesEl.appendChild(makeEl('span', 'chip chip-accent', d.cl === 'default' ? 'default' : ('CL #' + d.cl)));
+      if ((d.cl_kind || '').toLowerCase() === 'review') {
+        badgesEl.appendChild(makeEl('span', 'chip chip-purple', 'Review', 'Review CL — excluded from work-vs-work overlap alerts'));
+      }
       if (d.exclusive || d.our_lock || d.other_lock) {
         var lockLbl = d.other_lock ? 'LOCKED(other)' : (d.exclusive ? '+l LOCK' : 'LOCKED');
         badgesEl.appendChild(makeEl('span', 'badge-warn', lockLbl));
@@ -593,7 +687,7 @@ function pxInitWorkbench(engine) {
     btn.setAttribute('aria-pressed', String(!!active));
   }
 
-  /* ---- Tree Expand / Collapse & Filtering ---- */
+  /* ---- Tree Expand / Collapse & Composable Multi-Facet Filtering ---- */
   function setNodeExpanded(node, expanded) {
     if (!node || !node.hasAttribute('aria-expanded')) return;
     node.setAttribute('aria-expanded', String(!!expanded));
@@ -603,14 +697,517 @@ function pxInitWorkbench(engine) {
     }
   }
 
-  function setActiveFilter(filter) {
-    state.filter = filter || 'all';
-    var fp = document.querySelectorAll('.f-pill');
-    for (var f = 0; f < fp.length; f++) {
-      var on = fp[f].getAttribute('data-filter') === state.filter;
-      fp[f].classList.toggle('active', on);
-      fp[f].setAttribute('aria-pressed', String(on));
+  var FACET_GROUPS = ['ws', 'kind', 'status', 'action'];
+  var FACET_LABELS = {
+    kind: { work: 'Work', review: 'Review', shelved: 'Shelved', default: 'Default' },
+    status: {
+      alerts: 'Alerts',
+      overlaps: 'Overlaps',
+      locked: 'Locked',
+      outdated: 'Outdated',
+      unresolved: 'Unresolved',
+      binary: 'Binary'
+    },
+    action: { edit: 'Edit', add: 'Add', delete: 'Delete', move: 'Move/Int' }
+  };
+
+  function hasActiveFacets() {
+    for (var i = 0; i < FACET_GROUPS.length; i++) {
+      if (state.facets[FACET_GROUPS[i]].length > 0) return true;
     }
+    return false;
+  }
+
+  function hasActiveConstraints() {
+    return hasActiveFacets() || !!(state.query && state.query.trim());
+  }
+
+  function clearAllFacets() {
+    state.facets.ws = [];
+    state.facets.kind = [];
+    state.facets.status = [];
+    state.facets.action = [];
+  }
+
+  function resolveCanonicalWsId(rawWsId) {
+    if (!treeEl || !rawWsId) return null;
+    var target = String(rawWsId).toLowerCase();
+    var wsNodes = treeEl.querySelectorAll('.tree-ws');
+    for (var i = 0; i < wsNodes.length; i++) {
+      var id = wsNodes[i].getAttribute('data-ws-id') || '';
+      if (id && id.toLowerCase() === target) return id;
+    }
+    return null;
+  }
+
+  function indexOfFacetValue(group, value) {
+    var arr = state.facets[group];
+    if (!arr || value === undefined || value === null) return -1;
+    var target = String(value).toLowerCase();
+    for (var i = 0; i < arr.length; i++) {
+      if (String(arr[i]).toLowerCase() === target) return i;
+    }
+    return -1;
+  }
+
+  function toggleFacetValue(group, value) {
+    if (group === 'reset' || (group === 'ws' && String(value || '').toLowerCase() === 'all')) {
+      if (group === 'ws') state.facets.ws = [];
+      else clearAllFacets();
+      return;
+    }
+    var arr = state.facets[group];
+    if (!arr) return;
+    var normalized = group === 'ws'
+      ? (resolveCanonicalWsId(value) || String(value || ''))
+      : String(value || '').toLowerCase();
+    if (!normalized) return;
+    var idx = indexOfFacetValue(group, normalized);
+    if (idx >= 0) arr.splice(idx, 1);
+    else arr.push(normalized);
+  }
+
+  function removeFacetValue(group, value) {
+    var arr = state.facets[group];
+    if (!arr) return;
+    var idx = indexOfFacetValue(group, value);
+    if (idx >= 0) arr.splice(idx, 1);
+  }
+
+  function readFileAttrs(row) {
+    var cl = (row.getAttribute('data-cl') || '').toLowerCase();
+    var action = (row.getAttribute('data-action') || '').toLowerCase();
+    var actionRaw = (row.getAttribute('data-action-raw') || action).toLowerCase();
+    return {
+      wsId: (row.getAttribute('data-ws-id') || '').toLowerCase(),
+      wsName: (row.getAttribute('data-ws-name') || '').toLowerCase(),
+      client: (row.getAttribute('data-client') || '').toLowerCase(),
+      cl: cl,
+      clKind: (row.getAttribute('data-cl-kind') || 'work').toLowerCase(),
+      role: (row.getAttribute('data-role') || 'worker').toLowerCase(),
+      action: action,
+      actionRaw: actionRaw,
+      ext: (row.getAttribute('data-ext') || '').toLowerCase(),
+      overlap: row.getAttribute('data-overlap') === '1',
+      locked: row.getAttribute('data-locked') === '1',
+      outdated: row.getAttribute('data-outdated') === '1',
+      unresolved: row.getAttribute('data-unresolved') === '1',
+      shelved: row.getAttribute('data-shelved') === '1',
+      binary: row.getAttribute('data-binary') === '1',
+      alert: row.getAttribute('data-alert') === '1',
+      isDefault: cl === 'default',
+      depot: (row.getAttribute('data-depot') || '').toLowerCase(),
+      search: (row.getAttribute('data-search') || '').toLowerCase()
+    };
+  }
+
+  function matchesFacetValue(attrs, group, val) {
+    var v = (val || '').toLowerCase();
+    if (group === 'ws') return attrs.wsId === v;
+    if (group === 'kind') {
+      if (v === 'work') return attrs.clKind === 'work';
+      if (v === 'review') return attrs.clKind === 'review';
+      if (v === 'shelved') return attrs.shelved;
+      if (v === 'default') return attrs.isDefault;
+      return false;
+    }
+    if (group === 'status') {
+      if (v === 'alerts') return attrs.alert;
+      if (v === 'overlaps') return attrs.overlap;
+      if (v === 'locked') return attrs.locked;
+      if (v === 'outdated') return attrs.outdated;
+      if (v === 'unresolved') return attrs.unresolved;
+      if (v === 'binary') return attrs.binary;
+      return false;
+    }
+    if (group === 'action') {
+      if (v === 'move') {
+        return attrs.action === 'move' || attrs.action === 'integrate' || attrs.action === 'branch';
+      }
+      return attrs.action === v;
+    }
+    return true;
+  }
+
+  function matchesFacets(attrs, facets, excludeGroup) {
+    for (var i = 0; i < FACET_GROUPS.length; i++) {
+      var g = FACET_GROUPS[i];
+      if (g === excludeGroup) continue;
+      var vals = facets[g];
+      if (!vals || !vals.length) continue;
+      var any = false;
+      for (var j = 0; j < vals.length; j++) {
+        if (matchesFacetValue(attrs, g, vals[j])) {
+          any = true;
+          break;
+        }
+      }
+      if (!any) return false;
+    }
+    return true;
+  }
+
+  function matchesSingleToken(attrs, tok) {
+    var v = tok.value;
+    var q = tok.qualifier;
+    var matched = false;
+    if (!q) {
+      matched = attrs.search.indexOf(v) !== -1 || attrs.depot.indexOf(v) !== -1;
+    } else if (q === 'ws') {
+      matched = attrs.wsId.indexOf(v) !== -1 || attrs.wsName.indexOf(v) !== -1 || attrs.client.indexOf(v) !== -1;
+    } else if (q === 'cl') {
+      matched = attrs.cl === v || attrs.cl.indexOf(v) !== -1;
+    } else if (q === 'kind') {
+      matched = matchesFacetValue(attrs, 'kind', v);
+    } else if (q === 'role') {
+      matched = attrs.role === v;
+    } else if (q === 'action') {
+      matched = !!attrs.action && (attrs.action === v || attrs.actionRaw.indexOf(v) !== -1);
+    } else if (q === 'is') {
+      if (v === 'overlap' || v === 'overlaps') matched = attrs.overlap;
+      else if (v === 'locked' || v === 'lock') matched = attrs.locked;
+      else if (v === 'outdated') matched = attrs.outdated;
+      else if (v === 'unresolved') matched = attrs.unresolved;
+      else if (v === 'shelved') matched = attrs.shelved;
+      else if (v === 'binary' || v === 'bin') matched = attrs.binary;
+      else if (v === 'alert' || v === 'alerts') matched = attrs.alert;
+      else if (v === 'default') matched = attrs.isDefault;
+    } else if (q === 'ext') {
+      var cleanExt = v.charAt(0) === '.' ? v.slice(1) : v;
+      matched = !!cleanExt && attrs.ext === cleanExt;
+    }
+    return tok.negated ? !matched : matched;
+  }
+
+  function matchesQuery(attrs, tokens) {
+    for (var i = 0; i < tokens.length; i++) {
+      if (!matchesSingleToken(attrs, tokens[i])) return false;
+    }
+    return true;
+  }
+
+  function lookupWorkspaceLabel(wsId) {
+    if (!treeEl) return wsId;
+    var wsNodes = treeEl.querySelectorAll('.tree-ws');
+    for (var i = 0; i < wsNodes.length; i++) {
+      if ((wsNodes[i].getAttribute('data-ws-id') || '').toLowerCase() === wsId.toLowerCase()) {
+        return wsNodes[i].getAttribute('data-ws-name') || wsId;
+      }
+    }
+    return wsId;
+  }
+
+  function facetDisplayLabel(group, val) {
+    if (group === 'ws') return lookupWorkspaceLabel(val);
+    if (FACET_LABELS[group] && FACET_LABELS[group][val]) return FACET_LABELS[group][val];
+    return val;
+  }
+
+  function syncToolbarPressedStates() {
+    var anyActive = hasActiveFacets();
+    var wsAny = state.facets.ws.length > 0;
+    if (wsStripEl) {
+      var wsBtns = wsStripEl.querySelectorAll('[data-facet="ws"]');
+      for (var i = 0; i < wsBtns.length; i++) {
+        var val = wsBtns[i].getAttribute('data-value') || '';
+        var on = val === 'all' ? !wsAny : indexOfFacetValue('ws', val) >= 0;
+        wsBtns[i].classList.toggle('active', on);
+        wsBtns[i].setAttribute('aria-pressed', String(on));
+      }
+    }
+    if (filterToolbarEl) {
+      var pills = filterToolbarEl.querySelectorAll('[data-facet]');
+      for (var j = 0; j < pills.length; j++) {
+        var f = pills[j].getAttribute('data-facet') || '';
+        var v = pills[j].getAttribute('data-value') || '';
+        var active = f === 'reset'
+          ? !anyActive
+          : (state.facets[f] ? indexOfFacetValue(f, v) >= 0 : false);
+        pills[j].classList.toggle('active', active);
+        pills[j].setAttribute('aria-pressed', String(active));
+      }
+    }
+    if (grFilterOverlapsBtn) {
+      var ovlOn = indexOfFacetValue('status', 'overlaps') >= 0;
+      grFilterOverlapsBtn.setAttribute('aria-pressed', String(ovlOn));
+    }
+  }
+
+  function updateFacetCounts(allFileAttrs, tokens) {
+    var total = allFileAttrs.length;
+    if (wsStripEl) {
+      var wsBtns = wsStripEl.querySelectorAll('[data-facet="ws"]');
+      for (var i = 0; i < wsBtns.length; i++) {
+        var val = wsBtns[i].getAttribute('data-value') || '';
+        var cnt = 0;
+        for (var a = 0; a < allFileAttrs.length; a++) {
+          var fa = allFileAttrs[a];
+          if (!matchesFacets(fa, state.facets, 'ws') || !matchesQuery(fa, tokens)) continue;
+          if (val === 'all' || matchesFacetValue(fa, 'ws', val)) cnt++;
+        }
+        var cntEl = wsBtns[i].querySelector('.f-cnt');
+        if (cntEl) cntEl.textContent = String(cnt);
+        var isActive = wsBtns[i].classList.contains('active');
+        wsBtns[i].classList.toggle('is-zero', cnt === 0 && !isActive);
+      }
+    }
+    if (filterToolbarEl) {
+      var pills = filterToolbarEl.querySelectorAll('[data-facet]');
+      for (var j = 0; j < pills.length; j++) {
+        var f = pills[j].getAttribute('data-facet') || '';
+        var v = pills[j].getAttribute('data-value') || '';
+        var c = 0;
+        if (f === 'reset') {
+          c = total;
+        } else {
+          for (var b = 0; b < allFileAttrs.length; b++) {
+            var fb = allFileAttrs[b];
+            if (!matchesFacets(fb, state.facets, f) || !matchesQuery(fb, tokens)) continue;
+            if (matchesFacetValue(fb, f, v)) c++;
+          }
+        }
+        var ce = pills[j].querySelector('.f-cnt');
+        if (ce) ce.textContent = String(c);
+        var act = pills[j].classList.contains('active');
+        pills[j].classList.toggle('is-zero', f !== 'reset' && c === 0 && !act);
+      }
+    }
+  }
+
+  function renderActiveChips() {
+    if (!activeChipsEl) return;
+    activeChipsEl.textContent = '';
+    if (!hasActiveConstraints()) {
+      activeChipsEl.classList.add('hidden');
+      return;
+    }
+    activeChipsEl.classList.remove('hidden');
+
+    for (var i = 0; i < FACET_GROUPS.length; i++) {
+      var g = FACET_GROUPS[i];
+      var vals = state.facets[g];
+      for (var j = 0; j < vals.length; j++) {
+        (function (group, val) {
+          var lbl = facetDisplayLabel(group, val);
+          var chip = makeEl('button', 'active-chip', null, 'Remove filter: ' + lbl);
+          chip.type = 'button';
+          chip.appendChild(document.createTextNode(lbl));
+          chip.appendChild(makeEl('span', 'active-chip-x', '×'));
+          chip.addEventListener('click', function () {
+            removeFacetValue(group, val);
+            applyTreeFilters();
+          });
+          activeChipsEl.appendChild(chip);
+        })(g, vals[j]);
+      }
+    }
+
+    var trimmedQ = (state.query || '').trim();
+    if (trimmedQ) {
+      var qChip = makeEl('button', 'active-chip', null, 'Clear search query');
+      qChip.type = 'button';
+      qChip.appendChild(document.createTextNode('"' + trimmedQ + '"'));
+      qChip.appendChild(makeEl('span', 'active-chip-x', '×'));
+      qChip.addEventListener('click', function () {
+        state.query = '';
+        if (searchInput) searchInput.value = '';
+        applyTreeFilters();
+      });
+      activeChipsEl.appendChild(qChip);
+    }
+
+    var clearBtn = makeEl('button', 'active-chip-clear', 'Clear all');
+    clearBtn.type = 'button';
+    clearBtn.addEventListener('click', function () {
+      resetAllFilters();
+    });
+    activeChipsEl.appendChild(clearBtn);
+  }
+
+  function renderZeroResultRecovery(showEmpty) {
+    if (!treeEmptyEl) return;
+    treeEmptyEl.classList.toggle('hidden', !showEmpty);
+    if (!showEmpty) return;
+
+    var labels = [];
+    for (var i = 0; i < FACET_GROUPS.length; i++) {
+      var g = FACET_GROUPS[i];
+      for (var j = 0; j < state.facets[g].length; j++) {
+        labels.push(facetDisplayLabel(g, state.facets[g][j]));
+      }
+    }
+    var trimmedQ = (state.query || '').trim();
+    if (trimmedQ) labels.push('query "' + trimmedQ + '"');
+
+    if (treeEmptyMsgEl) {
+      treeEmptyMsgEl.textContent = labels.length
+        ? ('No files match: ' + labels.join(' + '))
+        : 'No files match the active filter.';
+    }
+
+    if (treeEmptyActionsEl) {
+      treeEmptyActionsEl.textContent = '';
+      for (var gi = 0; gi < FACET_GROUPS.length; gi++) {
+        var grp = FACET_GROUPS[gi];
+        for (var vi = 0; vi < state.facets[grp].length; vi++) {
+          (function (group, val) {
+            var lbl = facetDisplayLabel(group, val);
+            var btn = makeEl('button', 'link-btn', 'Remove "' + lbl + '"');
+            btn.type = 'button';
+            btn.addEventListener('click', function () {
+              removeFacetValue(group, val);
+              applyTreeFilters();
+            });
+            treeEmptyActionsEl.appendChild(btn);
+          })(grp, state.facets[grp][vi]);
+        }
+      }
+      if (trimmedQ) {
+        var clearQBtn = makeEl('button', 'link-btn', 'Clear search');
+        clearQBtn.type = 'button';
+        clearQBtn.addEventListener('click', function () {
+          state.query = '';
+          if (searchInput) searchInput.value = '';
+          applyTreeFilters();
+        });
+        treeEmptyActionsEl.appendChild(clearQBtn);
+      }
+      var resetAll = makeEl('button', 'link-btn', 'Reset all filters');
+      resetAll.type = 'button';
+      resetAll.id = 'px-reset-filters';
+      resetAll.addEventListener('click', function () {
+        resetAllFilters();
+      });
+      treeEmptyActionsEl.appendChild(resetAll);
+    }
+  }
+
+  function resetAllFilters() {
+    clearAllFacets();
+    state.query = '';
+    if (searchInput) searchInput.value = '';
+    applyTreeFilters();
+  }
+
+  /* ---- URL Hash State Persistence ---- */
+  function serializeHashState() {
+    var parts = [];
+    for (var i = 0; i < FACET_GROUPS.length; i++) {
+      var g = FACET_GROUPS[i];
+      if (state.facets[g].length > 0) {
+        parts.push(g + '=' + encodeURIComponent(state.facets[g].join(',')));
+      }
+    }
+    var trimmedQ = (state.query || '').trim();
+    if (trimmedQ) parts.push('q=' + encodeURIComponent(trimmedQ));
+    if (state.currentKey) parts.push('file=' + encodeURIComponent(state.currentKey));
+    return parts.length ? ('#' + parts.join('&')) : '';
+  }
+
+  function syncHashState() {
+    if (state.suppressHashSync) return;
+    try {
+      if (typeof window === 'undefined' || !window.location || !window.history || !window.history.replaceState) {
+        return;
+      }
+      var nextHash = serializeHashState();
+      if ((window.location.hash || '') === nextHash) return;
+      var base = (window.location.pathname || '') + (window.location.search || '');
+      window.history.replaceState(null, '', nextHash ? (base + nextHash) : base);
+    } catch (_e) {}
+  }
+
+  function restoreFromHash(isHashChange) {
+    try {
+      if (typeof window === 'undefined' || !window.location) return false;
+      var raw = (window.location.hash || '').replace(/^#/, '');
+      if (!raw) {
+        if (isHashChange) {
+          clearAllFacets();
+          state.query = '';
+          if (searchInput) searchInput.value = '';
+          return true;
+        }
+        return false;
+      }
+      clearAllFacets();
+      state.query = '';
+      var pairs = raw.split('&');
+      for (var i = 0; i < pairs.length; i++) {
+        var eq = pairs[i].indexOf('=');
+        if (eq <= 0) continue;
+        var k = pairs[i].slice(0, eq);
+        var v;
+        try {
+          v = decodeURIComponent(pairs[i].slice(eq + 1));
+        } catch (_decErr) {
+          continue;
+        }
+        if (k === 'ws') {
+          var wsItems = v.split(',');
+          for (var wi = 0; wi < wsItems.length; wi++) {
+            var wsRaw = wsItems[wi].trim();
+            if (!wsRaw) continue;
+            var canonicalWs = resolveCanonicalWsId(wsRaw);
+            if (canonicalWs && indexOfFacetValue('ws', canonicalWs) < 0) {
+              state.facets.ws.push(canonicalWs);
+            }
+          }
+        } else if (k === 'kind' || k === 'status' || k === 'action') {
+          var items = v.split(',');
+          for (var j = 0; j < items.length; j++) {
+            var item = items[j].trim().toLowerCase();
+            if (item
+              && Object.prototype.hasOwnProperty.call(FACET_LABELS[k], item)
+              && indexOfFacetValue(k, item) < 0) {
+              state.facets[k].push(item);
+            }
+          }
+        } else if (k === 'q') {
+          state.query = v;
+        } else if (k === 'file' && diffs[v]) {
+          state.currentKey = v;
+        }
+      }
+      if (searchInput) searchInput.value = state.query;
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  /* ---- WAI-ARIA Toolbar Roving Tabindex ---- */
+  function initToolbarRoving(toolbarEl) {
+    if (!toolbarEl) return;
+    function getButtons() {
+      return toolbarEl.querySelectorAll('button');
+    }
+    toolbarEl.addEventListener('keydown', function (ev) {
+      if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight' && ev.key !== 'Home' && ev.key !== 'End') {
+        return;
+      }
+      var btns = getButtons();
+      if (!btns.length) return;
+      var idx = -1;
+      for (var i = 0; i < btns.length; i++) {
+        if (btns[i] === document.activeElement) { idx = i; break; }
+      }
+      if (idx < 0) idx = 0;
+      var next = idx;
+      if (ev.key === 'ArrowRight') next = (idx + 1) % btns.length;
+      else if (ev.key === 'ArrowLeft') next = (idx - 1 + btns.length) % btns.length;
+      else if (ev.key === 'Home') next = 0;
+      else if (ev.key === 'End') next = btns.length - 1;
+      ev.preventDefault();
+      for (var j = 0; j < btns.length; j++) btns[j].setAttribute('tabindex', j === next ? '0' : '-1');
+      if (btns[next] && typeof btns[next].focus === 'function') btns[next].focus();
+    });
+    toolbarEl.addEventListener('click', function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('button') : null;
+      if (!btn) return;
+      var btns = getButtons();
+      for (var j = 0; j < btns.length; j++) btns[j].setAttribute('tabindex', btns[j] === btn ? '0' : '-1');
+    });
   }
 
   function isVisibleTreeItem(el) {
@@ -655,19 +1252,45 @@ function pxInitWorkbench(engine) {
     ensureTreeTabbable();
   }
 
+  function readEmptyClAttrs(ws, cl) {
+    var clNum = (cl.getAttribute('data-cl') || '').toLowerCase();
+    return {
+      wsId: (ws.getAttribute('data-ws-id') || '').toLowerCase(),
+      wsName: (ws.getAttribute('data-ws-name') || '').toLowerCase(),
+      client: (ws.getAttribute('data-client') || '').toLowerCase(),
+      cl: clNum,
+      clKind: (cl.getAttribute('data-cl-kind') || 'work').toLowerCase(),
+      role: (ws.getAttribute('data-role') || 'worker').toLowerCase(),
+      action: '',
+      actionRaw: '',
+      ext: '',
+      overlap: false,
+      locked: false,
+      outdated: false,
+      unresolved: false,
+      shelved: cl.getAttribute('data-shelved') === '1',
+      binary: false,
+      alert: false,
+      isDefault: cl.getAttribute('data-default') === '1' || clNum === 'default',
+      depot: '',
+      search: (cl.getAttribute('data-cl-search') || '').toLowerCase()
+    };
+  }
+
   function applyTreeFilters() {
     if (!treeEl) return;
-    var q = (state.query || '').trim().toLowerCase();
-    var flt = state.filter;
+    var tokens = parseSearchQuery(state.query);
+    var activeConstraints = hasActiveConstraints();
     var totalFiles = 0;
     var matchedFiles = 0;
     var visibleWsCount = 0;
+    var allFileAttrs = [];
 
     var wsList = treeEl.querySelectorAll('.tree-ws');
     for (var i = 0; i < wsList.length; i++) {
       var ws = wsList[i];
-      var wsRole = ws.getAttribute('data-role') || 'worker';
-      var roleOk = flt === 'all' || flt === 'alerts' || flt === wsRole;
+      var wsId = ws.getAttribute('data-ws-id') || '';
+      var wsFilterOk = !state.facets.ws.length || indexOfFacetValue('ws', wsId) >= 0;
       var wsHeader = ws.querySelector('.ws-node');
       var cls = ws.querySelectorAll('.tree-cl');
       var wsVisibleCls = 0;
@@ -681,41 +1304,145 @@ function pxInitWorkbench(engine) {
         for (var k = 0; k < files.length; k++) {
           var row = files[k];
           totalFiles++;
-          var hay = row.getAttribute('data-search') || '';
-          var isAlert = row.getAttribute('data-alert') === '1';
-          var ok = roleOk && (flt !== 'alerts' || isAlert) && (!q || hay.indexOf(q) !== -1);
+          var attrs = readFileAttrs(row);
+          allFileAttrs.push(attrs);
+          var ok = matchesFacets(attrs, state.facets, null) && matchesQuery(attrs, tokens);
           row.classList.toggle('hidden', !ok);
           if (ok) { matchedFiles++; clMatched++; }
         }
 
         var showCl = clMatched > 0;
-        if (files.length === 0 && roleOk && flt !== 'alerts') {
-          var clHay = cl.getAttribute('data-cl-search') || '';
-          if (!q || clHay.indexOf(q) !== -1) showCl = true;
+        if (files.length === 0 && wsFilterOk && !state.facets.status.length && !state.facets.action.length) {
+          var clAttrs = readEmptyClAttrs(ws, cl);
+          if (matchesFacets(clAttrs, state.facets, null) && matchesQuery(clAttrs, tokens)) {
+            showCl = true;
+          }
         }
         cl.classList.toggle('hidden', !showCl);
         if (showCl) {
           wsVisibleCls++;
-          if ((q || flt === 'alerts') && clMatched > 0) setNodeExpanded(clHeader, true);
+          if (activeConstraints && clMatched > 0) setNodeExpanded(clHeader, true);
         }
       }
 
-      var showWs = roleOk && (wsVisibleCls > 0 || (cls.length === 0 && !q && flt !== 'alerts'));
+      var showWs = wsFilterOk && (wsVisibleCls > 0 || (cls.length === 0 && !activeConstraints));
       ws.classList.toggle('hidden', !showWs);
       if (showWs) {
         visibleWsCount++;
-        if (q || flt === 'alerts') setNodeExpanded(wsHeader, true);
+        if (activeConstraints) setNodeExpanded(wsHeader, true);
       }
     }
+
+    syncToolbarPressedStates();
+    updateFacetCounts(allFileAttrs, tokens);
+    renderActiveChips();
 
     if (searchCountEl) {
       searchCountEl.textContent = totalFiles ? (matchedFiles + '/' + totalFiles) : '';
     }
-    if (searchClearBtn) searchClearBtn.classList.toggle('hidden', !q);
-    if (treeEmptyEl) {
-      treeEmptyEl.classList.toggle('hidden', visibleWsCount > 0 || wsList.length === 0);
+    if (filterStatusEl) {
+      if (!totalFiles) {
+        filterStatusEl.textContent = '';
+      } else if (matchedFiles === 0) {
+        filterStatusEl.textContent = 'No files match the active filters';
+      } else {
+        filterStatusEl.textContent = 'Showing ' + matchedFiles + ' of ' + totalFiles + ' files across '
+          + visibleWsCount + ' workspace' + (visibleWsCount === 1 ? '' : 's');
+      }
     }
+    if (searchClearBtn) searchClearBtn.classList.toggle('hidden', !(state.query && state.query.trim()));
+    renderZeroResultRecovery(visibleWsCount === 0 && wsList.length > 0);
     ensureTreeTabbable();
+    syncHashState();
+  }
+
+  /* ---- Interactive Alert & Guardrails Triage ---- */
+  function expandAncestorsForRow(row) {
+    if (!row || !row.closest) return;
+    var clWrap = row.closest('.tree-cl');
+    if (clWrap) {
+      var clNode = clWrap.querySelector('.cl-node');
+      if (clNode) setNodeExpanded(clNode, true);
+    }
+    var wsWrap = row.closest('.tree-ws');
+    if (wsWrap) {
+      var wsNode = wsWrap.querySelector('.ws-node');
+      if (wsNode) setNodeExpanded(wsNode, true);
+    }
+  }
+
+  function jumpToOverlap(depot, primaryClient, conflictClient) {
+    if (!treeEl || !depot) return;
+    var depotLow = depot.toLowerCase();
+    var primLow = (primaryClient || '').toLowerCase();
+    var confLow = (conflictClient || '').toLowerCase();
+    var rows = treeEl.querySelectorAll('.file-row[data-search]');
+    var exactPrim = null;
+    var exactConf = null;
+    var anyMatch = null;
+    for (var i = 0; i < rows.length; i++) {
+      var rd = (rows[i].getAttribute('data-depot') || '').toLowerCase();
+      if (rd !== depotLow) continue;
+      var rc = (rows[i].getAttribute('data-client') || '').toLowerCase();
+      if (!anyMatch) anyMatch = rows[i];
+      if (primLow && rc === primLow && !exactPrim) exactPrim = rows[i];
+      if (confLow && rc === confLow && !exactConf) exactConf = rows[i];
+    }
+    var target = exactPrim || exactConf || anyMatch;
+    if (!target) return;
+    if (target.classList.contains('hidden') || (target.closest && target.closest('.hidden'))) {
+      resetAllFilters();
+    }
+    expandAncestorsForRow(target);
+    focusTreeItem(target, true);
+  }
+
+  function stepAlertFile(delta) {
+    if (!treeEl) return;
+    var all = treeEl.querySelectorAll('.file-row[data-search]');
+    var alerts = [];
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].getAttribute('data-alert') !== '1') continue;
+      if (all[i].classList.contains('hidden')) continue;
+      var clParent = all[i].closest ? all[i].closest('.tree-cl') : null;
+      var wsParent = all[i].closest ? all[i].closest('.tree-ws') : null;
+      if ((clParent && clParent.classList.contains('hidden')) || (wsParent && wsParent.classList.contains('hidden'))) {
+        continue;
+      }
+      alerts.push(all[i]);
+    }
+    if (!alerts.length) return;
+    var curIdx = -1;
+    for (var j = 0; j < alerts.length; j++) {
+      if (alerts[j].classList.contains('selected') || alerts[j] === document.activeElement) {
+        curIdx = j;
+        break;
+      }
+    }
+    var nextIdx = curIdx < 0
+      ? (delta >= 0 ? 0 : alerts.length - 1)
+      : (curIdx + delta + alerts.length) % alerts.length;
+    var target = alerts[nextIdx];
+    expandAncestorsForRow(target);
+    focusTreeItem(target, true);
+  }
+
+  function cycleQuickFilter() {
+    var st = state.facets.status;
+    var kd = state.facets.kind;
+    if (!hasActiveFacets()) {
+      clearAllFacets();
+      state.facets.status.push('alerts');
+    } else if (st.length === 1 && st[0] === 'alerts' && !kd.length && !state.facets.ws.length && !state.facets.action.length) {
+      clearAllFacets();
+      state.facets.status.push('overlaps');
+    } else if (st.length === 1 && st[0] === 'overlaps' && !kd.length && !state.facets.ws.length && !state.facets.action.length) {
+      clearAllFacets();
+      state.facets.kind.push('review');
+    } else {
+      clearAllFacets();
+    }
+    applyTreeFilters();
   }
 
   /* ---- WAI-ARIA Roving Tabindex & Tree Navigation ---- */
@@ -771,10 +1498,7 @@ function pxInitWorkbench(engine) {
       if (act === 'overlaps' || act === 'gates') {
         openGuardrails(act, true);
       } else {
-        state.query = '';
-        if (searchInput) searchInput.value = '';
-        setActiveFilter('all');
-        applyTreeFilters();
+        resetAllFilters();
       }
     });
   }
@@ -788,6 +1512,23 @@ function pxInitWorkbench(engine) {
   for (var gi = 0; gi < grTabs.length; gi++) {
     grTabs[gi].addEventListener('click', function () {
       openGuardrails(this.getAttribute('data-gr-tab'), true);
+    });
+  }
+
+  if (grFilterOverlapsBtn) {
+    grFilterOverlapsBtn.addEventListener('click', function () {
+      toggleFacetValue('status', 'overlaps');
+      applyTreeFilters();
+      if (state.facets.status.indexOf('overlaps') >= 0 && treeEl) {
+        var rows = treeEl.querySelectorAll('.file-row[data-search]');
+        for (var i = 0; i < rows.length; i++) {
+          if (!rows[i].classList.contains('hidden')) {
+            expandAncestorsForRow(rows[i]);
+            focusTreeItem(rows[i], true);
+            break;
+          }
+        }
+      }
     });
   }
 
@@ -824,21 +1565,29 @@ function pxInitWorkbench(engine) {
 
   if (resetFiltersBtn) {
     resetFiltersBtn.addEventListener('click', function () {
-      state.query = '';
-      if (searchInput) searchInput.value = '';
-      setActiveFilter('all');
-      applyTreeFilters();
+      resetAllFilters();
     });
   }
 
-  var filterPills = document.querySelectorAll('.f-pill');
-  for (var fi = 0; fi < filterPills.length; fi++) {
-    filterPills[fi].addEventListener('click', function () {
-      setActiveFilter(this.getAttribute('data-filter') || 'all');
-      applyTreeFilters();
-    });
+  function bindFacetButtons(container) {
+    if (!container) return;
+    var btns = container.querySelectorAll('[data-facet]');
+    for (var fi = 0; fi < btns.length; fi++) {
+      btns[fi].addEventListener('click', function () {
+        var facet = this.getAttribute('data-facet') || 'reset';
+        var val = this.getAttribute('data-value') || 'all';
+        toggleFacetValue(facet, val);
+        applyTreeFilters();
+      });
+    }
   }
+  bindFacetButtons(wsStripEl);
+  bindFacetButtons(filterToolbarEl);
+  initToolbarRoving(wsStripEl);
+  initToolbarRoving(filterToolbarEl);
 
+  if (alertPrevBtn) alertPrevBtn.addEventListener('click', function () { stepAlertFile(-1); });
+  if (alertNextBtn) alertNextBtn.addEventListener('click', function () { stepAlertFile(1); });
   if (expandAllBtn) expandAllBtn.addEventListener('click', function () { setAllExpanded(true); });
   if (collapseAllBtn) collapseAllBtn.addEventListener('click', function () { setAllExpanded(false); });
 
@@ -936,6 +1685,16 @@ function pxInitWorkbench(engine) {
 
     if (t.closest('a.review-link')) return;
 
+    var grOverlapBtn = t.closest('.gr-item[data-gr-depot]');
+    if (grOverlapBtn) {
+      jumpToOverlap(
+        grOverlapBtn.getAttribute('data-gr-depot') || '',
+        grOverlapBtn.getAttribute('data-gr-primary') || '',
+        grOverlapBtn.getAttribute('data-gr-conflict') || ''
+      );
+      return;
+    }
+
     var fileRow = t.closest('.file-row[data-diff-key]');
     if (fileRow) {
       focusTreeItem(fileRow, false);
@@ -984,9 +1743,9 @@ function pxInitWorkbench(engine) {
         applyTreeFilters();
         return;
       }
-      if (state.filter !== 'all') {
+      if (hasActiveFacets()) {
         ev.preventDefault();
-        setActiveFilter('all');
+        clearAllFacets();
         applyTreeFilters();
       }
       return;
@@ -996,6 +1755,9 @@ function pxInitWorkbench(engine) {
       setHelpOpen(helpPop ? helpPop.classList.contains('hidden') : false);
       return;
     }
+    if (ev.key === 'a') { ev.preventDefault(); stepAlertFile(1); return; }
+    if (ev.key === 'A') { ev.preventDefault(); stepAlertFile(-1); return; }
+    if (ev.key === 'f') { ev.preventDefault(); cycleQuickFilter(); return; }
     if (ev.key === 'u') { ev.preventDefault(); setDiffMode('unified'); return; }
     if (ev.key === 's') { ev.preventDefault(); setDiffMode('split'); return; }
     if (ev.key === 'c') { ev.preventDefault(); applyCvd(!state.cvd); return; }
@@ -1103,6 +1865,8 @@ function pxInitWorkbench(engine) {
     modeSplitBtn.setAttribute('aria-pressed', String(state.diffMode === 'split'));
   }
 
+  state.suppressHashSync = true;
+  restoreFromHash(false);
   applyTreeFilters();
   if (state.currentKey && diffs[state.currentKey]) {
     renderDiff(state.currentKey, false);
@@ -1111,5 +1875,18 @@ function pxInitWorkbench(engine) {
     state.hunkCount = ssrHunks.length;
     state.hunkIdx = 0;
     if (state.hunkCount > 0) updateHunkIndicator();
+  }
+  state.suppressHashSync = false;
+
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('hashchange', function () {
+      state.suppressHashSync = true;
+      restoreFromHash(true);
+      applyTreeFilters();
+      if (state.currentKey && diffs[state.currentKey]) {
+        renderDiff(state.currentKey, false);
+      }
+      state.suppressHashSync = false;
+    });
   }
 }

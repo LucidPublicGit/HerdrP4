@@ -415,6 +415,7 @@ fn test_dashboard_html_escapes_untrusted_herdr_and_task_fields() {
             workspace_id: "ws-xss".into(),
             session_id: Some("sess-1".into()),
             task_key: Some("<img src=x onerror=alert(2)>".into()),
+            kind: String::new(),
             status: "pending".into(),
             description: "<b>desc</b>".into(),
             shelved: false,
@@ -481,6 +482,7 @@ fn test_px_tree_multi_workspace_hierarchy_with_default_cl_overlaps_and_stats() {
             workspace_id: "ws-combat".into(),
             session_id: None,
             task_key: Some("feat-dash".into()),
+            kind: String::new(),
             status: "pending".into(),
             description: "Dash ability".into(),
             shelved: true,
@@ -495,6 +497,7 @@ fn test_px_tree_multi_workspace_hierarchy_with_default_cl_overlaps_and_stats() {
             workspace_id: "ws-weapons".into(),
             session_id: None,
             task_key: None,
+            kind: String::new(),
             status: "pending".into(),
             description: "Weapon reload".into(),
             shelved: false,
@@ -952,6 +955,7 @@ fn test_interactive_dashboard_html_multi_file_diffs_and_xss_escaping() {
             workspace_id: "ws-1".into(),
             session_id: None,
             task_key: None,
+            kind: String::new(),
             status: "pending".into(),
             description: "CL </script><script>alert(9)</script>".into(),
             shelved: false,
@@ -1020,6 +1024,7 @@ fn test_interactive_dashboard_html_multi_file_diffs_and_xss_escaping() {
             role: "worker".into(),
             cl: "20".into(),
             cl_description: "CL </script><script>alert(9)</script>".into(),
+            cl_kind: "work".into(),
             depot_path: "//depot/Game/Foo.cpp".into(),
             rel_path: "Game/Foo.cpp".into(),
             action: "edit".into(),
@@ -1049,6 +1054,7 @@ fn test_interactive_dashboard_html_multi_file_diffs_and_xss_escaping() {
             role: "worker".into(),
             cl: "default".into(),
             cl_description: String::new(),
+            cl_kind: "work".into(),
             depot_path: "//depot/Game/Arena.umap".into(),
             rel_path: "Game/Arena.umap".into(),
             action: "edit".into(),
@@ -1156,6 +1162,7 @@ fn test_dashboard_html_renders_optional_review_url_links() {
             workspace_id: "ws-1".into(),
             session_id: None,
             task_key: Some("dash".into()),
+            kind: String::new(),
             status: "pending".into(),
             description: "Dash refactor".into(),
             shelved: true,
@@ -1214,6 +1221,7 @@ fn test_dashboard_workbench_aria_tree_controls_filters_and_guardrails_drawer() {
             workspace_id: "ws-combat".into(),
             session_id: Some("sess-combat".into()),
             task_key: Some("feat-dash".into()),
+            kind: String::new(),
             status: "pending".into(),
             description: "Dash burst tuning".into(),
             shelved: true,
@@ -1301,6 +1309,7 @@ fn test_dashboard_workbench_aria_tree_controls_filters_and_guardrails_drawer() {
             role: "worker".into(),
             cl: "301".into(),
             cl_description: "Dash burst tuning".into(),
+            cl_kind: "work".into(),
             depot_path: "//depot/Game/Source/Player/Dash.cpp".into(),
             rel_path: "Game/Source/Player/Dash.cpp".into(),
             action: "edit".into(),
@@ -1334,6 +1343,7 @@ fn test_dashboard_workbench_aria_tree_controls_filters_and_guardrails_drawer() {
             role: "worker".into(),
             cl: "301".into(),
             cl_description: "Dash burst tuning".into(),
+            cl_kind: "work".into(),
             depot_path: "//depot/Game/Source/Player/Dash.h".into(),
             rel_path: "Game/Source/Player/Dash.h".into(),
             action: "edit".into(),
@@ -1363,13 +1373,24 @@ fn test_dashboard_workbench_aria_tree_controls_filters_and_guardrails_drawer() {
     assert!(html.contains("aria-selected='true'"));
     assert!(html.contains("aria-selected='false'"));
 
-    // Search input & filter pills (All, Alerts, Workers, Reviewers)
+    // Search input & composable multi-facet filter toolbar + workspace strip + chips + live status
     assert!(html.contains("id=\"px-search\""));
     assert!(html.contains("type=\"search\""));
-    assert!(html.contains("data-filter=\"all\" aria-pressed=\"true\">All</button>"));
-    assert!(html.contains("data-filter=\"alerts\" aria-pressed=\"false\">Alerts</button>"));
-    assert!(html.contains("data-filter=\"worker\" aria-pressed=\"false\">Workers</button>"));
-    assert!(html.contains("data-filter=\"reviewer\" aria-pressed=\"false\">Reviewers</button>"));
+    assert!(html.contains("id=\"px-filter-toolbar\" role=\"toolbar\""));
+    assert!(html.contains("data-facet=\"reset\" data-value=\"all\" aria-pressed=\"true\""));
+    assert!(html.contains("data-facet=\"kind\" data-value=\"work\""));
+    assert!(html.contains("data-facet=\"kind\" data-value=\"review\""));
+    assert!(html.contains("data-facet=\"kind\" data-value=\"shelved\""));
+    assert!(html.contains("data-facet=\"kind\" data-value=\"default\""));
+    assert!(html.contains("data-facet=\"status\" data-value=\"alerts\""));
+    assert!(html.contains("data-facet=\"status\" data-value=\"overlaps\""));
+    assert!(html.contains("data-facet=\"action\" data-value=\"edit\""));
+    assert!(html.contains("id=\"px-active-chips\""));
+    assert!(html.contains("id=\"px-filter-status\" class=\"sr-only\" role=\"status\" aria-live=\"polite\""));
+    assert!(html.contains("id='px-ws-strip' role='toolbar'"));
+    assert!(html.contains("data-facet='ws' data-value='ws-combat'"));
+    assert!(html.contains("data-facet='ws' data-value='ws-review'"));
+    assert!(html.contains("class='gr-item gr-clickable' data-gr-depot='//depot/Game/Source/Player/Dash.cpp' data-gr-primary='dev_combat' data-gr-conflict='dev_weapons'"));
 
     // Unified/Split diff toggle + Word/Syntax/Wrap display controls
     assert!(html.contains("id=\"px-mode-unified\" data-diff-mode=\"unified\""));
@@ -1474,6 +1495,7 @@ fn test_dashboard_workbench_binary_lock_card_and_outdated_revision_metadata() {
         role: "worker".into(),
         cl: "default".into(),
         cl_description: String::new(),
+        cl_kind: "work".into(),
         depot_path: "//depot/Game/Content/Maps/Arena.umap".into(),
         rel_path: "Game/Content/Maps/Arena.umap".into(),
         action: "edit".into(),
@@ -1500,6 +1522,7 @@ fn test_dashboard_workbench_binary_lock_card_and_outdated_revision_metadata() {
         role: "worker".into(),
         cl: "default".into(),
         cl_description: String::new(),
+        cl_kind: "work".into(),
         depot_path: "//depot/Game/Content/Audio/Theme.uasset".into(),
         rel_path: "Game/Content/Audio/Theme.uasset".into(),
         action: "edit".into(),
@@ -1575,6 +1598,7 @@ fn test_dashboard_workbench_strict_xss_safety_and_zero_external_urls() {
             workspace_id: "ws-xss".into(),
             session_id: None,
             task_key: Some(xss_img.into()),
+            kind: String::new(),
             status: "pending".into(),
             description: format!("Fix {xss_img} {xss_script}"),
             shelved: false,
@@ -1629,6 +1653,7 @@ fn test_dashboard_workbench_strict_xss_safety_and_zero_external_urls() {
         role: "worker".into(),
         cl: "777".into(),
         cl_description: format!("Fix {xss_img} {xss_script}"),
+        cl_kind: "work".into(),
         depot_path: evil_depot.clone(),
         rel_path: format!("Game/Source/{xss_svg}.cpp"),
         action: "edit".into(),
@@ -1671,4 +1696,371 @@ fn test_dashboard_workbench_strict_xss_safety_and_zero_external_urls() {
     // Strictly self-contained: zero external URLs when review_url_template is None
     assert!(!html.contains("http://"));
     assert!(!html.contains("https://"));
+}
+
+#[test]
+fn test_peer_workspaces_cl_kind_and_review_cl_overlap_exclusion() {
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use p4_herdr_sidecar::store::ChangelistRecord;
+
+    let store = Store::open_in_memory().unwrap();
+    let ws1 = make_ws("ws-1", "peer-alpha", "/tmp/peer-alpha", "dev_peer_1", "worker");
+    let ws2 = make_ws("ws-2", "peer-beta", "/tmp/peer-beta", "dev_peer_2", "worker");
+    let ws3 = make_ws("ws-3", "peer-gamma", "/tmp/peer-gamma", "dev_peer_3", "worker");
+    store.upsert_workspace(&ws1).unwrap();
+    store.upsert_workspace(&ws2).unwrap();
+    store.upsert_workspace(&ws3).unwrap();
+
+    // ws-1: explicit work CL editing Weapon.cpp and Ammo.cpp
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 401,
+            workspace_id: "ws-1".into(),
+            session_id: None,
+            task_key: Some("feat-weapon".into()),
+            kind: "work".into(),
+            status: "pending".into(),
+            description: "Weapon recoil pass".into(),
+            shelved: false,
+            shelved_count: 0,
+            opened_count: 2,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    // ws-2: default work CL editing Weapon.cpp
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 402,
+            workspace_id: "ws-2".into(),
+            session_id: None,
+            task_key: Some("feat-damage".into()),
+            kind: String::new(),
+            status: "pending".into(),
+            description: "Weapon damage curve".into(),
+            shelved: false,
+            shelved_count: 0,
+            opened_count: 1,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    // ws-3: two review CLs — explicit kind="review" on Weapon.cpp, and #review convention on Ammo.cpp
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 403,
+            workspace_id: "ws-3".into(),
+            session_id: None,
+            task_key: Some("audit-weapon".into()),
+            kind: "review".into(),
+            status: "pending".into(),
+            description: "Inspect weapon recoil".into(),
+            shelved: false,
+            shelved_count: 0,
+            opened_count: 1,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 404,
+            workspace_id: "ws-3".into(),
+            session_id: None,
+            task_key: Some("audit-ammo".into()),
+            kind: String::new(),
+            status: "pending".into(),
+            description: "Inspect ammo balance #review".into(),
+            shelved: false,
+            shelved_count: 0,
+            opened_count: 1,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    let mk_opened = |depot: &str, client: &str, cl: &str| OpenedFile {
+        depot_file: depot.into(),
+        client_file: None,
+        local_path: None,
+        rev: Some(1),
+        have_rev: Some(1),
+        head_rev: Some(1),
+        action: "edit".into(),
+        change: cl.into(),
+        file_type: "text".into(),
+        user: "alex".into(),
+        client: client.into(),
+        our_lock: false,
+        other_lock: false,
+        exclusive: false,
+        unresolved: false,
+        other_opens: vec![],
+    };
+
+    store
+        .replace_opened_files_for_client(
+            "dev_peer_1",
+            &[
+                mk_opened("//depot/Game/Source/Weapons/Weapon.cpp", "dev_peer_1", "401"),
+                mk_opened("//depot/Game/Source/Weapons/Ammo.cpp", "dev_peer_1", "401"),
+            ],
+        )
+        .unwrap();
+    store
+        .replace_opened_files_for_client(
+            "dev_peer_2",
+            &[mk_opened(
+                "//depot/Game/Source/Weapons/Weapon.cpp",
+                "dev_peer_2",
+                "402",
+            )],
+        )
+        .unwrap();
+    store
+        .replace_opened_files_for_client(
+            "dev_peer_3",
+            &[
+                mk_opened("//depot/Game/Source/Weapons/Weapon.cpp", "dev_peer_3", "403"),
+                mk_opened("//depot/Game/Source/Weapons/Ammo.cpp", "dev_peer_3", "404"),
+            ],
+        )
+        .unwrap();
+
+    let detected = store.recompute_local_overlaps().unwrap();
+    assert_eq!(detected.len(), 1, "only ws-1 <-> ws-2 work CLs should overlap");
+    let ov = &detected[0];
+    assert_eq!(ov.depot_path, "//depot/Game/Source/Weapons/Weapon.cpp");
+    let pair = [ov.primary_client.as_str(), ov.conflicting_client.as_str()];
+    assert!(pair.contains(&"dev_peer_1"));
+    assert!(pair.contains(&"dev_peer_2"));
+    assert!(!pair.contains(&"dev_peer_3"));
+
+    let active = store.list_active_overlaps().unwrap();
+    assert_eq!(active.len(), 1);
+    assert!(active
+        .iter()
+        .all(|o| o.primary_client != "dev_peer_3" && o.conflicting_client != "dev_peer_3"));
+}
+
+#[test]
+fn test_dashboard_html_three_peer_workspaces_omits_worker_chips_and_renders_review_cl_and_ws_strip() {
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use p4_herdr_sidecar::store::ChangelistRecord;
+    use p4_herdr_sidecar::ui::{
+        collect_dashboard_snapshot, dashboard_diff_key, render_dashboard_html_interactive,
+        DashboardFileDiff,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    store
+        .upsert_workspace(&make_ws("ws-1", "peer-alpha", "/tmp/p1", "dev_peer_1", "worker"))
+        .unwrap();
+    store
+        .upsert_workspace(&make_ws("ws-2", "peer-beta", "/tmp/p2", "dev_peer_2", "worker"))
+        .unwrap();
+    store
+        .upsert_workspace(&make_ws("ws-3", "peer-gamma", "/tmp/p3", "dev_peer_3", "worker"))
+        .unwrap();
+
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 501,
+            workspace_id: "ws-1".into(),
+            session_id: None,
+            task_key: Some("feat-w1".into()),
+            kind: "work".into(),
+            status: "pending".into(),
+            description: "Weapon recoil".into(),
+            shelved: false,
+            shelved_count: 0,
+            opened_count: 1,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 502,
+            workspace_id: "ws-2".into(),
+            session_id: None,
+            task_key: Some("feat-w2".into()),
+            kind: "work".into(),
+            status: "pending".into(),
+            description: "Weapon spread".into(),
+            shelved: false,
+            shelved_count: 0,
+            opened_count: 1,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 503,
+            workspace_id: "ws-3".into(),
+            session_id: None,
+            task_key: Some("rev-w3".into()),
+            kind: "review".into(),
+            status: "pending".into(),
+            description: "Review weapon changes".into(),
+            shelved: true,
+            shelved_count: 1,
+            opened_count: 1,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    let mk_opened = |client: &str, cl: &str| OpenedFile {
+        depot_file: "//depot/Game/Source/Weapons/Weapon.cpp".into(),
+        client_file: None,
+        local_path: None,
+        rev: Some(2),
+        have_rev: Some(2),
+        head_rev: Some(2),
+        action: "edit".into(),
+        change: cl.into(),
+        file_type: "text".into(),
+        user: "alex".into(),
+        client: client.into(),
+        our_lock: false,
+        other_lock: false,
+        exclusive: false,
+        unresolved: false,
+        other_opens: vec![],
+    };
+
+    store
+        .replace_opened_files_for_client("dev_peer_1", &[mk_opened("dev_peer_1", "501")])
+        .unwrap();
+    store
+        .replace_opened_files_for_client("dev_peer_2", &[mk_opened("dev_peer_2", "502")])
+        .unwrap();
+    store
+        .replace_opened_files_for_client("dev_peer_3", &[mk_opened("dev_peer_3", "503")])
+        .unwrap();
+    store.recompute_local_overlaps().unwrap();
+
+    let snap = collect_dashboard_snapshot(&store).unwrap();
+    let k1 = dashboard_diff_key("ws-1", "//depot/Game/Source/Weapons/Weapon.cpp");
+    let diffs = vec![DashboardFileDiff {
+        key: k1.clone(),
+        workspace_id: "ws-1".into(),
+        workspace_name: "peer-alpha".into(),
+        p4client: "dev_peer_1".into(),
+        role: "worker".into(),
+        cl: "501".into(),
+        cl_description: "Weapon recoil".into(),
+        cl_kind: "work".into(),
+        depot_path: "//depot/Game/Source/Weapons/Weapon.cpp".into(),
+        rel_path: "Game/Source/Weapons/Weapon.cpp".into(),
+        action: "edit".into(),
+        file_type: "text".into(),
+        have_rev: Some(2),
+        head_rev: Some(2),
+        exclusive: false,
+        our_lock: false,
+        other_lock: false,
+        overlaps: vec!["dev_peer_2".into()],
+        is_binary: false,
+        added: 1,
+        deleted: 0,
+        truncated: false,
+        note: None,
+        lines: vec!["@@ -1,1 +1,2 @@".into(), "+float Recoil = 1.2f;".into()],
+    }];
+
+    let html = render_dashboard_html_interactive(&snap, &diffs, Some(&k1), None, None);
+
+    // Redundant `worker` role chips are omitted when all workspaces are worker peers
+    assert!(
+        !html.contains(">worker</span>"),
+        "homogeneous worker peer workspaces must not render redundant worker role chips"
+    );
+
+    // Review badge appears on the review CL row
+    assert!(html.contains(
+        "<span class='chip chip-purple' title='Review CL — excluded from work-vs-work overlap alerts'>Review</span>"
+    ));
+
+    // #px-ws-strip renders pills for all 3 peer workspaces
+    assert!(html.contains("id='px-ws-strip'"));
+    assert!(html.contains("data-facet='ws' data-value='ws-1'"));
+    assert!(html.contains("data-facet='ws' data-value='ws-2'"));
+    assert!(html.contains("data-facet='ws' data-value='ws-3'"));
+
+    // Guardrails overlap item is an interactive <button> with data-gr-* attributes
+    assert!(html.contains("<button type='button' class='gr-item gr-clickable'"));
+    assert!(html.contains("data-gr-depot='//depot/Game/Source/Weapons/Weapon.cpp'"));
+    assert!(html.contains("data-gr-primary='dev_peer_1'"));
+    assert!(html.contains("data-gr-conflict='dev_peer_2'"));
+}
+
+#[test]
+fn test_cli_claim_cl_kind_and_init_role_validation() {
+    use p4_herdr_sidecar::cli::changelist::{claim_cl_core_with_kind, normalize_cl_kind};
+    use p4_herdr_sidecar::cli::init_env::normalize_workspace_role;
+
+    // normalize_cl_kind accepts work, review, empty/None; rejects unknown values
+    assert_eq!(normalize_cl_kind(None).unwrap(), "");
+    assert_eq!(normalize_cl_kind(Some("  ")).unwrap(), "");
+    assert_eq!(normalize_cl_kind(Some("work")).unwrap(), "work");
+    assert_eq!(normalize_cl_kind(Some("REVIEW")).unwrap(), "review");
+    let bad_kind = normalize_cl_kind(Some("hotfix")).unwrap_err();
+    assert!(
+        bad_kind.to_string().contains("expected `work` or `review`"),
+        "unexpected error: {bad_kind}"
+    );
+
+    // claim_cl_core_with_kind persists explicit `review` kind and rejects invalid kind
+    let store = Store::open_in_memory().unwrap();
+    let ws = make_ws("ws-peer", "peer-1", "/tmp/peer-1", "dev_peer_1", "worker");
+    store.upsert_workspace(&ws).unwrap();
+
+    let runner = MockP4Runner::default()
+        .with_response("change -i", "Change 601 created.\n")
+        .with_response("changes -s pending", "");
+
+    let err = claim_cl_core_with_kind(
+        &store,
+        &runner,
+        &ws,
+        "bad-task",
+        Some("Invalid kind test"),
+        Some("sess-1"),
+        Some("codex"),
+        false,
+        Some("staging"),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("invalid --kind"));
+
+    let claimed = claim_cl_core_with_kind(
+        &store,
+        &runner,
+        &ws,
+        "rev-weapon",
+        Some("Inspect weapon refactor"),
+        Some("sess-1"),
+        Some("codex"),
+        false,
+        Some("review"),
+    )
+    .unwrap();
+    assert_eq!(claimed.cl_number, 601);
+    assert_eq!(claimed.kind, "review");
+
+    let cls = store.list_changelists(Some("ws-peer")).unwrap();
+    assert_eq!(cls.len(), 1);
+    assert_eq!(cls[0].cl_number, 601);
+    assert_eq!(cls[0].kind, "review");
+
+    // normalize_workspace_role accepts worker | reviewer | integration; rejects unknown values
+    assert_eq!(normalize_workspace_role("worker").unwrap(), "worker");
+    assert_eq!(normalize_workspace_role(" Reviewer ").unwrap(), "reviewer");
+    assert_eq!(normalize_workspace_role("INTEGRATION").unwrap(), "integration");
+    let bad_role = normalize_workspace_role("admin").unwrap_err();
+    assert!(
+        bad_role
+            .to_string()
+            .contains("expected `worker`, `reviewer`, or `integration`"),
+        "unexpected error: {bad_role}"
+    );
+    assert!(normalize_workspace_role("").is_err());
 }
