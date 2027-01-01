@@ -707,7 +707,9 @@ pub fn record_turn_end_with_budget(
                 if let Some(post) = post_by_key.get(&k) {
                     let unchanged = b.existed == post.existed
                         && ((!post.is_binary && b.baseline_sha == post.blob_sha)
-                            || (post.is_binary && post.mtime_ms < turn.started_at_ms));
+                            || (b.baseline_sha.is_none()
+                                && post.is_binary
+                                && post.mtime_ms < turn.started_at_ms));
                     if unchanged {
                         unchanged_paths.push(b.rel_path.clone());
                     }
@@ -830,6 +832,7 @@ pub fn record_hook_edit(
                 && prev.is_binary == is_binary
                 && prev.blob_sha == blob_sha
                 && prev.byte_len == byte_len
+                && (!is_binary || prev.mtime_ms == mtime_ms)
             {
                 return Ok(Some(prev));
             }
@@ -842,6 +845,7 @@ pub fn record_hook_edit(
                 && prev.is_binary == is_binary
                 && prev.blob_sha == blob_sha
                 && prev.byte_len == byte_len
+                && (!is_binary || prev.mtime_ms == mtime_ms)
             {
                 if let Some(ref turn) = active_turn {
                     store.upsert_turn_baselines(
@@ -3342,5 +3346,223 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(dup_post.id, real_post.id);
+    }
+
+    #[test]
+    fn test_record_hook_edit_inplace_same_size_binary_edit_not_deduped() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = make_ws(&dir.path().to_string_lossy());
+        store.upsert_workspace(&ws).unwrap();
+
+        let bin_file = dir.path().join("Content/Hero.uasset");
+        fs::create_dir_all(bin_file.parent().unwrap()).unwrap();
+        fs::write(&bin_file, b"\x00\x01\x02\x03\x04\x05\x06\x07").unwrap();
+        let t1 = SystemTime::now() - Duration::from_secs(30);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&bin_file)
+            .unwrap()
+            .set_modified(t1)
+            .unwrap();
+
+        let ignores = default_ignore_patterns();
+        record_turn_start(&store, &ws, &ignores, "t-bin", "claude", 1, 100_000).unwrap();
+
+        let pre = record_hook_edit(&store, &ws, &ignores, &bin_file, "pre", Some("t-bin"), 101_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pre.source, "hook_pre");
+        assert!(pre.is_binary);
+        assert_eq!(pre.byte_len, 8);
+
+        // Overwrite in place with identical byte_len (8 bytes) and newer mtime
+        fs::write(&bin_file, b"\x00\xFF\xFE\xFD\xFC\xFB\xFA\x07").unwrap();
+        let t2 = t1 + Duration::from_secs(10);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&bin_file)
+            .unwrap()
+            .set_modified(t2)
+            .unwrap();
+
+        let post =
+            record_hook_edit(&store, &ws, &ignores, &bin_file, "post", Some("t-bin"), 102_000)
+                .unwrap()
+                .unwrap();
+        assert_eq!(post.source, "hook_post");
+        assert!(post.is_binary);
+        assert_eq!(post.byte_len, pre.byte_len);
+        assert_ne!(
+            post.id, pre.id,
+            "same-size in-place binary edit with newer mtime must NOT be deduplicated"
+        );
+        assert!(post.mtime_ms > pre.mtime_ms);
+
+        // Repeated identical post with same mtime DOES deduplicate
+        let post_dup =
+            record_hook_edit(&store, &ws, &ignores, &bin_file, "post", Some("t-bin"), 103_000)
+                .unwrap()
+                .unwrap();
+        assert_eq!(post_dup.id, post.id);
+
+        // Another same-size binary edit before next hook_pre also records a fresh hook_pre revision
+        let pre_initial =
+            record_hook_edit(&store, &ws, &ignores, &bin_file, "pre", Some("t-bin"), 104_000)
+                .unwrap()
+                .unwrap();
+        assert_eq!(pre_initial.source, "hook_pre");
+        assert_ne!(pre_initial.id, post.id);
+
+        fs::write(&bin_file, b"\x00\xAA\xBB\xCC\xDD\xEE\xFF\x07").unwrap();
+        let t3 = t2 + Duration::from_secs(10);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&bin_file)
+            .unwrap()
+            .set_modified(t3)
+            .unwrap();
+        let pre_after_edit =
+            record_hook_edit(&store, &ws, &ignores, &bin_file, "pre", Some("t-bin"), 105_000)
+                .unwrap()
+                .unwrap();
+        assert_eq!(pre_after_edit.source, "hook_pre");
+        assert_ne!(
+            pre_after_edit.id, pre_initial.id,
+            "hook_pre after same-size binary edit with newer mtime must NOT be deduplicated"
+        );
+    }
+
+    #[test]
+    fn test_post_turn_baseline_compaction_edge_cases() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = make_ws(&dir.path().to_string_lossy());
+        store.upsert_workspace(&ws).unwrap();
+
+        let deleted_path = dir.path().join("Source/Deleted.cpp");
+        let reverted_path = dir.path().join("Source/Reverted.cpp");
+        let text_to_bin_path = dir.path().join("Source/TextToBin.dat");
+        let untouched_bin_path = dir.path().join("Content/Untouched.bin");
+        fs::create_dir_all(deleted_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(untouched_bin_path.parent().unwrap()).unwrap();
+
+        fs::write(&deleted_path, "int gone = 1;\n").unwrap();
+        fs::write(&reverted_path, "int orig = 1;\n").unwrap();
+        fs::write(&text_to_bin_path, "plain text before replacement\n").unwrap();
+        fs::write(&untouched_bin_path, b"\x00\x01\x02BIN_UNTOUCHED").unwrap();
+
+        // Set older mtime (60s before turn start) on Untouched.bin so it is cleanly < turn.started_at_ms
+        let now_sys = SystemTime::now();
+        let older_sys = now_sys - Duration::from_secs(60);
+        let turn_start_ms = now_sys
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&untouched_bin_path)
+            .unwrap()
+            .set_modified(older_sys)
+            .unwrap();
+
+        store
+            .replace_opened_files_for_client(
+                &ws.p4client,
+                &[
+                    make_opened(&ws, "Source/Deleted.cpp", "edit", "text", Some(1)),
+                    make_opened(&ws, "Source/Reverted.cpp", "edit", "text", Some(1)),
+                    make_opened(&ws, "Source/TextToBin.dat", "edit", "text", Some(1)),
+                    make_opened(&ws, "Content/Untouched.bin", "edit", "binary", Some(1)),
+                ],
+            )
+            .unwrap();
+
+        let ignores = default_ignore_patterns();
+        let (turn, _) =
+            record_turn_start(&store, &ws, &ignores, "t-edge", "claude", 1, turn_start_ms).unwrap();
+        assert_eq!(store.list_turn_baselines(turn.id).unwrap().len(), 4);
+
+        // 1. Delete Deleted.cpp
+        fs::remove_file(&deleted_path).unwrap();
+
+        // 2. Edit and revert Reverted.cpp back to original content
+        fs::write(&reverted_path, "int temp = 2;\n").unwrap();
+        fs::write(&reverted_path, "int orig = 1;\n").unwrap();
+
+        // 3. Replace text file TextToBin.dat with binary bytes AND set its mtime OLDER than turn_start_ms
+        fs::write(&text_to_bin_path, b"\x00\x01\x02BINARY_REPLACEMENT").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&text_to_bin_path)
+            .unwrap()
+            .set_modified(older_sys)
+            .unwrap();
+
+        // 4. Leave Content/Untouched.bin completely untouched (mtime < turn_start_ms)
+
+        record_turn_end(
+            &store,
+            &ws,
+            &ignores,
+            "t-edge",
+            "claude",
+            1,
+            "done",
+            turn_start_ms + 5_000,
+        )
+        .unwrap();
+
+        let kept = store.list_turn_baselines(turn.id).unwrap();
+        let kept_paths: Vec<&str> = kept.iter().map(|b| b.rel_path.as_str()).collect();
+        assert_eq!(
+            kept_paths.len(),
+            2,
+            "expected only Deleted.cpp and TextToBin.dat baselines kept, got: {:?}",
+            kept_paths
+        );
+        assert!(
+            kept_paths.contains(&"Source/Deleted.cpp"),
+            "deleted file baseline must be kept"
+        );
+        assert!(
+            kept_paths.contains(&"Source/TextToBin.dat"),
+            "text->binary replacement with older mtime must keep its text baseline"
+        );
+        assert!(
+            !kept_paths.contains(&"Source/Reverted.cpp"),
+            "reverted file baseline should be compacted"
+        );
+        assert!(
+            !kept_paths.contains(&"Content/Untouched.bin"),
+            "untouched binary file baseline should be compacted"
+        );
+        // Verify TextToBin.dat still holds its original text baseline_sha
+        let ttb = kept
+            .iter()
+            .find(|b| b.rel_path == "Source/TextToBin.dat")
+            .unwrap();
+        assert!(ttb.baseline_sha.is_some());
+
+        let report = build_recent_report_at(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t-edge"),
+            "last-turn",
+            None,
+            168,
+            turn_start_ms + 10_000,
+        )
+        .unwrap();
+        let report_paths: Vec<&str> = report.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert!(report_paths.contains(&"Source/Deleted.cpp"));
+        assert!(report_paths.contains(&"Source/TextToBin.dat"));
+        assert!(!report_paths.contains(&"Source/Reverted.cpp"));
+        assert!(!report_paths.contains(&"Content/Untouched.bin"));
     }
 }

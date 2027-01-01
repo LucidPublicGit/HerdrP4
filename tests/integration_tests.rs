@@ -3643,3 +3643,107 @@ fn test_storage_lifecycle_end_to_end_compaction_dedup_budget_and_maintenance() {
         .unwrap();
     assert!(updated_meta > monday_ms);
 }
+
+#[test]
+fn test_abandoned_working_turn_with_edits_preserved_in_historical_recent_report() {
+    use p4_herdr_sidecar::recent::{
+        build_recent_report_at, compute_recent_file_diff, record_hook_edit, record_turn_end,
+        record_turn_start,
+    };
+
+    let dir = tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let ws = make_ws(
+        "ws-abandoned",
+        "agent-abandoned",
+        &dir.path().to_string_lossy(),
+        "dev_game_abandoned",
+        "worker",
+    );
+    store.upsert_workspace(&ws).unwrap();
+
+    let scratch = dir.path().join("Notes/CrashWork.md");
+    fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+    fs::write(&scratch, "# Plan\nstep 1\n").unwrap();
+
+    let hour_ms: i64 = 3_600_000;
+    let t_start: i64 = 100 * hour_ms;
+    let t_pre = t_start + 60_000;
+    let t_post = t_start + 120_000;
+
+    // Agent starts turn, edits an unopened file via pre/post hooks, then crashes (no record_turn_end)
+    let (crashed_turn, _) =
+        record_turn_start(&store, &ws, &[], "term-crash", "claude", 1, t_start).unwrap();
+    record_hook_edit(&store, &ws, &[], &scratch, "pre", Some("term-crash"), t_pre).unwrap();
+    fs::write(&scratch, "# Plan\nstep 1\nstep 2 before crash\n").unwrap();
+    record_hook_edit(
+        &store,
+        &ws,
+        &[],
+        &scratch,
+        "post",
+        Some("term-crash"),
+        t_post,
+    )
+    .unwrap();
+
+    // 30 hours later, prune auto-closes the crashed turn preserving ended_at_ms = t_post
+    let now_ms = t_start + 30 * hour_ms;
+    let stats1 = store
+        .prune_recent_history_with_budget(168, 50, 32 * 1024 * 1024, now_ms)
+        .unwrap();
+    assert_eq!(stats1.abandoned_turns_closed, 1);
+
+    // Run 4 newer zero-edit turns on the same terminal, then prune again >1h later to prove
+    // Step 3 zero-edit compaction does NOT delete crashed_turn.
+    for i in 2..=5i64 {
+        let ts = now_ms + i * 60_000;
+        record_turn_start(&store, &ws, &[], "term-crash", "claude", i, ts).unwrap();
+        record_turn_end(&store, &ws, &[], "term-crash", "claude", i, "done", ts + 5_000).unwrap();
+    }
+    let prune_after_ms = now_ms + 2 * hour_ms;
+    let stats2 = store
+        .prune_recent_history_with_budget(168, 50, 32 * 1024 * 1024, prune_after_ms)
+        .unwrap();
+    assert_eq!(stats2.zero_edit_turns_deleted, 1);
+
+    // Crashed turn is auto-closed with ended_at_ms = t_post (NOT collapsed to t_start) and survives compaction
+    let closed = store
+        .get_turn_by_id(crashed_turn.id)
+        .unwrap()
+        .expect("crashed working turn with edits must survive prune");
+    assert_eq!(closed.status, "abandoned");
+    assert_eq!(closed.end_state.as_deref(), Some("abandoned"));
+    assert_eq!(closed.ended_at_ms, Some(t_post));
+
+    // Historical recent report for the abandoned turn still surfaces its edited file and exact diff!
+    let report = build_recent_report_at(
+        &store,
+        &MockP4Runner::default(),
+        Some(&ws),
+        Some("term-crash"),
+        "last-turn",
+        Some(crashed_turn.id),
+        168,
+        prune_after_ms + 10_000,
+    )
+    .unwrap();
+    assert_eq!(report.turn.as_ref().unwrap().id, crashed_turn.id);
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(report.files[0].rel_path, "Notes/CrashWork.md");
+    assert_eq!(report.files[0].added, 1);
+    assert_eq!(report.files[0].deleted, 0);
+
+    let diff_res = compute_recent_file_diff(
+        &store,
+        &MockP4Runner::default(),
+        &ws,
+        None,
+        Some("Notes/CrashWork.md"),
+        Some(crashed_turn.id),
+        None,
+        1500,
+    )
+    .unwrap();
+    assert!(diff_res.lines.iter().any(|l| l == "+step 2 before crash"));
+}

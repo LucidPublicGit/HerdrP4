@@ -16,6 +16,7 @@ pub const MAX_REVISIONS_PER_FILE: usize = 30;
 pub const MAX_DEPOT_REV_BLOBS: usize = 500;
 
 const ABANDONED_TURN_AGE_MS: i64 = 24 * 3_600_000;
+const PRUNE_CLOCK_SKEW_TOLERANCE_MS: i64 = 24 * 3_600_000;
 const ZERO_EDIT_TURN_MIN_AGE_MS: i64 = 3_600_000;
 const ZERO_EDIT_TURNS_KEEP_PER_TERM: i64 = 3;
 const STALE_OPS_RETENTION_MS: i64 = 30 * 86_400_000;
@@ -321,6 +322,20 @@ impl Store {
                     "ALTER TABLE changelists ADD COLUMN kind TEXT NOT NULL DEFAULT ''",
                     [],
                 )?;
+            }
+            // Pre-v3 databases (both version == 0 pre-versioned DBs and version == 2 DBs)
+            // were created with auto_vacuum = NONE (0). Setting PRAGMA auto_vacuum = INCREMENTAL
+            // only takes effect after VACUUM (run outside any transaction). Brand-new DBs
+            // already have auto_vacuum == 2 from INIT_SQL and skip VACUUM.
+            // Stamp PRAGMA user_version AFTER VACUUM succeeds so any transient SQLITE_BUSY
+            // during VACUUM remains cleanly retryable on the next Store::open().
+            let auto_vac: i64 = self
+                .conn
+                .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+                .unwrap_or(0);
+            if auto_vac != 2 {
+                self.conn
+                    .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
             }
             self.conn
                 .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
@@ -1746,291 +1761,17 @@ impl Store {
         max_storage_bytes: i64,
         now_ms: i64,
     ) -> Result<PruneStats> {
-        let retention_ms = retention_hours
-            .min((i64::MAX / 3_600_000) as u64) as i64
-            * 3_600_000;
-        let cutoff_ms = now_ms.saturating_sub(retention_ms);
-        let abandoned_cutoff_ms = now_ms.saturating_sub(ABANDONED_TURN_AGE_MS);
-        let zero_edit_cutoff_ms = now_ms.saturating_sub(ZERO_EDIT_TURN_MIN_AGE_MS);
-
-        let mut stats = PruneStats::default();
         let tx = self.begin_immediate()?;
-
-        // 1. Auto-close abandoned `working` turns older than 24h
-        stats.abandoned_turns_closed = tx.execute(
-            "UPDATE agent_turns
-             SET status = 'abandoned',
-                 end_state = 'abandoned',
-                 ended_at_ms = started_at_ms
-             WHERE status = 'working'
-               AND started_at_ms < ?1",
-            params![abandoned_cutoff_ms],
+        let stats = prune_recent_history_in_tx(
+            &tx,
+            retention_hours,
+            max_turns_per_ws,
+            max_storage_bytes,
+            now_ms,
         )?;
-
-        // 2. Age TTL prune (never deleting live working/blocked turns)
-        stats.turns_deleted += tx.execute(
-            "DELETE FROM agent_turns
-             WHERE status NOT IN ('working', 'blocked')
-               AND COALESCE(ended_at_ms, started_at_ms) < ?1",
-            params![cutoff_ms],
-        )?;
-        stats.revisions_deleted += tx.execute(
-            "DELETE FROM file_revisions WHERE observed_at_ms < ?1",
-            params![cutoff_ms],
-        )?;
-        stats.depot_blobs_deleted += tx.execute(
-            "DELETE FROM depot_rev_blobs WHERE fetched_at_ms < ?1",
-            params![cutoff_ms],
-        )?;
-
-        // 3. Zero-edit turn compaction (>1h old, 0 baselines, 0 in-turn revisions, keep 3 newest per (ws, terminal))
-        stats.zero_edit_turns_deleted += tx.execute(
-            "DELETE FROM agent_turns
-             WHERE id IN (
-                 SELECT id FROM (
-                     SELECT t.id,
-                            COALESCE(t.ended_at_ms, t.started_at_ms) AS end_ts,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY COALESCE(t.workspace_id, ''), t.terminal_id
-                                ORDER BY t.started_at_ms DESC, t.id DESC
-                            ) AS rn
-                     FROM agent_turns t
-                     WHERE t.status NOT IN ('working', 'blocked')
-                       AND NOT EXISTS (
-                           SELECT 1 FROM turn_file_baselines tb WHERE tb.turn_id = t.id
-                       )
-                       AND NOT EXISTS (
-                           SELECT 1 FROM file_revisions fr
-                           WHERE fr.workspace_id = t.workspace_id
-                             AND fr.observed_at_ms BETWEEN t.started_at_ms AND COALESCE(t.ended_at_ms, t.started_at_ms)
-                       )
-                 )
-                 WHERE rn > ?1 AND end_ts < ?2
-             )",
-            params![ZERO_EDIT_TURNS_KEEP_PER_TERM, zero_edit_cutoff_ms],
-        )?;
-
-        // 4. Per-workspace turn cap (never deleting live working/blocked turns)
-        stats.turns_deleted += tx.execute(
-            "DELETE FROM agent_turns
-             WHERE id IN (
-                 SELECT id FROM (
-                     SELECT id,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY workspace_id
-                                ORDER BY started_at_ms DESC, id DESC
-                            ) AS rn
-                     FROM agent_turns
-                     WHERE status NOT IN ('working', 'blocked')
-                 )
-                 WHERE rn > ?1
-             )",
-            params![max_turns_per_ws as i64],
-        )?;
-
-        // 5. Per-file revision cap (keep latest + top 30, evicting noisy poll/tick revisions first)
-        stats.revisions_deleted += tx.execute(
-            "DELETE FROM file_revisions
-             WHERE id IN (
-                 SELECT id FROM (
-                     SELECT id,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY workspace_id, rel_path
-                                ORDER BY
-                                    CASE WHEN is_latest = 1 THEN 0 ELSE 1 END ASC,
-                                    CASE WHEN source IN ('tree_poll', 'checkpoint_tick', 'poll') THEN 1 ELSE 0 END ASC,
-                                    observed_at_ms DESC,
-                                    id DESC
-                            ) AS keep_rn
-                     FROM (
-                         SELECT id, workspace_id, rel_path, source, observed_at_ms,
-                                CASE WHEN ROW_NUMBER() OVER (
-                                    PARTITION BY workspace_id, rel_path
-                                    ORDER BY observed_at_ms DESC, id DESC
-                                ) = 1 THEN 1 ELSE 0 END AS is_latest
-                         FROM file_revisions
-                     )
-                 )
-                 WHERE keep_rn > ?1
-             )",
-            params![MAX_REVISIONS_PER_FILE as i64],
-        )?;
-
-        // 6. depot_rev_blobs LRU cap (keep 500 most recently fetched)
-        stats.depot_blobs_deleted += tx.execute(
-            "DELETE FROM depot_rev_blobs
-             WHERE rowid IN (
-                 SELECT rowid FROM (
-                     SELECT rowid,
-                            ROW_NUMBER() OVER (
-                                ORDER BY fetched_at_ms DESC, rowid DESC
-                            ) AS rn
-                     FROM depot_rev_blobs
-                 )
-                 WHERE rn > ?1
-             )",
-            params![MAX_DEPOT_REV_BLOBS as i64],
-        )?;
-
-        // 7. Stale non-recent operational table bounds (30 days; never touch active overlaps,
-        // pending/approved approvals, workspaces, changelists, or hash-chained audit_events)
-        if let Some(ops_cutoff_dt) =
-            DateTime::<Utc>::from_timestamp_millis(now_ms.saturating_sub(STALE_OPS_RETENTION_MS))
-        {
-            let ops_cutoff = ops_cutoff_dt.to_rfc3339();
-            stats.stale_overlaps_deleted += tx.execute(
-                "DELETE FROM overlap_events
-                 WHERE resolved_at IS NOT NULL AND resolved_at < ?1",
-                params![ops_cutoff],
-            )?;
-            stats.stale_approvals_deleted += tx.execute(
-                "DELETE FROM policy_approvals
-                 WHERE status IN ('consumed', 'denied')
-                   AND COALESCE(decided_at, created_at) < ?1",
-                params![ops_cutoff],
-            )?;
-        }
-
-        // 8. GC unreferenced content_blobs
-        stats.blobs_deleted += gc_unreferenced_blobs_tx(&tx)?;
-
-        // 9. Hard storage budget enforcement
-        if max_storage_bytes > 0 {
-            // Stage A: evict oldest 50% of depot_rev_blobs + GC until empty or under budget
-            while blob_bytes_tx(&tx)? > max_storage_bytes {
-                let depot_count: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM depot_rev_blobs",
-                    [],
-                    |r| r.get(0),
-                )?;
-                if depot_count <= 0 {
-                    break;
-                }
-                let to_delete = ((depot_count + 1) / 2).max(1);
-                let deleted = tx.execute(
-                    "DELETE FROM depot_rev_blobs
-                     WHERE rowid IN (
-                         SELECT rowid FROM depot_rev_blobs
-                         ORDER BY fetched_at_ms ASC, rowid ASC
-                         LIMIT ?1
-                     )",
-                    params![to_delete],
-                )?;
-                if deleted == 0 {
-                    break;
-                }
-                stats.depot_blobs_deleted += deleted;
-                stats.blobs_deleted += gc_unreferenced_blobs_tx(&tx)?;
-            }
-
-            // Stage B: evict oldest file_revisions (always preserving single latest per
-            // (workspace_id, rel_path) AND any revision belonging to newest/live turn per workspace)
-            while blob_bytes_tx(&tx)? > max_storage_bytes {
-                let evictable_ids: Vec<i64> = {
-                    let mut stmt = tx.prepare(
-                        "SELECT fr.id
-                         FROM (
-                             SELECT id, workspace_id, rel_path, observed_at_ms,
-                                    ROW_NUMBER() OVER (
-                                        PARTITION BY workspace_id, rel_path
-                                        ORDER BY observed_at_ms DESC, id DESC
-                                    ) AS latest_rn
-                             FROM file_revisions
-                         ) fr
-                         WHERE fr.latest_rn > 1
-                           AND NOT EXISTS (
-                               SELECT 1
-                               FROM (
-                                   SELECT id, workspace_id, started_at_ms, ended_at_ms, status,
-                                          ROW_NUMBER() OVER (
-                                              PARTITION BY workspace_id
-                                              ORDER BY started_at_ms DESC, id DESC
-                                          ) AS ws_rn
-                                   FROM agent_turns
-                                   WHERE workspace_id IS NOT NULL
-                               ) pt
-                               WHERE pt.workspace_id = fr.workspace_id
-                                 AND (pt.ws_rn = 1 OR pt.status IN ('working', 'blocked'))
-                                 AND fr.observed_at_ms >= pt.started_at_ms
-                                 AND (pt.ended_at_ms IS NULL OR fr.observed_at_ms <= pt.ended_at_ms)
-                           )
-                         ORDER BY fr.observed_at_ms ASC, fr.id ASC",
-                    )?;
-                    let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-                    let mut ids = Vec::new();
-                    for row in rows {
-                        ids.push(row?);
-                    }
-                    ids
-                };
-                if evictable_ids.is_empty() {
-                    break;
-                }
-                let batch_len = ((evictable_ids.len() + 1) / 2).max(1);
-                let mut deleted = 0usize;
-                for id in evictable_ids.into_iter().take(batch_len) {
-                    deleted += tx.execute("DELETE FROM file_revisions WHERE id = ?1", params![id])?;
-                }
-                if deleted == 0 {
-                    break;
-                }
-                stats.revisions_deleted += deleted;
-                stats.blobs_deleted += gc_unreferenced_blobs_tx(&tx)?;
-            }
-
-            // Stage C: evict oldest completed agent_turns (never working/blocked, always preserving
-            // at least the 1 most recent completed turn per workspace_id) + GC
-            while blob_bytes_tx(&tx)? > max_storage_bytes {
-                let oldest_evictable_turn: Option<i64> = tx
-                    .query_row(
-                        "SELECT id FROM (
-                             SELECT id, started_at_ms,
-                                    ROW_NUMBER() OVER (
-                                        PARTITION BY workspace_id
-                                        ORDER BY started_at_ms DESC, id DESC
-                                    ) AS rn
-                             FROM agent_turns
-                             WHERE status NOT IN ('working', 'blocked')
-                         )
-                         WHERE rn > 1
-                         ORDER BY started_at_ms ASC, id ASC
-                         LIMIT 1",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let Some(turn_id) = oldest_evictable_turn else {
-                    break;
-                };
-                let deleted = tx.execute(
-                    "DELETE FROM agent_turns WHERE id = ?1",
-                    params![turn_id],
-                )?;
-                if deleted == 0 {
-                    break;
-                }
-                stats.turns_deleted += deleted;
-                stats.blobs_deleted += gc_unreferenced_blobs_tx(&tx)?;
-            }
-        }
-
-        stats.remaining_blob_bytes = blob_bytes_tx(&tx)?;
         tx.commit()?;
 
-        // 10. Bounded page reclamation (outside BEGIN IMMEDIATE tx)
-        if stats.blobs_deleted > 0 {
-            let _ = self
-                .conn
-                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
-            let freelist: i64 = self
-                .conn
-                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
-                .unwrap_or(0);
-            if freelist >= 512 {
-                let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(256);");
-            }
-        }
-
+        self.reclaim_pages_after_prune(stats.blobs_deleted);
         Ok(stats)
     }
 
@@ -2041,23 +1782,363 @@ impl Store {
         max_storage_mb: u64,
         now_ms: i64,
     ) -> Result<Option<PruneStats>> {
-        if let Some(last_str) = self.get_meta("last_prune_ms")? {
-            if let Ok(last_ms) = last_str.parse::<i64>() {
-                if now_ms >= last_ms && now_ms.saturating_sub(last_ms) < PRUNE_INTERVAL_MS {
-                    return Ok(None);
+        let is_throttled = |last_str: Option<String>| -> bool {
+            if let Some(s) = last_str {
+                if let Ok(last_ms) = s.parse::<i64>() {
+                    let within_interval =
+                        now_ms >= last_ms && now_ms.saturating_sub(last_ms) < PRUNE_INTERVAL_MS;
+                    let minor_clock_skew = now_ms < last_ms
+                        && last_ms.saturating_sub(now_ms) < PRUNE_CLOCK_SKEW_TOLERANCE_MS;
+                    return within_interval || minor_clock_skew;
                 }
             }
+            false
+        };
+
+        // Unlocked fast-path pre-check to avoid taking a reserved write lock on throttled hot calls.
+        if is_throttled(self.get_meta("last_prune_ms")?) {
+            return Ok(None);
         }
-        self.set_meta("last_prune_ms", &now_ms.to_string())?;
+
+        let tx = self.begin_immediate()?;
+        let last_str: Option<String> = tx
+            .query_row(
+                "SELECT value FROM maintenance_meta WHERE key = 'last_prune_ms'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        if is_throttled(last_str) {
+            tx.commit()?;
+            return Ok(None);
+        }
+
         let max_storage_bytes = (max_storage_mb.max(1) as i64).saturating_mul(1024 * 1024);
-        let stats = self.prune_recent_history_with_budget(
+        let stats = prune_recent_history_in_tx(
+            &tx,
             retention_hours,
             max_turns_per_ws,
             max_storage_bytes,
             now_ms,
         )?;
+        tx.execute(
+            "INSERT INTO maintenance_meta (key, value) VALUES ('last_prune_ms', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now_ms.to_string()],
+        )?;
+        tx.commit()?;
+
+        self.reclaim_pages_after_prune(stats.blobs_deleted);
         Ok(Some(stats))
     }
+
+    fn reclaim_pages_after_prune(&self, blobs_deleted: usize) {
+        // 10. Bounded page reclamation (outside BEGIN IMMEDIATE tx).
+        // Run incremental_vacuum before wal_checkpoint so one passive checkpoint
+        // covers both prune deletions and pages moved by incremental_vacuum.
+        let freelist: i64 = self
+            .conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        let vacuumed = freelist >= 512;
+        if vacuumed {
+            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(256);");
+        }
+        if blobs_deleted > 0 || vacuumed {
+            let _ = self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+        }
+    }
+}
+
+fn prune_recent_history_in_tx(
+    tx: &Transaction<'_>,
+    retention_hours: u64,
+    max_turns_per_ws: usize,
+    max_storage_bytes: i64,
+    now_ms: i64,
+) -> Result<PruneStats> {
+    let retention_ms = retention_hours
+        .min((i64::MAX / 3_600_000) as u64) as i64
+        * 3_600_000;
+    let cutoff_ms = now_ms.saturating_sub(retention_ms);
+    let abandoned_cutoff_ms = now_ms.saturating_sub(ABANDONED_TURN_AGE_MS);
+    let zero_edit_cutoff_ms = now_ms.saturating_sub(ZERO_EDIT_TURN_MIN_AGE_MS);
+
+    let mut stats = PruneStats::default();
+
+    // 1. Auto-close abandoned `working` and `blocked` turns older than 24h while
+    // preserving existing ended_at_ms on `blocked` turns and in-turn edit timestamps
+    // on crashed `working` turns.
+    stats.abandoned_turns_closed = tx.execute(
+        "UPDATE agent_turns
+         SET status = 'abandoned',
+             end_state = 'abandoned',
+             ended_at_ms = COALESCE(
+                 ended_at_ms,
+                 (SELECT MAX(fr.observed_at_ms)
+                  FROM file_revisions fr
+                  WHERE fr.workspace_id = agent_turns.workspace_id
+                    AND (fr.terminal_id = agent_turns.terminal_id OR fr.terminal_id IS NULL)
+                    AND fr.observed_at_ms >= agent_turns.started_at_ms
+                    AND fr.observed_at_ms <= agent_turns.started_at_ms + ?2),
+                 started_at_ms
+             )
+         WHERE status IN ('working', 'blocked')
+           AND COALESCE(ended_at_ms, started_at_ms) < ?1",
+        params![abandoned_cutoff_ms, ABANDONED_TURN_AGE_MS],
+    )?;
+
+    // 2. Age TTL prune (never deleting live working/blocked turns)
+    stats.turns_deleted += tx.execute(
+        "DELETE FROM agent_turns
+         WHERE status NOT IN ('working', 'blocked')
+           AND COALESCE(ended_at_ms, started_at_ms) < ?1",
+        params![cutoff_ms],
+    )?;
+    stats.revisions_deleted += tx.execute(
+        "DELETE FROM file_revisions WHERE observed_at_ms < ?1",
+        params![cutoff_ms],
+    )?;
+    stats.depot_blobs_deleted += tx.execute(
+        "DELETE FROM depot_rev_blobs WHERE fetched_at_ms < ?1",
+        params![cutoff_ms],
+    )?;
+
+    // 3. Zero-edit turn compaction (>1h old, 0 baselines, 0 in-turn revisions, keep 3 newest per (ws, terminal))
+    stats.zero_edit_turns_deleted += tx.execute(
+        "DELETE FROM agent_turns
+         WHERE id IN (
+             SELECT id FROM (
+                 SELECT t.id,
+                        COALESCE(t.ended_at_ms, t.started_at_ms) AS end_ts,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY COALESCE(t.workspace_id, ''), t.terminal_id
+                            ORDER BY t.started_at_ms DESC, t.id DESC
+                        ) AS rn
+                 FROM agent_turns t
+                 WHERE t.status NOT IN ('working', 'blocked')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM turn_file_baselines tb WHERE tb.turn_id = t.id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM file_revisions fr
+                       WHERE fr.workspace_id = t.workspace_id
+                         AND fr.observed_at_ms BETWEEN t.started_at_ms AND COALESCE(t.ended_at_ms, t.started_at_ms)
+                   )
+             )
+             WHERE rn > ?1 AND end_ts < ?2
+         )",
+        params![ZERO_EDIT_TURNS_KEEP_PER_TERM, zero_edit_cutoff_ms],
+    )?;
+
+    // 4. Per-workspace turn cap (never deleting live working/blocked turns)
+    stats.turns_deleted += tx.execute(
+        "DELETE FROM agent_turns
+         WHERE id IN (
+             SELECT id FROM (
+                 SELECT id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY workspace_id
+                            ORDER BY started_at_ms DESC, id DESC
+                        ) AS rn
+                 FROM agent_turns
+                 WHERE status NOT IN ('working', 'blocked')
+             )
+             WHERE rn > ?1
+         )",
+        params![max_turns_per_ws as i64],
+    )?;
+
+    // 5. Per-file revision cap (keep latest + top 30, evicting noisy poll/tick revisions first)
+    stats.revisions_deleted += tx.execute(
+        "DELETE FROM file_revisions
+         WHERE id IN (
+             SELECT id FROM (
+                 SELECT id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY workspace_id, rel_path
+                            ORDER BY
+                                CASE WHEN is_latest = 1 THEN 0 ELSE 1 END ASC,
+                                CASE WHEN source IN ('tree_poll', 'checkpoint_tick', 'poll') THEN 1 ELSE 0 END ASC,
+                                observed_at_ms DESC,
+                                id DESC
+                        ) AS keep_rn
+                 FROM (
+                     SELECT id, workspace_id, rel_path, source, observed_at_ms,
+                            CASE WHEN ROW_NUMBER() OVER (
+                                PARTITION BY workspace_id, rel_path
+                                ORDER BY observed_at_ms DESC, id DESC
+                            ) = 1 THEN 1 ELSE 0 END AS is_latest
+                     FROM file_revisions
+                 )
+             )
+             WHERE keep_rn > ?1
+         )",
+        params![MAX_REVISIONS_PER_FILE as i64],
+    )?;
+
+    // 6. depot_rev_blobs LRU cap (keep 500 most recently fetched)
+    stats.depot_blobs_deleted += tx.execute(
+        "DELETE FROM depot_rev_blobs
+         WHERE rowid IN (
+             SELECT rowid FROM (
+                 SELECT rowid,
+                        ROW_NUMBER() OVER (
+                            ORDER BY fetched_at_ms DESC, rowid DESC
+                        ) AS rn
+                 FROM depot_rev_blobs
+             )
+             WHERE rn > ?1
+         )",
+        params![MAX_DEPOT_REV_BLOBS as i64],
+    )?;
+
+    // 7. Stale non-recent operational table bounds (30 days; never touch active overlaps,
+    // pending/approved approvals, workspaces, changelists, or hash-chained audit_events)
+    if let Some(ops_cutoff_dt) =
+        DateTime::<Utc>::from_timestamp_millis(now_ms.saturating_sub(STALE_OPS_RETENTION_MS))
+    {
+        let ops_cutoff = ops_cutoff_dt.to_rfc3339();
+        stats.stale_overlaps_deleted += tx.execute(
+            "DELETE FROM overlap_events
+             WHERE resolved_at IS NOT NULL AND resolved_at < ?1",
+            params![ops_cutoff],
+        )?;
+        stats.stale_approvals_deleted += tx.execute(
+            "DELETE FROM policy_approvals
+             WHERE status IN ('consumed', 'denied')
+               AND COALESCE(decided_at, created_at) < ?1",
+            params![ops_cutoff],
+        )?;
+    }
+
+    // 8. GC unreferenced content_blobs
+    stats.blobs_deleted += gc_unreferenced_blobs_tx(tx)?;
+
+    // 9. Hard storage budget enforcement
+    if max_storage_bytes > 0 {
+        // Stage A: evict oldest 50% of depot_rev_blobs + GC until empty or under budget
+        while blob_bytes_tx(tx)? > max_storage_bytes {
+            let depot_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM depot_rev_blobs",
+                [],
+                |r| r.get(0),
+            )?;
+            if depot_count <= 0 {
+                break;
+            }
+            let to_delete = ((depot_count + 1) / 2).max(1);
+            let deleted = tx.execute(
+                "DELETE FROM depot_rev_blobs
+                 WHERE rowid IN (
+                     SELECT rowid FROM depot_rev_blobs
+                     ORDER BY fetched_at_ms ASC, rowid ASC
+                     LIMIT ?1
+                 )",
+                params![to_delete],
+            )?;
+            if deleted == 0 {
+                break;
+            }
+            stats.depot_blobs_deleted += deleted;
+            stats.blobs_deleted += gc_unreferenced_blobs_tx(tx)?;
+        }
+
+        // Stage B: evict oldest file_revisions (always preserving single latest per
+        // (workspace_id, rel_path) AND any revision belonging to newest/live turn per workspace)
+        while blob_bytes_tx(tx)? > max_storage_bytes {
+            let evictable_ids: Vec<i64> = {
+                let mut stmt = tx.prepare(
+                    "SELECT fr.id
+                     FROM (
+                         SELECT id, workspace_id, rel_path, observed_at_ms,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY workspace_id, rel_path
+                                    ORDER BY observed_at_ms DESC, id DESC
+                                ) AS latest_rn
+                         FROM file_revisions
+                     ) fr
+                     WHERE fr.latest_rn > 1
+                       AND NOT EXISTS (
+                           SELECT 1
+                           FROM (
+                               SELECT id, workspace_id, started_at_ms, ended_at_ms, status,
+                                      ROW_NUMBER() OVER (
+                                          PARTITION BY workspace_id
+                                          ORDER BY started_at_ms DESC, id DESC
+                                      ) AS ws_rn
+                               FROM agent_turns
+                               WHERE workspace_id IS NOT NULL
+                           ) pt
+                           WHERE pt.workspace_id = fr.workspace_id
+                             AND (pt.ws_rn = 1 OR pt.status IN ('working', 'blocked'))
+                             AND fr.observed_at_ms >= pt.started_at_ms
+                             AND (pt.ended_at_ms IS NULL OR fr.observed_at_ms <= pt.ended_at_ms)
+                       )
+                     ORDER BY fr.observed_at_ms ASC, fr.id ASC",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    ids.push(row?);
+                }
+                ids
+            };
+            if evictable_ids.is_empty() {
+                break;
+            }
+            let batch_len = ((evictable_ids.len() + 1) / 2).max(1);
+            let mut deleted = 0usize;
+            for id in evictable_ids.into_iter().take(batch_len) {
+                deleted += tx.execute("DELETE FROM file_revisions WHERE id = ?1", params![id])?;
+            }
+            if deleted == 0 {
+                break;
+            }
+            stats.revisions_deleted += deleted;
+            stats.blobs_deleted += gc_unreferenced_blobs_tx(tx)?;
+        }
+
+        // Stage C: evict oldest completed agent_turns (never working/blocked, always preserving
+        // at least the 1 most recent completed turn per workspace_id) + GC
+        while blob_bytes_tx(tx)? > max_storage_bytes {
+            let oldest_evictable_turn: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM (
+                         SELECT id, started_at_ms,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY workspace_id
+                                    ORDER BY started_at_ms DESC, id DESC
+                                ) AS rn
+                         FROM agent_turns
+                         WHERE status NOT IN ('working', 'blocked')
+                     )
+                     WHERE rn > 1
+                     ORDER BY started_at_ms ASC, id ASC
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(turn_id) = oldest_evictable_turn else {
+                break;
+            };
+            let deleted = tx.execute(
+                "DELETE FROM agent_turns WHERE id = ?1",
+                params![turn_id],
+            )?;
+            if deleted == 0 {
+                break;
+            }
+            stats.turns_deleted += deleted;
+            stats.blobs_deleted += gc_unreferenced_blobs_tx(tx)?;
+        }
+    }
+
+    stats.remaining_blob_bytes = blob_bytes_tx(tx)?;
+    Ok(stats)
 }
 
 fn gc_unreferenced_blobs_tx(tx: &Transaction<'_>) -> Result<usize> {
@@ -2301,6 +2382,17 @@ mod tests {
         .unwrap();
         let store = Store { conn };
         store.migrate().unwrap();
+
+        let auto_vac: i64 = store
+            .conn
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        assert_eq!(auto_vac, 2, "version==0 legacy DB must upgrade to INCREMENTAL auto_vacuum");
+        let uv: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, SCHEMA_VERSION);
 
         let ws = sample_ws("ws-1", "client_1", "worker");
         store.upsert_workspace(&ws).unwrap();
@@ -3669,5 +3761,297 @@ mod tests {
         assert!(ids.contains(&"app-old-appr"));
 
         assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_migrate_legacy_v2_auto_vacuum_none_upgrades_to_incremental() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v2_none.db");
+
+        // Create a true legacy v2 DB with PRAGMA auto_vacuum = NONE (0) baked into page 1
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA auto_vacuum = NONE;
+                 PRAGMA journal_mode = WAL;
+                 CREATE TABLE workspaces (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL UNIQUE,
+                     root_path TEXT NOT NULL,
+                     p4client TEXT NOT NULL UNIQUE,
+                     p4port TEXT NOT NULL,
+                     p4user TEXT NOT NULL,
+                     stream_or_depot TEXT NOT NULL DEFAULT '',
+                     role TEXT NOT NULL DEFAULT 'worker',
+                     updated_at TEXT NOT NULL
+                 );
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+            let pre_vac: i64 = conn
+                .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+                .unwrap();
+            assert_eq!(pre_vac, 0, "legacy v2 DB must start with auto_vacuum = NONE (0)");
+        }
+
+        // Open via Store::open -> upgrades to v3 AND converts auto_vacuum to INCREMENTAL (2)
+        let upgraded = Store::open(&db_path).unwrap();
+        let ver: i64 = upgraded
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        let post_vac: i64 = upgraded
+            .conn
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            post_vac, 2,
+            "upgraded v2 -> v3 DB must have auto_vacuum = INCREMENTAL (2)"
+        );
+
+        upgraded.set_meta("last_prune_ms", "999").unwrap();
+        assert_eq!(
+            upgraded.get_meta("last_prune_ms").unwrap().as_deref(),
+            Some("999")
+        );
+    }
+
+    #[test]
+    fn test_prune_abandoned_blocked_turn_autocloses_and_becomes_prunable() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        let hour_ms: i64 = 3_600_000;
+        let day_ms: i64 = 24 * hour_ms;
+        let now_ms: i64 = 20 * day_ms;
+
+        // 1. Blocked turn older than 24h (30h start, 28h blocked) with baseline -> auto-closes preserving ended_at_ms
+        let t_blk_start = now_ms - 30 * hour_ms;
+        let t_blk_end = now_ms - 28 * hour_ms;
+        let (t_old_blk, _) = store
+            .begin_or_continue_turn("term-blk-old", "claude", Some("ws-1"), 1, t_blk_start, 0)
+            .unwrap();
+        store
+            .finish_turn("term-blk-old", "claude", Some("ws-1"), 1, "blocked", t_blk_end)
+            .unwrap();
+        let sha_blk = store.put_content_blob(&vec![b'B'; 2000]).unwrap();
+        store
+            .upsert_turn_baselines(
+                t_old_blk.id,
+                &[TurnFileBaselineRecord {
+                    turn_id: t_old_blk.id,
+                    rel_path: "src/blocked.rs".into(),
+                    depot_path: None,
+                    local_path: "/tmp/ws-1/src/blocked.rs".into(),
+                    baseline_sha: Some(sha_blk.clone()),
+                    existed: true,
+                }],
+            )
+            .unwrap();
+
+        // 2. Ancient blocked turn (8 days ago) -> auto-closes AND gets pruned by 7-day TTL in the same pass
+        let (t_ancient_blk, _) = store
+            .begin_or_continue_turn(
+                "term-blk-ancient",
+                "claude",
+                Some("ws-1"),
+                1,
+                now_ms - 8 * day_ms - hour_ms,
+                0,
+            )
+            .unwrap();
+        store
+            .finish_turn(
+                "term-blk-ancient",
+                "claude",
+                Some("ws-1"),
+                1,
+                "blocked",
+                now_ms - 8 * day_ms,
+            )
+            .unwrap();
+
+        // 3. Recent blocked turn (2h ago) -> stays 'blocked'
+        let (t_fresh_blk, _) = store
+            .begin_or_continue_turn("term-blk-fresh", "claude", Some("ws-1"), 1, now_ms - 3 * hour_ms, 0)
+            .unwrap();
+        store
+            .finish_turn("term-blk-fresh", "claude", Some("ws-1"), 1, "blocked", now_ms - 2 * hour_ms)
+            .unwrap();
+
+        // 4. Newer completed turn so budget eviction can evict t_old_blk once abandoned
+        let t_newest = store
+            .finish_turn("term-done", "claude", Some("ws-1"), 1, "done", now_ms - hour_ms)
+            .unwrap();
+        let sha_newest = store.put_content_blob(&vec![b'N'; 1000]).unwrap();
+        store
+            .upsert_turn_baselines(
+                t_newest.id,
+                &[TurnFileBaselineRecord {
+                    turn_id: t_newest.id,
+                    rel_path: "src/newest.rs".into(),
+                    depot_path: None,
+                    local_path: "/tmp/ws-1/src/newest.rs".into(),
+                    baseline_sha: Some(sha_newest.clone()),
+                    existed: true,
+                }],
+            )
+            .unwrap();
+
+        // First prune with generous budget: closes both old blocked turns, TTL-deletes ancient one
+        let stats = store
+            .prune_recent_history_with_budget(168, 50, 32 * 1024 * 1024, now_ms)
+            .unwrap();
+        assert_eq!(stats.abandoned_turns_closed, 2);
+        assert!(
+            store.get_turn_by_id(t_ancient_blk.id).unwrap().is_none(),
+            "8-day blocked turn should be auto-closed and TTL-pruned"
+        );
+        let closed_blk = store.get_turn_by_id(t_old_blk.id).unwrap().unwrap();
+        assert_eq!(closed_blk.status, "abandoned");
+        assert_eq!(closed_blk.end_state.as_deref(), Some("abandoned"));
+        assert_eq!(
+            closed_blk.ended_at_ms,
+            Some(t_blk_end),
+            "auto-closing blocked turn must preserve its original ended_at_ms"
+        );
+        assert_eq!(
+            store.get_turn_by_id(t_fresh_blk.id).unwrap().unwrap().status,
+            "blocked"
+        );
+
+        // Second prune with tight budget (1500 bytes): now-abandoned t_old_blk is eligible for Stage C eviction
+        let stats_budget = store
+            .prune_recent_history_with_budget(168, 50, 1_500, now_ms)
+            .unwrap();
+        assert!(stats_budget.remaining_blob_bytes <= 1_500);
+        assert!(
+            store.get_turn_by_id(t_old_blk.id).unwrap().is_none(),
+            "abandoned blocked turn should be evicted under tight storage budget"
+        );
+        assert!(store.get_content_blob(&sha_blk).unwrap().is_none());
+        assert!(store.get_turn_by_id(t_newest.id).unwrap().is_some());
+        assert!(store.get_turn_by_id(t_fresh_blk.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_prune_abandoned_working_turn_preserves_in_turn_edits_and_survives_zero_edit_compaction() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        let hour_ms: i64 = 3_600_000;
+        let now_ms: i64 = 100 * hour_ms;
+
+        // Crashed working turn (30h ago) with 0 baselines, but a file_revision recorded 10m after start
+        let t_start = now_ms - 30 * hour_ms;
+        let t_edit = t_start + 600_000;
+        let (t_crashed, _) = store
+            .begin_or_continue_turn("term-crash", "claude", Some("ws-1"), 1, t_start, 0)
+            .unwrap();
+        let sha_edit = store.put_content_blob(b"edit before crash").unwrap();
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: "ws-1".into(),
+                depot_path: None,
+                rel_path: "src/work.rs".into(),
+                local_path: "/tmp/ws-1/src/work.rs".into(),
+                blob_sha: Some(sha_edit),
+                existed: true,
+                is_binary: false,
+                mtime_ms: t_edit,
+                byte_len: 17,
+                observed_at_ms: t_edit,
+                terminal_id: Some("term-crash".into()),
+                turn_num: Some(1),
+                source: "hook_post".into(),
+            })
+            .unwrap();
+
+        // First prune at now_ms auto-closes the crashed working turn, preserving ended_at_ms = t_edit
+        let stats1 = store
+            .prune_recent_history_with_budget(168, 50, 32 * 1024 * 1024, now_ms)
+            .unwrap();
+        assert_eq!(stats1.abandoned_turns_closed, 1);
+
+        let closed = store
+            .get_turn_by_id(t_crashed.id)
+            .unwrap()
+            .expect("abandoned working turn with in-turn edits must not be deleted");
+        assert_eq!(closed.status, "abandoned");
+        assert_eq!(closed.end_state.as_deref(), Some("abandoned"));
+        assert_eq!(
+            closed.ended_at_ms,
+            Some(t_edit),
+            "abandoned working turn ended_at_ms must span its in-turn edits"
+        );
+
+        // Now add 4 newer zero-edit completed turns on the same (ws, terminal) and prune again >1h later.
+        // Step 3 zero-edit compaction would delete t_crashed (0 baselines, rn = 5 > 3) if ended_at_ms
+        // had been collapsed to t_start (missing the t_edit revision).
+        for i in 2..=5i64 {
+            let ts = now_ms + i * 60_000;
+            store
+                .finish_turn("term-crash", "claude", Some("ws-1"), i, "done", ts)
+                .unwrap();
+        }
+        let stats2 = store
+            .prune_recent_history_with_budget(168, 50, 32 * 1024 * 1024, now_ms + 2 * hour_ms)
+            .unwrap();
+        // Only the oldest of the 4 zero-edit turns (i=2) is compacted; t_crashed survives!
+        assert_eq!(stats2.zero_edit_turns_deleted, 1);
+        assert!(
+            store.get_turn_by_id(t_crashed.id).unwrap().is_some(),
+            "abandoned working turn with in-turn edits must survive Step 3 zero-edit compaction"
+        );
+    }
+
+    #[test]
+    fn test_maybe_prune_clock_skew_does_not_bypass_or_rewind_last_prune_ms() {
+        let store = Store::open_in_memory().unwrap();
+        let t0: i64 = 100_000_000;
+
+        let r1 = store.maybe_prune_recent_history(168, 50, 32, t0).unwrap();
+        assert!(r1.is_some());
+        assert_eq!(
+            store.get_meta("last_prune_ms").unwrap().as_deref(),
+            Some(t0.to_string().as_str())
+        );
+
+        // Out-of-order earlier timestamps (<24h behind last_prune_ms) must NOT bypass throttle or rewind last_prune_ms
+        for skew_ms in [1i64, 5_000, 3_600_000, 23 * 3_600_000] {
+            let earlier = t0 - skew_ms;
+            let r = store
+                .maybe_prune_recent_history(168, 50, 32, earlier)
+                .unwrap();
+            assert!(
+                r.is_none(),
+                "expected throttle on out-of-order timestamp (skew={skew_ms}ms)"
+            );
+            assert_eq!(
+                store.get_meta("last_prune_ms").unwrap().as_deref(),
+                Some(t0.to_string().as_str()),
+                "last_prune_ms must never rewind on earlier timestamp"
+            );
+        }
+
+        // Corrupted far-future last_prune_ms (>24h ahead of now_ms) recovers and resets last_prune_ms
+        let future_corrupt = t0 + 25 * 3_600_000;
+        store
+            .set_meta("last_prune_ms", &future_corrupt.to_string())
+            .unwrap();
+        let recovered = store.maybe_prune_recent_history(168, 50, 32, t0).unwrap();
+        assert!(
+            recovered.is_some(),
+            "corrupted >24h future last_prune_ms should recover"
+        );
+        assert_eq!(
+            store.get_meta("last_prune_ms").unwrap().as_deref(),
+            Some(t0.to_string().as_str())
+        );
     }
 }
