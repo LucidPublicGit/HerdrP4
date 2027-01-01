@@ -1,17 +1,20 @@
 use crate::cli::inspect::{compute_file_diff, derive_rel_path, is_binary_filetype};
 use crate::cli::{AppContext, EXIT_OK};
-use crate::store::effective_cl_kind;
+use crate::recent::{record_turn_end, record_turn_start_with_retention};
+use crate::store::{effective_cl_kind, Store};
 use crate::ui::{
     collect_dashboard_snapshot, dashboard_diff_key, format_prompt_segment,
     render_dashboard_html_interactive_with_review_url, DashboardFileDiff,
 };
-use crate::watcher::run_watch_once;
+use crate::watcher::{run_watch_once, spawn_hc_events_listener, HerdrTurnSignal};
 use anyhow::Result;
 use clap::Args;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 #[derive(Args, Debug)]
@@ -27,6 +30,105 @@ pub struct WatchArgs {
     /// Optional JSON snapshot file path written each cycle (consumed by the Herdr mod)
     #[arg(long)]
     pub snapshot_out: Option<PathBuf>,
+
+    /// Disable background `hc events --json` turn tracking for recent-change snapshots
+    #[arg(long)]
+    pub no_track_turns: bool,
+}
+
+struct TurnListenerGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for TurnListenerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_turn_tracker(ctx: &AppContext) -> TurnListenerGuard {
+    let stop = Arc::new(AtomicBool::new(false));
+    let db_path = ctx.db_path.clone();
+    let ignore_patterns = ctx.config.settings.ignore_patterns.clone();
+    let retention_hours = ctx.config.settings.recent_retention_hours;
+
+    let mut thread_store: Option<Store> = None;
+    let handle = spawn_hc_events_listener(Arc::clone(&stop), move |signal| {
+        if thread_store.is_none() {
+            match Store::open(&db_path) {
+                Ok(s) => thread_store = Some(s),
+                Err(_) => return,
+            }
+        }
+        let Some(store) = thread_store.as_ref() else {
+            return;
+        };
+
+        let find_ws = |cwd: &str| {
+            if cwd.is_empty() {
+                return None;
+            }
+            if let Ok(Some(ws)) = store.find_workspace_for_cwd(cwd) {
+                return Some(ws);
+            }
+            fs::canonicalize(cwd)
+                .ok()
+                .and_then(|c| store.find_workspace_for_cwd(&c.to_string_lossy()).ok().flatten())
+        };
+
+        match signal {
+            HerdrTurnSignal::TurnStarted {
+                terminal_id,
+                agent_name,
+                cwd,
+                raw_turn,
+                timestamp_ms,
+            } => {
+                if let Some(ws) = find_ws(&cwd) {
+                    let _ = record_turn_start_with_retention(
+                        store,
+                        &ws,
+                        &ignore_patterns,
+                        &terminal_id,
+                        &agent_name,
+                        raw_turn,
+                        timestamp_ms,
+                        retention_hours,
+                    );
+                }
+            }
+            HerdrTurnSignal::TurnEnded {
+                terminal_id,
+                agent_name,
+                cwd,
+                raw_turn,
+                end_state,
+                timestamp_ms,
+            } => {
+                if let Some(ws) = find_ws(&cwd) {
+                    let _ = record_turn_end(
+                        store,
+                        &ws,
+                        &ignore_patterns,
+                        &terminal_id,
+                        &agent_name,
+                        raw_turn,
+                        &end_state,
+                        timestamp_ms,
+                    );
+                }
+            }
+        }
+    });
+
+    TurnListenerGuard {
+        stop,
+        handle: Some(handle),
+    }
 }
 
 #[derive(Args, Debug)]
@@ -56,6 +158,15 @@ pub fn cmd_watch(ctx: &AppContext, args: WatchArgs) -> Result<i32> {
         .interval
         .unwrap_or(ctx.config.settings.poll_interval_secs)
         .max(5);
+
+    let _turn_listener = if !args.once
+        && !args.no_track_turns
+        && ctx.config.settings.effective_recent_tracking_enabled()
+    {
+        Some(spawn_turn_tracker(ctx))
+    } else {
+        None
+    };
 
     loop {
         let summary = run_watch_once(&ctx.store, ctx.runner())?;

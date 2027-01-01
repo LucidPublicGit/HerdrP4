@@ -111,3 +111,68 @@ CREATE TABLE IF NOT EXISTS audit_events (
     prev_hash TEXT NOT NULL,
     event_hash TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS content_blobs (
+    sha256 TEXT PRIMARY KEY,
+    content BLOB NOT NULL,
+    byte_len INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS depot_rev_blobs (
+    depot_path TEXT NOT NULL,
+    have_rev INTEGER NOT NULL,
+    blob_sha TEXT REFERENCES content_blobs(sha256),
+    is_binary INTEGER NOT NULL DEFAULT 0,
+    byte_len INTEGER NOT NULL DEFAULT 0,
+    fetched_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (depot_path, have_rev)
+);
+
+CREATE TABLE IF NOT EXISTS file_revisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    depot_path TEXT,
+    rel_path TEXT NOT NULL,
+    local_path TEXT NOT NULL,
+    blob_sha TEXT REFERENCES content_blobs(sha256),
+    existed INTEGER NOT NULL DEFAULT 1,
+    is_binary INTEGER NOT NULL DEFAULT 0,
+    mtime_ms INTEGER NOT NULL,
+    byte_len INTEGER NOT NULL,
+    observed_at_ms INTEGER NOT NULL,
+    terminal_id TEXT,
+    turn_num INTEGER,
+    source TEXT NOT NULL DEFAULT 'poll'
+);
+
+CREATE INDEX IF NOT EXISTS idx_file_rev_ws_path_time ON file_revisions(workspace_id, rel_path, observed_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_file_rev_term_time ON file_revisions(terminal_id, observed_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_file_rev_ws_time ON file_revisions(workspace_id, observed_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS agent_turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    terminal_id TEXT NOT NULL,
+    agent_name TEXT NOT NULL DEFAULT '',
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+    raw_turn_start INTEGER NOT NULL DEFAULT 0,
+    raw_turn_end INTEGER,
+    logical_turn INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'working',
+    end_state TEXT,
+    started_at_ms INTEGER NOT NULL,
+    ended_at_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_turns_term_time ON agent_turns(terminal_id, started_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_turns_ws_time ON agent_turns(workspace_id, started_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS turn_file_baselines (
+    turn_id INTEGER NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    depot_path TEXT,
+    local_path TEXT NOT NULL,
+    baseline_sha TEXT REFERENCES content_blobs(sha256),
+    existed INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (turn_id, rel_path)
+);

@@ -2064,3 +2064,1398 @@ fn test_cli_claim_cl_kind_and_init_role_validation() {
     );
     assert!(normalize_workspace_role("").is_err());
 }
+
+#[test]
+fn test_recent_multi_turn_cl_isolation_and_turn_stepping() {
+    use p4_herdr_sidecar::cli::inspect::compute_file_diff;
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use p4_herdr_sidecar::recent::{
+        build_recent_report_at, compute_recent_file_diff, record_turn_end, record_turn_start,
+    };
+
+    let dir = tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let ws = make_ws(
+        "ws-turns",
+        "agent-turns",
+        &dir.path().to_string_lossy(),
+        "dev_game_agent_turns",
+        "worker",
+    );
+    store.upsert_workspace(&ws).unwrap();
+
+    let rel = "Source/Player/PlayerStats.cpp";
+    let depot = "//Game/main/Source/Player/PlayerStats.cpp";
+    let local = dir.path().join(rel);
+    fs::create_dir_all(local.parent().unwrap()).unwrap();
+
+    let base_content = "\
+int hp = 100;
+int shield = 0;
+int pad1 = 1;
+int pad2 = 2;
+int pad3 = 3;
+int pad4 = 4;
+int pad5 = 5;
+int pad6 = 6;
+int pad7 = 7;
+int speed = 10;
+int jump = 5;
+";
+    fs::write(&local, base_content).unwrap();
+
+    store
+        .replace_opened_files_for_client(
+            &ws.p4client,
+            &[OpenedFile {
+                depot_file: depot.into(),
+                client_file: Some(format!("//{}/{rel}", ws.p4client)),
+                local_path: Some(local.to_string_lossy().to_string()),
+                rev: Some(1),
+                have_rev: Some(1),
+                head_rev: Some(1),
+                action: "edit".into(),
+                change: "101".into(),
+                file_type: "text".into(),
+                user: "alex".into(),
+                client: ws.p4client.clone(),
+                our_lock: false,
+                other_lock: false,
+                exclusive: false,
+                unresolved: false,
+                other_opens: vec![],
+            }],
+        )
+        .unwrap();
+
+    let empty_runner = MockP4Runner::default();
+
+    // Turn #1: edit top of file (`hp` + `regen`)
+    let (turn1, created1) =
+        record_turn_start(&store, &ws, &[], "term-1", "claude", 1, 1_000_000).unwrap();
+    assert!(created1);
+    assert_eq!(turn1.logical_turn, 1);
+
+    let turn1_content = "\
+int hp = 150;
+int regen = 5;
+int shield = 0;
+int pad1 = 1;
+int pad2 = 2;
+int pad3 = 3;
+int pad4 = 4;
+int pad5 = 5;
+int pad6 = 6;
+int pad7 = 7;
+int speed = 10;
+int jump = 5;
+";
+    fs::write(&local, turn1_content).unwrap();
+    record_turn_end(&store, &ws, &[], "term-1", "claude", 1, "done", 1_005_000).unwrap();
+
+    // Turn #2: edit bottom of file (`speed` + `dash_speed` + `dash_cost`)
+    let (turn2, created2) =
+        record_turn_start(&store, &ws, &[], "term-1", "claude", 2, 1_010_000).unwrap();
+    assert!(created2);
+    assert_eq!(turn2.logical_turn, 2);
+    assert_ne!(turn2.id, turn1.id);
+
+    let turn2_content = "\
+int hp = 150;
+int regen = 5;
+int shield = 0;
+int pad1 = 1;
+int pad2 = 2;
+int pad3 = 3;
+int pad4 = 4;
+int pad5 = 5;
+int pad6 = 6;
+int pad7 = 7;
+int speed = 25;
+int jump = 5;
+int dash_speed = 60;
+int dash_cost = 20;
+";
+    fs::write(&local, turn2_content).unwrap();
+    record_turn_end(&store, &ws, &[], "term-1", "claude", 2, "done", 1_015_000).unwrap();
+
+    // 1. `last-turn` report isolates ONLY Turn #2's line counts
+    let report_t2 = build_recent_report_at(
+        &store,
+        &empty_runner,
+        Some(&ws),
+        Some("term-1"),
+        "last-turn",
+        None,
+        48,
+        1_020_000,
+    )
+    .unwrap();
+    assert_eq!(report_t2.turn.as_ref().unwrap().id, turn2.id);
+    assert_eq!(report_t2.turn.as_ref().unwrap().logical_turn, 2);
+    assert_eq!(report_t2.available_turns.len(), 2);
+    assert_eq!(report_t2.files.len(), 1);
+    assert_eq!(report_t2.files[0].rel_path, rel);
+    assert!(report_t2.files[0].is_opened);
+    assert_eq!(report_t2.files[0].baseline_source, "turn_start");
+    assert_eq!(report_t2.files[0].added, 3);
+    assert_eq!(report_t2.files[0].deleted, 1);
+
+    // 2. `compute_recent_file_diff` for Turn #2 produces ONLY Turn #2 hunks (excludes Turn #1)
+    let diff_t2 = compute_recent_file_diff(
+        &store,
+        &empty_runner,
+        &ws,
+        Some(depot),
+        None,
+        Some(turn2.id),
+        None,
+        1500,
+    )
+    .unwrap();
+    assert_eq!(diff_t2.diff_basis.as_deref(), Some("turn"));
+    assert_eq!(diff_t2.added, 3);
+    assert_eq!(diff_t2.deleted, 1);
+    assert!(diff_t2.lines.iter().any(|l| l == "-int speed = 10;"));
+    assert!(diff_t2.lines.iter().any(|l| l == "+int speed = 25;"));
+    assert!(diff_t2.lines.iter().any(|l| l == "+int dash_speed = 60;"));
+    assert!(diff_t2.lines.iter().any(|l| l == "+int dash_cost = 20;"));
+    assert!(
+        !diff_t2
+            .lines
+            .iter()
+            .any(|l| l.contains("int hp = 150;") || l.contains("int regen = 5;")),
+        "Turn #2 diff must exclude Turn #1 edits: {:?}",
+        diff_t2.lines
+    );
+
+    // 3. `compute_file_diff` (`vs P4 Have`) still shows the full cumulative diff across both turns
+    let cumulative_p4_diff = "\
+==== //Game/main/Source/Player/PlayerStats.cpp#1 - PlayerStats.cpp ====
+@@ -1,4 +1,5 @@
+-int hp = 100;
++int hp = 150;
++int regen = 5;
+ int shield = 0;
+ int pad1 = 1;
+@@ -9,3 +10,5 @@
+ int pad7 = 7;
+-int speed = 10;
++int speed = 25;
+ int jump = 5;
++int dash_speed = 60;
++int dash_cost = 20;
+";
+    let p4_runner =
+        MockP4Runner::default().with_response(&format!("diff -du -dl {depot}"), cumulative_p4_diff);
+    let diff_have = compute_file_diff(&store, &p4_runner, &ws, depot, None, 1500).unwrap();
+    assert_eq!(diff_have.added, 5);
+    assert_eq!(diff_have.deleted, 2);
+    assert!(diff_have.lines.iter().any(|l| l == "+int hp = 150;"));
+    assert!(diff_have.lines.iter().any(|l| l == "+int regen = 5;"));
+    assert!(diff_have.lines.iter().any(|l| l == "+int speed = 25;"));
+    assert!(diff_have.lines.iter().any(|l| l == "+int dash_speed = 60;"));
+
+    // 4. Stepping back to Turn #1 (`turn_id = Some(turn1.id)`) shows Turn #1's exact hunks only
+    let report_t1 = build_recent_report_at(
+        &store,
+        &empty_runner,
+        Some(&ws),
+        Some("term-1"),
+        "last-turn",
+        Some(turn1.id),
+        48,
+        1_020_000,
+    )
+    .unwrap();
+    assert_eq!(report_t1.turn.as_ref().unwrap().id, turn1.id);
+    assert_eq!(report_t1.turn.as_ref().unwrap().logical_turn, 1);
+    assert_eq!(report_t1.files.len(), 1);
+    assert_eq!(report_t1.files[0].added, 2);
+    assert_eq!(report_t1.files[0].deleted, 1);
+
+    let diff_t1 = compute_recent_file_diff(
+        &store,
+        &empty_runner,
+        &ws,
+        Some(depot),
+        None,
+        Some(turn1.id),
+        None,
+        1500,
+    )
+    .unwrap();
+    assert_eq!(diff_t1.diff_basis.as_deref(), Some("turn"));
+    assert_eq!(diff_t1.added, 2);
+    assert_eq!(diff_t1.deleted, 1);
+    assert!(diff_t1.lines.iter().any(|l| l == "-int hp = 100;"));
+    assert!(diff_t1.lines.iter().any(|l| l == "+int hp = 150;"));
+    assert!(diff_t1.lines.iter().any(|l| l == "+int regen = 5;"));
+    assert!(
+        !diff_t1
+            .lines
+            .iter()
+            .any(|l| l.contains("int speed = 25;") || l.contains("dash_speed")),
+        "Turn #1 diff must exclude Turn #2 edits: {:?}",
+        diff_t1.lines
+    );
+
+    // 5. `--since-ms` between Turn #1 and Turn #2 resolves Turn #1 end revision as window baseline
+    let diff_since_ms = compute_recent_file_diff(
+        &store,
+        &empty_runner,
+        &ws,
+        Some(depot),
+        None,
+        None,
+        Some(1_006_000),
+        1500,
+    )
+    .unwrap();
+    assert_eq!(diff_since_ms.diff_basis.as_deref(), Some("window"));
+    assert_eq!(diff_since_ms.added, 3);
+    assert_eq!(diff_since_ms.deleted, 1);
+    assert!(diff_since_ms
+        .lines
+        .iter()
+        .any(|l| l == "+int dash_speed = 60;"));
+    assert!(!diff_since_ms
+        .lines
+        .iter()
+        .any(|l| l.contains("int regen = 5;")));
+}
+
+#[test]
+fn test_recent_blocked_permission_prompt_coalesces_single_logical_turn() {
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use p4_herdr_sidecar::recent::{
+        build_recent_report_at, compute_recent_file_diff, record_turn_end, record_turn_start,
+    };
+
+    let dir = tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let ws = make_ws(
+        "ws-block",
+        "agent-block",
+        &dir.path().to_string_lossy(),
+        "dev_game_agent_block",
+        "worker",
+    );
+    store.upsert_workspace(&ws).unwrap();
+
+    let rel_a = "Source/FileA.cpp";
+    let rel_b = "Source/FileB.cpp";
+    let path_a = dir.path().join(rel_a);
+    let path_b = dir.path().join(rel_b);
+    fs::create_dir_all(path_a.parent().unwrap()).unwrap();
+    fs::write(&path_a, "int a = 1;\n").unwrap();
+    fs::write(&path_b, "int b = 1;\n").unwrap();
+
+    let mk_open = |rel: &str, path: &std::path::Path| OpenedFile {
+        depot_file: format!("//Game/main/{rel}"),
+        client_file: Some(format!("//{}/{rel}", ws.p4client)),
+        local_path: Some(path.to_string_lossy().to_string()),
+        rev: Some(1),
+        have_rev: Some(1),
+        head_rev: Some(1),
+        action: "edit".into(),
+        change: "202".into(),
+        file_type: "text".into(),
+        user: "alex".into(),
+        client: ws.p4client.clone(),
+        our_lock: false,
+        other_lock: false,
+        exclusive: false,
+        unresolved: false,
+        other_opens: vec![],
+    };
+    store
+        .replace_opened_files_for_client(
+            &ws.p4client,
+            &[mk_open(rel_a, &path_a), mk_open(rel_b, &path_b)],
+        )
+        .unwrap();
+
+    // Turn #1 starts -> edits File A -> pauses on permission prompt (`blocked`)
+    let (turn1, created1) =
+        record_turn_start(&store, &ws, &[], "term-block", "claude", 1, 2_000_000).unwrap();
+    assert!(created1);
+    assert_eq!(turn1.logical_turn, 1);
+
+    fs::write(&path_a, "int a = 1;\nint a_before_block = 2;\n").unwrap();
+    let blocked =
+        record_turn_end(&store, &ws, &[], "term-block", "claude", 1, "blocked", 2_002_000).unwrap();
+    assert_eq!(blocked.id, turn1.id);
+    assert_eq!(blocked.status, "blocked");
+    assert_eq!(blocked.end_state.as_deref(), Some("blocked"));
+
+    // Agent resumes working -> must coalesce into Turn #1 and preserve File A's pre-block baseline
+    let (resumed, created_after_block) =
+        record_turn_start(&store, &ws, &[], "term-block", "claude", 2, 2_005_000).unwrap();
+    assert!(
+        !created_after_block,
+        "resuming after blocked prompt must coalesce into the existing logical turn"
+    );
+    assert_eq!(resumed.id, turn1.id);
+    assert_eq!(resumed.logical_turn, 1);
+
+    // Edit File B (and further edit File A) before finishing with `done`
+    fs::write(
+        &path_a,
+        "int a = 1;\nint a_before_block = 2;\nint a_after_resume = 4;\n",
+    )
+    .unwrap();
+    fs::write(&path_b, "int b = 1;\nint b_after_resume = 3;\n").unwrap();
+    let done =
+        record_turn_end(&store, &ws, &[], "term-block", "claude", 2, "done", 2_010_000).unwrap();
+    assert_eq!(done.id, turn1.id);
+    assert_eq!(done.status, "done");
+
+    let turns = store
+        .list_turns(Some("term-block"), Some(&ws.id), 10)
+        .unwrap();
+    assert_eq!(turns.len(), 1, "blocked resume must keep a single logical turn");
+
+    let runner = MockP4Runner::default();
+    let report = build_recent_report_at(
+        &store,
+        &runner,
+        Some(&ws),
+        Some("term-block"),
+        "last-turn",
+        None,
+        48,
+        2_015_000,
+    )
+    .unwrap();
+    assert_eq!(report.files.len(), 2);
+
+    let file_a = report.files.iter().find(|f| f.rel_path == rel_a).unwrap();
+    let file_b = report.files.iter().find(|f| f.rel_path == rel_b).unwrap();
+    assert_eq!(file_a.added, 2);
+    assert_eq!(file_a.deleted, 0);
+    assert_eq!(file_b.added, 1);
+    assert_eq!(file_b.deleted, 0);
+
+    // Verify File A diff preserves the original pre-block baseline (`a_before_block` included)
+    let diff_a = compute_recent_file_diff(
+        &store,
+        &runner,
+        &ws,
+        None,
+        Some(rel_a),
+        Some(turn1.id),
+        None,
+        1500,
+    )
+    .unwrap();
+    assert!(diff_a.lines.iter().any(|l| l == "+int a_before_block = 2;"));
+    assert!(diff_a.lines.iter().any(|l| l == "+int a_after_resume = 4;"));
+
+    let diff_b = compute_recent_file_diff(
+        &store,
+        &runner,
+        &ws,
+        None,
+        Some(rel_b),
+        Some(turn1.id),
+        None,
+        1500,
+    )
+    .unwrap();
+    assert!(diff_b.lines.iter().any(|l| l == "+int b_after_resume = 3;"));
+}
+
+#[test]
+fn test_cli_recent_pipeline_hook_tracked_unopened_file() {
+    use p4_herdr_sidecar::cli::inspect::FileDiffResult;
+    use p4_herdr_sidecar::recent::RecentReport;
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let ws_root = dir.path().join("ws");
+    fs::create_dir_all(ws_root.join("Source")).unwrap();
+    let db_path = dir.path().join("state.db");
+    let cfg_path = dir.path().join("workspaces.toml");
+    fs::write(&cfg_path, "[settings]\nrecent_tracking_enabled = true\n").unwrap();
+
+    let ws = make_ws(
+        "ws-cli",
+        "agent-cli",
+        &ws_root.to_string_lossy(),
+        "dev_game_agent_cli",
+        "worker",
+    );
+    {
+        let store = Store::open(&db_path).unwrap();
+        store.upsert_workspace(&ws).unwrap();
+    }
+
+    let unopened = ws_root.join("Source/UnopenedNote.h");
+    fs::write(
+        &unopened,
+        "const int VERSION = 1;\nconst char* TAG = \"alpha\";\n",
+    )
+    .unwrap();
+
+    let run_px = |args: &[&str]| -> (i32, serde_json::Value) {
+        let out = Command::new(env!("CARGO_BIN_EXE_px"))
+            .arg("--db")
+            .arg(&db_path)
+            .arg("--config")
+            .arg(&cfg_path)
+            .arg("--json")
+            .args(args)
+            .env_remove("PX_DISABLE_RECENT")
+            .env_remove("HC_TERMINAL_ID")
+            .env_remove("PX_AGENT_NAME")
+            .output()
+            .expect("failed to execute px binary");
+        let code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(code, 0, "px {:?} failed (stderr={stderr}, stdout={stdout})", args);
+        let parsed: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("invalid JSON from px {:?}: {e}\nstdout={stdout}", args));
+        (code, parsed)
+    };
+
+    let ws_root_str = ws_root.to_string_lossy().to_string();
+    let unopened_str = unopened.to_string_lossy().to_string();
+
+    // 1. Start turn checkpoint
+    let (_, start_json) = run_px(&[
+        "checkpoint",
+        "--event",
+        "start",
+        "--terminal",
+        "term-cli",
+        "--agent",
+        "claude",
+        "--turn",
+        "1",
+        "--cwd",
+        &ws_root_str,
+    ]);
+    assert_eq!(start_json["recorded"], true);
+    assert_eq!(start_json["event"], "start");
+    assert_eq!(start_json["created"], true);
+    let turn_id = start_json["turn"]["id"]
+        .as_i64()
+        .expect("checkpoint start should return turn.id");
+
+    // 2. Pre-edit hook on unopened file -> edit file -> Post-edit hook
+    let (_, pre_json) = run_px(&[
+        "record-edit",
+        "--phase",
+        "pre",
+        "--path",
+        &unopened_str,
+        "--terminal",
+        "term-cli",
+        "--agent",
+        "claude",
+        "--tool",
+        "Edit",
+    ]);
+    assert_eq!(pre_json["recorded"], true);
+    assert_eq!(pre_json["phase"], "pre");
+    assert_eq!(pre_json["rel_path"], "Source/UnopenedNote.h");
+    assert_eq!(pre_json["existed"], true);
+
+    fs::write(
+        &unopened,
+        "const int VERSION = 2;\nconst char* TAG = \"beta\";\nconst bool READY = true;\n",
+    )
+    .unwrap();
+
+    let (_, post_json) = run_px(&[
+        "record-edit",
+        "--phase",
+        "post",
+        "--path",
+        &unopened_str,
+        "--terminal",
+        "term-cli",
+        "--agent",
+        "claude",
+        "--tool",
+        "Edit",
+    ]);
+    assert_eq!(post_json["recorded"], true);
+    assert_eq!(post_json["phase"], "post");
+    assert_eq!(post_json["rel_path"], "Source/UnopenedNote.h");
+
+    // 3. End turn checkpoint
+    let (_, end_json) = run_px(&[
+        "checkpoint",
+        "--event",
+        "end",
+        "--terminal",
+        "term-cli",
+        "--agent",
+        "claude",
+        "--turn",
+        "1",
+        "--state",
+        "done",
+        "--cwd",
+        &ws_root_str,
+    ]);
+    assert_eq!(end_json["recorded"], true);
+    assert_eq!(end_json["event"], "end");
+    assert_eq!(end_json["state"], "done");
+
+    // 4. `px recent --window last-turn --json`
+    let (_, recent_val) = run_px(&[
+        "recent",
+        "--terminal",
+        "term-cli",
+        "--window",
+        "last-turn",
+    ]);
+    let recent: RecentReport = serde_json::from_value(recent_val).unwrap();
+    assert_eq!(recent.turn.as_ref().unwrap().id, turn_id);
+    assert_eq!(recent.files.len(), 1);
+    let f = &recent.files[0];
+    assert_eq!(f.rel_path, "Source/UnopenedNote.h");
+    assert!(!f.is_opened, "hook-tracked file must report is_opened == false");
+    assert!(f.existed_before);
+    assert!(f.existed_after);
+    assert_eq!(f.added, 3);
+    assert_eq!(f.deleted, 2);
+
+    // 5. `px file-diff --rel-path <unopened> --since-turn <id> --json`
+    let turn_id_str = turn_id.to_string();
+    let (_, diff_val) = run_px(&[
+        "--workspace",
+        "ws-cli",
+        "file-diff",
+        "--rel-path",
+        "Source/UnopenedNote.h",
+        "--since-turn",
+        &turn_id_str,
+    ]);
+    let diff: FileDiffResult = serde_json::from_value(diff_val).unwrap();
+    assert_eq!(diff.diff_basis.as_deref(), Some("turn"));
+    assert_eq!(diff.rel_path, "Source/UnopenedNote.h");
+    assert_eq!(diff.added, 3);
+    assert_eq!(diff.deleted, 2);
+    assert!(diff.lines.iter().any(|l| l == "-const int VERSION = 1;"));
+    assert!(diff.lines.iter().any(|l| l == "+const int VERSION = 2;"));
+    assert!(diff
+        .lines
+        .iter()
+        .any(|l| l == "-const char* TAG = \"alpha\";"));
+    assert!(diff
+        .lines
+        .iter()
+        .any(|l| l == "+const char* TAG = \"beta\";"));
+    assert!(diff
+        .lines
+        .iter()
+        .any(|l| l == "+const bool READY = true;"));
+
+    // 6. `px file-diff --rel-path <unopened> --since-ms <pre_ms> --json`
+    let pre_observed_ms = {
+        let store = Store::open(&db_path).unwrap();
+        store
+            .list_recent_file_revisions(&ws.id, 0, Some("term-cli"))
+            .unwrap()
+            .into_iter()
+            .find(|r| r.source == "hook_pre" && r.rel_path == "Source/UnopenedNote.h")
+            .expect("hook_pre revision should exist")
+            .observed_at_ms
+    };
+    let pre_ms_str = pre_observed_ms.to_string();
+    let (_, win_diff_val) = run_px(&[
+        "--workspace",
+        "ws-cli",
+        "file-diff",
+        "--rel-path",
+        "Source/UnopenedNote.h",
+        "--since-ms",
+        &pre_ms_str,
+    ]);
+    let win_diff: FileDiffResult = serde_json::from_value(win_diff_val).unwrap();
+    assert_eq!(win_diff.diff_basis.as_deref(), Some("window"));
+    assert_eq!(win_diff.added, 3);
+    assert_eq!(win_diff.deleted, 2);
+    assert!(win_diff
+        .lines
+        .iter()
+        .any(|l| l == "+const bool READY = true;"));
+}
+
+#[test]
+fn test_cli_recent_escape_hatch_and_tree_modified_at_ms() {
+    use p4_herdr_sidecar::cli::inspect::TreeReport;
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let ws_root = dir.path().join("ws");
+    fs::create_dir_all(ws_root.join("Source")).unwrap();
+    let db_path = dir.path().join("state.db");
+    let cfg_enabled = dir.path().join("enabled.toml");
+    let cfg_disabled = dir.path().join("disabled.toml");
+    fs::write(&cfg_enabled, "[settings]\nrecent_tracking_enabled = true\n").unwrap();
+    fs::write(&cfg_disabled, "[settings]\nrecent_tracking_enabled = false\n").unwrap();
+
+    let ws = make_ws(
+        "ws-esc",
+        "agent-esc",
+        &ws_root.to_string_lossy(),
+        "dev_game_agent_esc",
+        "worker",
+    );
+    let hero_path = ws_root.join("Source/Hero.cpp");
+    fs::write(&hero_path, "int hero = 1;\n").unwrap();
+
+    {
+        let store = Store::open(&db_path).unwrap();
+        store.upsert_workspace(&ws).unwrap();
+    }
+
+    let ws_root_str = ws_root.to_string_lossy().to_string();
+    let hero_str = hero_path.to_string_lossy().to_string();
+
+    // 1. `PX_DISABLE_RECENT=1` forces exit 0 + `recorded: false` without mutating DB
+    for args in [
+        vec![
+            "checkpoint",
+            "--event",
+            "start",
+            "--terminal",
+            "term-off",
+            "--agent",
+            "claude",
+            "--turn",
+            "1",
+            "--cwd",
+            &ws_root_str,
+        ],
+        vec![
+            "record-edit",
+            "--phase",
+            "pre",
+            "--path",
+            &hero_str,
+            "--terminal",
+            "term-off",
+        ],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_px"))
+            .arg("--db")
+            .arg(&db_path)
+            .arg("--config")
+            .arg(&cfg_enabled)
+            .arg("--json")
+            .args(&args)
+            .env("PX_DISABLE_RECENT", "1")
+            .output()
+            .expect("failed to execute px binary");
+        assert_eq!(out.status.code(), Some(0));
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(val["recorded"], false);
+        assert_eq!(val["reason"], "recent_tracking_disabled");
+    }
+
+    // 2. `settings.recent_tracking_enabled = false` also cleanly skips without mutating DB
+    for args in [
+        vec![
+            "checkpoint",
+            "--event",
+            "start",
+            "--terminal",
+            "term-off",
+            "--agent",
+            "claude",
+            "--turn",
+            "1",
+            "--cwd",
+            &ws_root_str,
+        ],
+        vec![
+            "record-edit",
+            "--phase",
+            "post",
+            "--path",
+            &hero_str,
+            "--terminal",
+            "term-off",
+        ],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_px"))
+            .arg("--db")
+            .arg(&db_path)
+            .arg("--config")
+            .arg(&cfg_disabled)
+            .arg("--json")
+            .args(&args)
+            .env_remove("PX_DISABLE_RECENT")
+            .output()
+            .expect("failed to execute px binary");
+        assert_eq!(out.status.code(), Some(0));
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(val["recorded"], false);
+        assert_eq!(val["reason"], "recent_tracking_disabled");
+    }
+
+    {
+        let store = Store::open(&db_path).unwrap();
+        assert!(store.list_turns(None, Some(&ws.id), 10).unwrap().is_empty());
+        assert!(store
+            .list_recent_file_revisions(&ws.id, 0, None)
+            .unwrap()
+            .is_empty());
+
+        // Populate cached opened files: one existing locally, one missing on disk
+        let mk_open = |rel: &str, local: Option<String>| OpenedFile {
+            depot_file: format!("//Game/main/{rel}"),
+            client_file: Some(format!("//{}/{rel}", ws.p4client)),
+            local_path: local,
+            rev: Some(1),
+            have_rev: Some(1),
+            head_rev: Some(1),
+            action: "edit".into(),
+            change: "303".into(),
+            file_type: "text".into(),
+            user: "alex".into(),
+            client: ws.p4client.clone(),
+            our_lock: false,
+            other_lock: false,
+            exclusive: false,
+            unresolved: false,
+            other_opens: vec![],
+        };
+        store
+            .replace_opened_files_for_client(
+                &ws.p4client,
+                &[
+                    mk_open("Source/Hero.cpp", Some(hero_str.clone())),
+                    mk_open("Source/Missing.cpp", None),
+                ],
+            )
+            .unwrap();
+    }
+
+    // 3. `px tree --cached --json` populates `modified_at_ms` for locally existing files
+    let tree_out = Command::new(env!("CARGO_BIN_EXE_px"))
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--config")
+        .arg(&cfg_enabled)
+        .arg("--json")
+        .args(["tree", "--cached"])
+        .env_remove("PX_DISABLE_RECENT")
+        .output()
+        .expect("failed to execute px tree");
+    assert_eq!(tree_out.status.code(), Some(0));
+    let tree: TreeReport = serde_json::from_slice(&tree_out.stdout).unwrap();
+    assert_eq!(tree.workspaces.len(), 1);
+    let files = &tree.workspaces[0].changelists[0].files;
+    let hero = files
+        .iter()
+        .find(|f| f.rel_path == "Source/Hero.cpp")
+        .expect("Hero.cpp should appear in tree");
+    let missing = files
+        .iter()
+        .find(|f| f.rel_path == "Source/Missing.cpp")
+        .expect("Missing.cpp should appear in tree");
+    assert!(
+        hero.modified_at_ms.is_some_and(|ms| ms > 0),
+        "existing local file must report positive modified_at_ms"
+    );
+    assert!(
+        missing.modified_at_ms.is_none(),
+        "missing local file must omit modified_at_ms"
+    );
+}
+
+#[test]
+fn test_finish_turn_idempotent_across_hc_and_stop_hook_both_orders() {
+    use p4_herdr_sidecar::recent::{record_turn_end, record_turn_start};
+
+    let dir = tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let ws = make_ws(
+        "ws-race",
+        "agent-race",
+        &dir.path().to_string_lossy(),
+        "dev_game_agent_race",
+        "worker",
+    );
+    store.upsert_workspace(&ws).unwrap();
+
+    // Order 1: hc (`raw_turn = 1`) arrives first, Stop hook (`raw_turn = 0`) arrives 50ms later
+    let (t1, created1) =
+        record_turn_start(&store, &ws, &[], "term-order-1", "claude", 1, 500_000).unwrap();
+    assert!(created1);
+    let end_hc =
+        record_turn_end(&store, &ws, &[], "term-order-1", "claude", 1, "done", 505_000).unwrap();
+    let end_stop =
+        record_turn_end(&store, &ws, &[], "term-order-1", "claude", 0, "done", 505_050).unwrap();
+    assert_eq!(end_hc.id, t1.id);
+    assert_eq!(end_stop.id, t1.id);
+    assert_eq!(end_stop.raw_turn_end, Some(1));
+
+    let turns1 = store
+        .list_turns(Some("term-order-1"), Some(&ws.id), 10)
+        .unwrap();
+    assert_eq!(turns1.len(), 1, "must not create phantom duplicate turn");
+    assert_eq!(turns1[0].raw_turn_end, Some(1));
+
+    // Order 2: Stop hook (`raw_turn = 0`) arrives first, hc (`raw_turn = 1`) arrives 50ms later
+    let (t2, created2) =
+        record_turn_start(&store, &ws, &[], "term-order-2", "claude", 1, 600_000).unwrap();
+    assert!(created2);
+    let stop_first =
+        record_turn_end(&store, &ws, &[], "term-order-2", "claude", 0, "done", 605_000).unwrap();
+    assert_eq!(stop_first.id, t2.id);
+    assert_eq!(stop_first.raw_turn_end, Some(0));
+
+    let hc_second = record_turn_end(
+        &store,
+        &ws,
+        &[],
+        "term-order-2",
+        "claude",
+        1,
+        "completed",
+        605_050,
+    )
+    .unwrap();
+    assert_eq!(hc_second.id, t2.id);
+    assert_eq!(hc_second.raw_turn_end, Some(1));
+
+    let turns2 = store
+        .list_turns(Some("term-order-2"), Some(&ws.id), 10)
+        .unwrap();
+    assert_eq!(turns2.len(), 1, "must coalesce Stop+hc into a single turn");
+    assert_eq!(turns2[0].raw_turn_end, Some(1));
+
+    // Later distinct turn (> 10_000ms later) records normally as logical turn #2
+    let distinct = record_turn_end(
+        &store,
+        &ws,
+        &[],
+        "term-order-2",
+        "claude",
+        2,
+        "done",
+        620_000,
+    )
+    .unwrap();
+    assert_ne!(distinct.id, t2.id);
+    assert_eq!(distinct.logical_turn, 2);
+}
+
+#[test]
+fn test_historical_turn_stepping_does_not_leak_future_turn_files() {
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use p4_herdr_sidecar::recent::{
+        build_recent_report_at, compute_recent_file_diff, record_turn_end, record_turn_start,
+    };
+
+    let dir = tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let ws = make_ws(
+        "ws-hist",
+        "agent-hist",
+        &dir.path().to_string_lossy(),
+        "dev_game_agent_hist",
+        "worker",
+    );
+    store.upsert_workspace(&ws).unwrap();
+
+    let rel_t1 = "Source/Turn1File.cpp";
+    let rel_t2_added = "Source/Turn2Added.cpp";
+    let rel_t2_opened = "Source/Turn2Opened.cpp";
+
+    let path_t1 = dir.path().join(rel_t1);
+    let path_t2_added = dir.path().join(rel_t2_added);
+    let path_t2_opened = dir.path().join(rel_t2_opened);
+    fs::create_dir_all(path_t1.parent().unwrap()).unwrap();
+
+    // Before Turn #1: Turn1File is opened; Turn2Opened exists on disk untouched & unopened; Turn2Added does not exist
+    fs::write(&path_t1, "int t1 = 0;\n").unwrap();
+    fs::write(&path_t2_opened, "int existing = 1;\n").unwrap();
+
+    let mk_open = |rel: &str, path: &std::path::Path, action: &str, have_rev: Option<i64>| {
+        OpenedFile {
+            depot_file: format!("//Game/main/{rel}"),
+            client_file: Some(format!("//{}/{rel}", ws.p4client)),
+            local_path: Some(path.to_string_lossy().to_string()),
+            rev: have_rev,
+            have_rev,
+            head_rev: have_rev,
+            action: action.into(),
+            change: "401".into(),
+            file_type: "text".into(),
+            user: "alex".into(),
+            client: ws.p4client.clone(),
+            our_lock: false,
+            other_lock: false,
+            exclusive: false,
+            unresolved: false,
+            other_opens: vec![],
+        }
+    };
+
+    store
+        .replace_opened_files_for_client(
+            &ws.p4client,
+            &[mk_open(rel_t1, &path_t1, "edit", Some(1))],
+        )
+        .unwrap();
+
+    // Turn #1: edit ONLY Turn1File.cpp
+    let (turn1, _) =
+        record_turn_start(&store, &ws, &[], "term-hist", "claude", 1, 1_000_000).unwrap();
+    fs::write(&path_t1, "int t1 = 0;\nint t1_changed = 1;\n").unwrap();
+    record_turn_end(&store, &ws, &[], "term-hist", "claude", 1, "done", 1_005_000).unwrap();
+
+    // Turn #2: add a brand new file AND open+edit another file
+    let (turn2, _) =
+        record_turn_start(&store, &ws, &[], "term-hist", "claude", 2, 1_010_000).unwrap();
+    fs::write(&path_t2_added, "int added_in_turn2 = 42;\n").unwrap();
+    fs::write(&path_t2_opened, "int existing = 1;\nint edited_in_turn2 = 99;\n").unwrap();
+    store
+        .replace_opened_files_for_client(
+            &ws.p4client,
+            &[
+                mk_open(rel_t1, &path_t1, "edit", Some(1)),
+                mk_open(rel_t2_added, &path_t2_added, "add", None),
+                mk_open(rel_t2_opened, &path_t2_opened, "edit", Some(1)),
+            ],
+        )
+        .unwrap();
+    record_turn_end(&store, &ws, &[], "term-hist", "claude", 2, "done", 1_015_000).unwrap();
+
+    let runner = MockP4Runner::default().with_response(
+        "print -q //Game/main/Source/Turn2Opened.cpp#1",
+        "int existing = 1;\n",
+    );
+
+    // Stepping back to Turn #1 must show ONLY Turn1File.cpp (zero leak from Turn #2)
+    let report_t1 = build_recent_report_at(
+        &store,
+        &runner,
+        Some(&ws),
+        Some("term-hist"),
+        "last-turn",
+        Some(turn1.id),
+        48,
+        1_020_000,
+    )
+    .unwrap();
+    assert_eq!(report_t1.turn.as_ref().unwrap().id, turn1.id);
+    assert_eq!(
+        report_t1.files.len(),
+        1,
+        "Turn #2 files must not leak into historical Turn #1 report: {:?}",
+        report_t1.files
+    );
+    assert_eq!(report_t1.files[0].rel_path, rel_t1);
+    assert_eq!(report_t1.files[0].added, 1);
+
+    // compute_recent_file_diff for Turn #2's newly added file at Turn #1 must NOT read live disk
+    let diff_added_at_t1 = compute_recent_file_diff(
+        &store,
+        &runner,
+        &ws,
+        None,
+        Some(rel_t2_added),
+        Some(turn1.id),
+        None,
+        1500,
+    )
+    .unwrap();
+    assert_eq!(diff_added_at_t1.added, 0);
+    assert_eq!(diff_added_at_t1.deleted, 0);
+    assert!(
+        diff_added_at_t1.lines.is_empty(),
+        "Turn #2 added file leaked into Turn #1 diff: {:?}",
+        diff_added_at_t1.lines
+    );
+
+    // compute_recent_file_diff for Turn #2's opened+edited file at Turn #1 must NOT read live disk
+    let diff_opened_at_t1 = compute_recent_file_diff(
+        &store,
+        &runner,
+        &ws,
+        Some(&format!("//Game/main/{rel_t2_opened}")),
+        None,
+        Some(turn1.id),
+        None,
+        1500,
+    )
+    .unwrap();
+    assert_eq!(diff_opened_at_t1.added, 0);
+    assert_eq!(diff_opened_at_t1.deleted, 0);
+    assert!(
+        diff_opened_at_t1.lines.is_empty(),
+        "Turn #2 opened+edited file leaked into Turn #1 diff: {:?}",
+        diff_opened_at_t1.lines
+    );
+
+    // Sanity check: Turn #2 itself still reports both Turn #2 files
+    let report_t2 = build_recent_report_at(
+        &store,
+        &runner,
+        Some(&ws),
+        Some("term-hist"),
+        "last-turn",
+        None,
+        48,
+        1_020_000,
+    )
+    .unwrap();
+    assert_eq!(report_t2.turn.as_ref().unwrap().id, turn2.id);
+    assert_eq!(report_t2.files.len(), 2);
+}
+
+#[test]
+fn test_available_turns_populates_file_count_for_zero_edit_and_prior_turns() {
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use p4_herdr_sidecar::recent::{build_recent_report_at, record_turn_end, record_turn_start};
+
+    let dir = tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let ws = make_ws(
+        "ws-fc",
+        "agent-fc",
+        &dir.path().to_string_lossy(),
+        "dev_game_agent_fc",
+        "worker",
+    );
+    store.upsert_workspace(&ws).unwrap();
+
+    let rel_a = "Source/Alpha.cpp";
+    let rel_b = "Source/Beta.cpp";
+    let path_a = dir.path().join(rel_a);
+    let path_b = dir.path().join(rel_b);
+    fs::create_dir_all(path_a.parent().unwrap()).unwrap();
+    fs::write(&path_a, "int a = 1;\n").unwrap();
+    fs::write(&path_b, "int b = 1;\n").unwrap();
+
+    let mk_open = |rel: &str, path: &std::path::Path| OpenedFile {
+        depot_file: format!("//Game/main/{rel}"),
+        client_file: Some(format!("//{}/{rel}", ws.p4client)),
+        local_path: Some(path.to_string_lossy().to_string()),
+        rev: Some(1),
+        have_rev: Some(1),
+        head_rev: Some(1),
+        action: "edit".into(),
+        change: "501".into(),
+        file_type: "text".into(),
+        user: "alex".into(),
+        client: ws.p4client.clone(),
+        our_lock: false,
+        other_lock: false,
+        exclusive: false,
+        unresolved: false,
+        other_opens: vec![],
+    };
+    store
+        .replace_opened_files_for_client(
+            &ws.p4client,
+            &[mk_open(rel_a, &path_a), mk_open(rel_b, &path_b)],
+        )
+        .unwrap();
+
+    // Turn #1 edits 2 files
+    let (turn1, _) =
+        record_turn_start(&store, &ws, &[], "term-fc", "claude", 1, 2_000_000).unwrap();
+    fs::write(&path_a, "int a = 2;\n").unwrap();
+    fs::write(&path_b, "int b = 2;\n").unwrap();
+    record_turn_end(&store, &ws, &[], "term-fc", "claude", 1, "done", 2_005_000).unwrap();
+
+    // Turn #2 makes 0 edits
+    let (turn2, _) =
+        record_turn_start(&store, &ws, &[], "term-fc", "claude", 2, 2_010_000).unwrap();
+    record_turn_end(&store, &ws, &[], "term-fc", "claude", 2, "done", 2_015_000).unwrap();
+
+    // Empty runner guarantees zero p4 print calls are needed for available_turns[].file_count
+    let empty_runner = MockP4Runner::default();
+    let rep_latest = build_recent_report_at(
+        &store,
+        &empty_runner,
+        Some(&ws),
+        Some("term-fc"),
+        "last-turn",
+        None,
+        48,
+        2_020_000,
+    )
+    .unwrap();
+    assert_eq!(rep_latest.turn.as_ref().unwrap().id, turn2.id);
+    assert_eq!(rep_latest.turn.as_ref().unwrap().file_count, Some(0));
+    assert!(rep_latest.files.is_empty());
+
+    assert_eq!(rep_latest.available_turns.len(), 2);
+    let avail_t2 = rep_latest
+        .available_turns
+        .iter()
+        .find(|t| t.id == turn2.id)
+        .unwrap();
+    let avail_t1 = rep_latest
+        .available_turns
+        .iter()
+        .find(|t| t.id == turn1.id)
+        .unwrap();
+    assert_eq!(avail_t2.file_count, Some(0));
+    assert_eq!(avail_t1.file_count, Some(2));
+
+    // Stepping to Turn #1 also keeps exact file_count on both turns
+    let rep_t1 = build_recent_report_at(
+        &store,
+        &empty_runner,
+        Some(&ws),
+        Some("term-fc"),
+        "last-turn",
+        Some(turn1.id),
+        48,
+        2_020_000,
+    )
+    .unwrap();
+    assert_eq!(rep_t1.files.len(), 2);
+    assert_eq!(
+        rep_t1
+            .available_turns
+            .iter()
+            .find(|t| t.id == turn1.id)
+            .unwrap()
+            .file_count,
+        Some(2)
+    );
+    assert_eq!(
+        rep_t1
+            .available_turns
+            .iter()
+            .find(|t| t.id == turn2.id)
+            .unwrap()
+            .file_count,
+        Some(0)
+    );
+}
+
+#[test]
+fn test_explicit_terminal_with_zero_turns_does_not_hijack_and_falls_back_to_15m() {
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use p4_herdr_sidecar::recent::{
+        build_recent_report_at, compute_recent_file_diff, now_ms, record_hook_edit,
+        record_turn_end, record_turn_start, snapshot_workspace_files,
+    };
+
+    let dir = tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let ws = make_ws(
+        "ws-non7501",
+        "agent-non7501",
+        &dir.path().to_string_lossy(),
+        "dev_game_agent_non7501",
+        "worker",
+    );
+    store.upsert_workspace(&ws).unwrap();
+
+    let now = now_ms();
+    let t_before_15m = now - 20 * 60 * 1000;
+    let t_in_window = now - 2 * 60 * 1000;
+
+    let rel_other = "Source/OtherHooked.cpp";
+    let rel_polled = "Source/TreePolled.cpp";
+    let rel_disk = "Source/DiskRecent.cpp";
+
+    let path_other = dir.path().join(rel_other);
+    let path_polled = dir.path().join(rel_polled);
+    let path_disk = dir.path().join(rel_disk);
+    fs::create_dir_all(path_other.parent().unwrap()).unwrap();
+
+    fs::write(&path_other, "int other = 0;\n").unwrap();
+    fs::write(&path_polled, "int polled = 0;\n").unwrap();
+    fs::write(&path_disk, "int disk = 0;\nint disk_recent_edit = 1;\n").unwrap();
+
+    let mk_open = |rel: &str, path: &std::path::Path| OpenedFile {
+        depot_file: format!("//Game/main/{rel}"),
+        client_file: Some(format!("//{}/{rel}", ws.p4client)),
+        local_path: Some(path.to_string_lossy().to_string()),
+        rev: Some(1),
+        have_rev: Some(1),
+        head_rev: Some(1),
+        action: "edit".into(),
+        change: "601".into(),
+        file_type: "text".into(),
+        user: "alex".into(),
+        client: ws.p4client.clone(),
+        our_lock: false,
+        other_lock: false,
+        exclusive: false,
+        unresolved: false,
+        other_opens: vec![],
+    };
+
+    // Seed opened cache with TreePolled before the 15m window and capture a baseline tree_poll
+    store
+        .replace_opened_files_for_client(&ws.p4client, &[mk_open(rel_polled, &path_polled)])
+        .unwrap();
+    snapshot_workspace_files(&store, &ws, &[], None, None, "tree_poll", t_before_15m).unwrap();
+
+    // Another terminal (`term-other`) runs a turn and claims OtherHooked.cpp via hooks
+    record_turn_start(&store, &ws, &[], "term-other", "claude", 1, t_in_window).unwrap();
+    record_hook_edit(
+        &store,
+        &ws,
+        &[],
+        &path_other,
+        "pre",
+        Some("term-other"),
+        t_in_window + 100,
+    )
+    .unwrap();
+    fs::write(&path_other, "int other = 0;\nint from_other_term = 1;\n").unwrap();
+    record_hook_edit(
+        &store,
+        &ws,
+        &[],
+        &path_other,
+        "post",
+        Some("term-other"),
+        t_in_window + 200,
+    )
+    .unwrap();
+    record_turn_end(
+        &store,
+        &ws,
+        &[],
+        "term-other",
+        "claude",
+        1,
+        "done",
+        t_in_window + 500,
+    )
+    .unwrap();
+
+    // Workspace-level tree_poll (`terminal_id = None`) observes edit to TreePolled.cpp inside window
+    fs::write(&path_polled, "int polled = 0;\nint polled_change = 1;\n").unwrap();
+    snapshot_workspace_files(&store, &ws, &[], None, None, "tree_poll", t_in_window + 1_000)
+        .unwrap();
+
+    // DiskRecent.cpp is opened with a fresh disk mtime inside the 15m window (no file_revisions yet)
+    store
+        .replace_opened_files_for_client(
+            &ws.p4client,
+            &[
+                mk_open(rel_polled, &path_polled),
+                mk_open(rel_disk, &path_disk),
+            ],
+        )
+        .unwrap();
+
+    let runner = MockP4Runner::default().with_response(
+        "print -q //Game/main/Source/DiskRecent.cpp#1",
+        "int disk = 0;\n",
+    );
+
+    // Query with an explicit non-7501 terminal that has 0 turns
+    let report = build_recent_report_at(
+        &store,
+        &runner,
+        Some(&ws),
+        Some("term-new-non7501"),
+        "last-turn",
+        None,
+        48,
+        now,
+    )
+    .unwrap();
+
+    assert_eq!(report.terminal_id.as_deref(), Some("term-new-non7501"));
+    assert!(
+        report.turn.is_none(),
+        "must not hijack another terminal's turn"
+    );
+    assert!(
+        report.available_turns.is_empty(),
+        "must not surface another terminal's turns: {:?}",
+        report.available_turns
+    );
+    assert_eq!(report.effective_window, "15m");
+    assert_eq!(
+        report.fallback_note.as_deref(),
+        Some("No turn signal yet — showing last 15m window")
+    );
+
+    let returned_paths: Vec<&str> = report.files.iter().map(|f| f.rel_path.as_str()).collect();
+    assert!(
+        returned_paths.contains(&rel_polled),
+        "expected workspace-level tree_poll file in 15m fallback, got: {:?}",
+        returned_paths
+    );
+    assert!(
+        returned_paths.contains(&rel_disk),
+        "expected recent disk-mtime opened file in 15m fallback, got: {:?}",
+        returned_paths
+    );
+    assert!(
+        !returned_paths.contains(&rel_other),
+        "must exclude file claimed exclusively by another terminal's hooks, got: {:?}",
+        returned_paths
+    );
+
+    // Explicit 5m rolling window with --terminal also returns tree_poll + disk-recent files
+    let rep_5m = build_recent_report_at(
+        &store,
+        &runner,
+        Some(&ws),
+        Some("term-new-non7501"),
+        "5m",
+        None,
+        48,
+        now,
+    )
+    .unwrap();
+    let paths_5m: Vec<&str> = rep_5m.files.iter().map(|f| f.rel_path.as_str()).collect();
+    assert!(paths_5m.contains(&rel_polled));
+    assert!(paths_5m.contains(&rel_disk));
+    assert!(!paths_5m.contains(&rel_other));
+
+    // compute_recent_file_diff with --since-ms resolves cleanly for both files
+    let since_15m = now - 15 * 60 * 1000;
+    let diff_polled = compute_recent_file_diff(
+        &store,
+        &runner,
+        &ws,
+        None,
+        Some(rel_polled),
+        None,
+        Some(since_15m),
+        1500,
+    )
+    .unwrap();
+    assert_eq!(diff_polled.diff_basis.as_deref(), Some("window"));
+    assert_eq!(diff_polled.added, 1);
+    assert!(diff_polled
+        .lines
+        .iter()
+        .any(|l| l == "+int polled_change = 1;"));
+
+    let diff_disk = compute_recent_file_diff(
+        &store,
+        &runner,
+        &ws,
+        Some(&format!("//Game/main/{rel_disk}")),
+        None,
+        None,
+        Some(since_15m),
+        1500,
+    )
+    .unwrap();
+    assert_eq!(diff_disk.diff_basis.as_deref(), Some("window"));
+    assert_eq!(diff_disk.added, 1);
+    assert!(diff_disk
+        .lines
+        .iter()
+        .any(|l| l == "+int disk_recent_edit = 1;"));
+}

@@ -1,0 +1,3007 @@
+pub mod diff;
+
+use crate::cli::inspect::{
+    derive_rel_path, is_binary_filetype, resolve_local_disk_path, sanitize_diff_line,
+    FileDiffResult,
+};
+use crate::config::{build_ignore_globset, is_windows_path};
+use crate::p4::{P4Client, P4Runner, P4Scope};
+use crate::store::{
+    AgentTurnRecord, CachedOpenedFile, DepotRevBlobRecord, FileRevisionRecord, Store,
+    TurnFileBaselineRecord, WorkspaceRecord,
+};
+use anyhow::{anyhow, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+pub const BLOCKED_COALESCE_MS: i64 = 60 * 60 * 1000;
+pub const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024;
+pub const MAX_TURNS_PER_WORKSPACE: usize = 200;
+
+const DEFAULT_PRUNE_RETENTION_HOURS: u64 = 48;
+const RECENT_CANDIDATE_LOOKBACK_MS: i64 = 24 * 3600 * 1000;
+const AVAILABLE_TURNS_LIMIT: usize = 25;
+
+pub fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+fn metadata_mtime_ms(meta: &fs::Metadata) -> Option<i64> {
+    let modified = meta.modified().ok()?;
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_millis()).ok(),
+        Err(e) => i64::try_from(e.duration().as_millis()).ok().map(|v| -v),
+    }
+}
+
+pub fn file_mtime_ms(path: &Path) -> Option<i64> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    metadata_mtime_ms(&meta)
+}
+
+fn is_no_have_action(action: &str) -> bool {
+    matches!(action, "add" | "branch" | "import")
+}
+
+fn scope_for_ws(ws: &WorkspaceRecord) -> P4Scope {
+    P4Scope {
+        p4port: Some(ws.p4port.clone()),
+        p4user: Some(ws.p4user.clone()),
+        p4client: Some(ws.p4client.clone()),
+        cwd: Some(PathBuf::from(&ws.root_path)),
+    }
+}
+
+fn resolve_lexical_segments(path_str: &str) -> Option<Vec<String>> {
+    let normalized = path_str.replace('\\', "/");
+    let mut segs: Vec<String> = Vec::new();
+    for part in normalized.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                segs.pop()?;
+            }
+            seg => segs.push(seg.to_string()),
+        }
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(segs)
+    }
+}
+
+fn split_windows_prefix_and_segs(raw: &str) -> Option<(String, Vec<String>)> {
+    let stripped = raw
+        .strip_prefix("\\\\?\\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(raw);
+    let norm = stripped.replace('/', "\\");
+    let bytes = norm.as_bytes();
+
+    let (prefix, rest) = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        (norm[..2].to_ascii_lowercase(), &norm[2..])
+    } else if let Some(after_unc) = norm.strip_prefix("\\\\") {
+        let mut parts = after_unc.splitn(3, '\\');
+        let server = parts.next().filter(|s| !s.is_empty())?;
+        let share = parts.next().filter(|s| !s.is_empty())?;
+        let tail = parts.next().unwrap_or("");
+        (
+            format!(
+                "\\\\{}\\{}",
+                server.to_ascii_lowercase(),
+                share.to_ascii_lowercase()
+            ),
+            tail,
+        )
+    } else {
+        return None;
+    };
+
+    let mut segs: Vec<String> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                segs.pop()?;
+            }
+            seg => segs.push(seg.to_string()),
+        }
+    }
+    Some((prefix, segs))
+}
+
+/// Best-effort canonicalization of the longest existing ancestor prefix of `path`,
+/// so symlinks like macOS `/var` -> `/private/var` match even for non-existent files
+/// or paths containing `..` after non-existent segments.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return c;
+    }
+    let cleaned = if path.to_string_lossy().starts_with('/') {
+        if let Some(segs) = posix_abs_segments(path) {
+            let mut pb = PathBuf::from("/");
+            for s in segs {
+                pb.push(s);
+            }
+            pb
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
+    if let Ok(c) = fs::canonicalize(&cleaned) {
+        return c;
+    }
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = cleaned.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing_tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for part in missing_tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    cleaned
+}
+
+fn posix_abs_segments(path: &Path) -> Option<Vec<String>> {
+    let mut segs: Vec<String> = Vec::new();
+    let mut saw_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {
+                saw_root = true;
+                segs.clear();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                segs.pop()?;
+            }
+            Component::Normal(s) => {
+                segs.push(s.to_string_lossy().to_string());
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    if saw_root {
+        Some(segs)
+    } else {
+        None
+    }
+}
+
+/// Normalize an absolute or workspace-relative file path to a forward-slash relative path
+/// strictly inside `ws.root_path`. Returns `None` if outside root, empty, or escaping via `..`.
+pub fn normalize_rel_path(ws: &WorkspaceRecord, raw_path: &Path) -> Option<String> {
+    let raw_str = raw_path.to_string_lossy();
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if is_windows_path(&ws.root_path) {
+        if is_windows_path(trimmed) {
+            let (root_str, cand_str) = if cfg!(windows) {
+                (
+                    canonicalize_best_effort(Path::new(&ws.root_path))
+                        .to_string_lossy()
+                        .to_string(),
+                    canonicalize_best_effort(Path::new(trimmed))
+                        .to_string_lossy()
+                        .to_string(),
+                )
+            } else {
+                (ws.root_path.clone(), trimmed.to_string())
+            };
+            let (root_prefix, root_segs) = split_windows_prefix_and_segs(&root_str)?;
+            let (raw_prefix, raw_segs) = split_windows_prefix_and_segs(&cand_str)?;
+            if root_prefix != raw_prefix || raw_segs.len() <= root_segs.len() {
+                return None;
+            }
+            for (a, b) in root_segs.iter().zip(raw_segs.iter()) {
+                if !a.eq_ignore_ascii_case(b) {
+                    return None;
+                }
+            }
+            let rel = &raw_segs[root_segs.len()..];
+            if rel.is_empty() {
+                None
+            } else {
+                Some(rel.join("/"))
+            }
+        } else if trimmed.starts_with('/') {
+            // POSIX absolute path cannot live under a Windows root
+            None
+        } else {
+            let segs = resolve_lexical_segments(trimmed)?;
+            Some(segs.join("/"))
+        }
+    } else {
+        if is_windows_path(trimmed) {
+            return None;
+        }
+        if trimmed.starts_with('/') {
+            if !ws.root_path.starts_with('/') {
+                return None;
+            }
+            let canon_root = canonicalize_best_effort(Path::new(&ws.root_path));
+            let canon_raw = canonicalize_best_effort(Path::new(trimmed));
+            let root_segs = posix_abs_segments(&canon_root)?;
+            let raw_segs = posix_abs_segments(&canon_raw)?;
+            if raw_segs.len() <= root_segs.len() || raw_segs[..root_segs.len()] != root_segs[..] {
+                return None;
+            }
+            let rel = &raw_segs[root_segs.len()..];
+            if rel.is_empty() {
+                None
+            } else {
+                Some(rel.join("/"))
+            }
+        } else {
+            let segs = resolve_lexical_segments(trimmed)?;
+            Some(segs.join("/"))
+        }
+    }
+}
+
+fn rel_key(ws: &WorkspaceRecord, rel_path: &str) -> String {
+    if is_windows_path(&ws.root_path) {
+        rel_path.to_ascii_lowercase()
+    } else {
+        rel_path.to_string()
+    }
+}
+
+fn normalized_rel_for_opened(ws: &WorkspaceRecord, f: &CachedOpenedFile) -> Option<String> {
+    if let Some(ref lp) = f.local_path {
+        if !lp.is_empty() {
+            if let Some(rel) = normalize_rel_path(ws, Path::new(lp)) {
+                return Some(rel);
+            }
+        }
+    }
+    let derived = derive_rel_path(
+        ws,
+        &f.depot_path,
+        f.client_file.as_deref(),
+        f.local_path.as_deref(),
+    );
+    normalize_rel_path(ws, Path::new(&derived))
+}
+
+#[derive(Debug, Clone)]
+struct CandidateFile {
+    rel_path: String,
+    depot_path: Option<String>,
+    local_path: String,
+    file_type: Option<String>,
+}
+
+/// Snapshot the current on-disk state of candidate workspace files into `file_revisions` /
+/// `content_blobs`, reusing unchanged revisions via `(existed, mtime_ms, byte_len)` fast-path.
+pub fn snapshot_workspace_files(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    ignore_patterns: &[String],
+    terminal_id: Option<&str>,
+    turn_num: Option<i64>,
+    source: &str,
+    now_ms: i64,
+) -> Result<Vec<FileRevisionRecord>> {
+    let ignore_set = build_ignore_globset(ignore_patterns)?;
+    let mut candidates: BTreeMap<String, CandidateFile> = BTreeMap::new();
+
+    // 1. Opened files from cache
+    for f in store.list_cached_opened_files(Some(&ws.p4client))? {
+        let Some(rel_path) = normalized_rel_for_opened(ws, &f) else {
+            continue;
+        };
+        let local_path = resolve_local_disk_path(ws, &rel_path, f.local_path.as_deref())
+            .to_string_lossy()
+            .to_string();
+        let key = rel_key(ws, &rel_path);
+        candidates.insert(
+            key,
+            CandidateFile {
+                rel_path,
+                depot_path: Some(f.depot_path),
+                local_path,
+                file_type: Some(f.file_type),
+            },
+        );
+    }
+
+    // 2. Distinct recent paths observed in the last 24h
+    for (raw_rel, depot_path, local_path) in
+        store.list_distinct_recent_paths(&ws.id, now_ms.saturating_sub(RECENT_CANDIDATE_LOOKBACK_MS))?
+    {
+        let Some(rel_path) = normalize_rel_path(ws, Path::new(&raw_rel)) else {
+            continue;
+        };
+        let key = rel_key(ws, &rel_path);
+        candidates
+            .entry(key)
+            .and_modify(|c| {
+                if c.depot_path.is_none() && depot_path.is_some() {
+                    c.depot_path = depot_path.clone();
+                }
+            })
+            .or_insert_with(|| CandidateFile {
+                local_path: if local_path.is_empty() {
+                    Path::new(&ws.root_path)
+                        .join(&rel_path)
+                        .to_string_lossy()
+                        .to_string()
+                } else {
+                    local_path
+                },
+                rel_path,
+                depot_path,
+                file_type: None,
+            });
+    }
+
+    // 3. Latest turn's baselines for this workspace
+    if let Some(latest_turn) = store.list_turns(None, Some(&ws.id), 1)?.into_iter().next() {
+        for b in store.list_turn_baselines(latest_turn.id)? {
+            let Some(rel_path) = normalize_rel_path(ws, Path::new(&b.rel_path)) else {
+                continue;
+            };
+            let key = rel_key(ws, &rel_path);
+            candidates
+                .entry(key)
+                .and_modify(|c| {
+                    if c.depot_path.is_none() && b.depot_path.is_some() {
+                        c.depot_path = b.depot_path.clone();
+                    }
+                })
+                .or_insert_with(|| CandidateFile {
+                    local_path: if b.local_path.is_empty() {
+                        Path::new(&ws.root_path)
+                            .join(&rel_path)
+                            .to_string_lossy()
+                            .to_string()
+                    } else {
+                        b.local_path
+                    },
+                    rel_path,
+                    depot_path: b.depot_path,
+                    file_type: None,
+                });
+        }
+    }
+
+    let mut out = Vec::with_capacity(candidates.len());
+
+    for cand in candidates.into_values() {
+        if ignore_set.is_match(&cand.rel_path) {
+            continue;
+        }
+        let disk_path = resolve_local_disk_path(ws, &cand.rel_path, Some(&cand.local_path));
+        let disk_path_str = disk_path.to_string_lossy().to_string();
+        let latest = store.latest_file_revision(&ws.id, &cand.rel_path)?;
+
+        match fs::metadata(&disk_path) {
+            Ok(meta) if meta.is_file() => {
+                let cur_mtime = metadata_mtime_ms(&meta).unwrap_or(now_ms);
+                let cur_len = meta.len() as i64;
+
+                // Fast-path: reuse latest revision when existed + mtime_ms + byte_len match
+                if let Some(prev) = latest {
+                    if prev.existed && prev.mtime_ms == cur_mtime && prev.byte_len == cur_len {
+                        out.push(prev);
+                        continue;
+                    }
+                }
+
+                let known_binary = cand
+                    .file_type
+                    .as_deref()
+                    .is_some_and(is_binary_filetype);
+                let (blob_sha, is_binary, actual_len) =
+                    if known_binary || meta.len() > MAX_SNAPSHOT_BYTES {
+                        (None, true, cur_len)
+                    } else {
+                        match fs::read(&disk_path) {
+                            Ok(bytes) => {
+                                let blen = bytes.len() as i64;
+                                if bytes.len() as u64 > MAX_SNAPSHOT_BYTES
+                                    || bytes.contains(&0u8)
+                                    || std::str::from_utf8(&bytes).is_err()
+                                {
+                                    (None, true, blen)
+                                } else {
+                                    let sha = store.put_content_blob(&bytes)?;
+                                    (Some(sha), false, blen)
+                                }
+                            }
+                            Err(_) => continue,
+                        }
+                    };
+
+                let mut rec = FileRevisionRecord {
+                    id: 0,
+                    workspace_id: ws.id.clone(),
+                    depot_path: cand.depot_path,
+                    rel_path: cand.rel_path,
+                    local_path: disk_path_str,
+                    blob_sha,
+                    existed: true,
+                    is_binary,
+                    mtime_ms: cur_mtime,
+                    byte_len: actual_len,
+                    observed_at_ms: now_ms,
+                    terminal_id: terminal_id.map(str::to_string),
+                    turn_num,
+                    source: source.to_string(),
+                };
+                rec.id = store.insert_file_revision(&rec)?;
+                out.push(rec);
+            }
+            _ => {
+                // Missing on disk: record deletion if latest had existed == true or none
+                if let Some(prev) = latest {
+                    if !prev.existed {
+                        out.push(prev);
+                        continue;
+                    }
+                    let mut rec = FileRevisionRecord {
+                        id: 0,
+                        workspace_id: ws.id.clone(),
+                        depot_path: cand.depot_path.or(prev.depot_path),
+                        rel_path: cand.rel_path,
+                        local_path: disk_path_str,
+                        blob_sha: None,
+                        existed: false,
+                        is_binary: false,
+                        mtime_ms: now_ms,
+                        byte_len: 0,
+                        observed_at_ms: now_ms,
+                        terminal_id: terminal_id.map(str::to_string),
+                        turn_num,
+                        source: source.to_string(),
+                    };
+                    rec.id = store.insert_file_revision(&rec)?;
+                    out.push(rec);
+                } else {
+                    let mut rec = FileRevisionRecord {
+                        id: 0,
+                        workspace_id: ws.id.clone(),
+                        depot_path: cand.depot_path,
+                        rel_path: cand.rel_path,
+                        local_path: disk_path_str,
+                        blob_sha: None,
+                        existed: false,
+                        is_binary: false,
+                        mtime_ms: now_ms,
+                        byte_len: 0,
+                        observed_at_ms: now_ms,
+                        terminal_id: terminal_id.map(str::to_string),
+                        turn_num,
+                        source: source.to_string(),
+                    };
+                    rec.id = store.insert_file_revision(&rec)?;
+                    out.push(rec);
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Begin or continue a logical agent turn, snapshot candidate workspace files, record
+/// `INSERT OR IGNORE` turn baselines (preserving pre-block baselines), and opportunistically prune.
+pub fn record_turn_start(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    ignore_patterns: &[String],
+    terminal_id: &str,
+    agent_name: &str,
+    raw_turn: i64,
+    now_ms: i64,
+) -> Result<(AgentTurnRecord, bool)> {
+    record_turn_start_with_retention(
+        store,
+        ws,
+        ignore_patterns,
+        terminal_id,
+        agent_name,
+        raw_turn,
+        now_ms,
+        DEFAULT_PRUNE_RETENTION_HOURS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_turn_start_with_retention(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    ignore_patterns: &[String],
+    terminal_id: &str,
+    agent_name: &str,
+    raw_turn: i64,
+    now_ms: i64,
+    retention_hours: u64,
+) -> Result<(AgentTurnRecord, bool)> {
+    let (turn, created) = store.begin_or_continue_turn(
+        terminal_id,
+        agent_name,
+        Some(&ws.id),
+        raw_turn,
+        now_ms,
+        BLOCKED_COALESCE_MS,
+    )?;
+
+    let revisions = snapshot_workspace_files(
+        store,
+        ws,
+        ignore_patterns,
+        Some(terminal_id),
+        Some(turn.logical_turn),
+        "turn_start",
+        now_ms,
+    )?;
+
+    let baselines: Vec<TurnFileBaselineRecord> = revisions
+        .iter()
+        .map(|rev| TurnFileBaselineRecord {
+            turn_id: turn.id,
+            rel_path: rev.rel_path.clone(),
+            depot_path: rev.depot_path.clone(),
+            local_path: rev.local_path.clone(),
+            baseline_sha: rev.blob_sha.clone(),
+            existed: rev.existed,
+        })
+        .collect();
+    if !baselines.is_empty() {
+        store.upsert_turn_baselines(turn.id, &baselines)?;
+    }
+
+    let _ = store.prune_recent_history(retention_hours, MAX_TURNS_PER_WORKSPACE, now_ms);
+
+    Ok((turn, created))
+}
+
+/// Finish an agent turn and snapshot candidate workspace files with source `"turn_end"`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_turn_end(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    ignore_patterns: &[String],
+    terminal_id: &str,
+    agent_name: &str,
+    raw_turn: i64,
+    end_state: &str,
+    now_ms: i64,
+) -> Result<AgentTurnRecord> {
+    let turn = store.finish_turn(
+        terminal_id,
+        agent_name,
+        Some(&ws.id),
+        raw_turn,
+        end_state,
+        now_ms,
+    )?;
+    let _ = snapshot_workspace_files(
+        store,
+        ws,
+        ignore_patterns,
+        Some(terminal_id),
+        Some(turn.logical_turn),
+        "turn_end",
+        now_ms,
+    )?;
+    Ok(turn)
+}
+
+/// Record a pre- or post-edit hook snapshot for a single file (opened or unopened).
+/// On `phase == "pre"` during an active `working` turn, also inserts an `INSERT OR IGNORE`
+/// baseline so first-touched unopened files get exact pre-edit baselines.
+pub fn record_hook_edit(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    ignore_patterns: &[String],
+    path: &Path,
+    phase: &str,
+    terminal_id: Option<&str>,
+    now_ms: i64,
+) -> Result<Option<FileRevisionRecord>> {
+    let Some(rel_path) = normalize_rel_path(ws, path) else {
+        return Ok(None);
+    };
+    let ignore_set = build_ignore_globset(ignore_patterns)?;
+    if ignore_set.is_match(&rel_path) {
+        return Ok(None);
+    }
+
+    let target_key = rel_key(ws, &rel_path);
+    let opened_match = store
+        .list_cached_opened_files(Some(&ws.p4client))?
+        .into_iter()
+        .find(|f| {
+            normalized_rel_for_opened(ws, f)
+                .map(|r| rel_key(ws, &r) == target_key)
+                .unwrap_or(false)
+        });
+
+    let depot_path = opened_match
+        .as_ref()
+        .map(|o| o.depot_path.clone())
+        .or_else(|| {
+            store
+                .latest_file_revision(&ws.id, &rel_path)
+                .ok()
+                .flatten()
+                .and_then(|r| r.depot_path)
+        });
+    let file_type = opened_match.as_ref().map(|o| o.file_type.as_str());
+
+    let disk_path = resolve_local_disk_path(
+        ws,
+        &rel_path,
+        opened_match.as_ref().and_then(|o| o.local_path.as_deref()),
+    );
+    let disk_path_str = disk_path.to_string_lossy().to_string();
+
+    let (existed, is_binary, blob_sha, mtime_ms, byte_len) = match fs::metadata(&disk_path) {
+        Ok(meta) if meta.is_file() => {
+            let mtime = metadata_mtime_ms(&meta).unwrap_or(now_ms);
+            let len = meta.len() as i64;
+            if file_type.is_some_and(is_binary_filetype) || meta.len() > MAX_SNAPSHOT_BYTES {
+                (true, true, None, mtime, len)
+            } else {
+                match fs::read(&disk_path) {
+                    Ok(bytes) => {
+                        let blen = bytes.len() as i64;
+                        if bytes.len() as u64 > MAX_SNAPSHOT_BYTES
+                            || bytes.contains(&0u8)
+                            || std::str::from_utf8(&bytes).is_err()
+                        {
+                            (true, true, None, mtime, blen)
+                        } else {
+                            let sha = store.put_content_blob(&bytes)?;
+                            (true, false, Some(sha), mtime, blen)
+                        }
+                    }
+                    Err(_) => (false, false, None, now_ms, 0),
+                }
+            }
+        }
+        _ => (false, false, None, now_ms, 0),
+    };
+
+    let active_turn = if let Some(tid) = terminal_id {
+        store
+            .list_turns(Some(tid), None, 1)?
+            .into_iter()
+            .next()
+            .filter(|t| {
+                t.status == "working"
+                    && t.workspace_id
+                        .as_deref()
+                        .map_or(true, |wid| wid == ws.id)
+            })
+    } else {
+        None
+    };
+
+    let norm_phase = phase.trim().to_ascii_lowercase();
+    let mut rec = FileRevisionRecord {
+        id: 0,
+        workspace_id: ws.id.clone(),
+        depot_path: depot_path.clone(),
+        rel_path: rel_path.clone(),
+        local_path: disk_path_str.clone(),
+        blob_sha: blob_sha.clone(),
+        existed,
+        is_binary,
+        mtime_ms,
+        byte_len,
+        observed_at_ms: now_ms,
+        terminal_id: terminal_id.map(str::to_string),
+        turn_num: active_turn.as_ref().map(|t| t.logical_turn),
+        source: format!("hook_{norm_phase}"),
+    };
+    rec.id = store.insert_file_revision(&rec)?;
+
+    if norm_phase == "pre" {
+        if let Some(ref turn) = active_turn {
+            store.upsert_turn_baselines(
+                turn.id,
+                &[TurnFileBaselineRecord {
+                    turn_id: turn.id,
+                    rel_path,
+                    depot_path,
+                    local_path: disk_path_str,
+                    baseline_sha: blob_sha,
+                    existed,
+                }],
+            )?;
+        }
+    }
+
+    Ok(Some(rec))
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedBaseline {
+    pub sha: Option<String>,
+    pub text: Option<String>,
+    pub existed: bool,
+    pub is_binary: bool,
+    pub source: String,
+    pub mtime_ms: Option<i64>,
+    pub byte_len: Option<i64>,
+}
+
+fn load_blob_text(store: &Store, sha: &str) -> Result<Option<String>> {
+    match store.get_content_blob(sha)? {
+        Some(bytes) => match String::from_utf8(bytes) {
+            Ok(s) => Ok(Some(s)),
+            Err(_) => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+fn resolve_p4_have_baseline(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws: &WorkspaceRecord,
+    rel_path: &str,
+    opened: &CachedOpenedFile,
+    now_ms: i64,
+) -> Result<Option<ResolvedBaseline>> {
+    let Some(rev) = opened.have_rev else {
+        return Ok(None);
+    };
+    if rev <= 0 || is_no_have_action(&opened.action) {
+        return Ok(None);
+    }
+
+    if let Some(cached) = store.get_depot_rev_blob(&opened.depot_path, rev)? {
+        if cached.is_binary || cached.blob_sha.is_none() {
+            return Ok(Some(ResolvedBaseline {
+                sha: None,
+                text: None,
+                existed: true,
+                is_binary: true,
+                source: "p4_have".to_string(),
+                mtime_ms: None,
+                byte_len: Some(cached.byte_len),
+            }));
+        }
+        if let Some(ref sha) = cached.blob_sha {
+            if let Some(text) = load_blob_text(store, sha)? {
+                return Ok(Some(ResolvedBaseline {
+                    sha: Some(sha.clone()),
+                    text: Some(text),
+                    existed: true,
+                    is_binary: false,
+                    source: "p4_have".to_string(),
+                    mtime_ms: None,
+                    byte_len: Some(cached.byte_len),
+                }));
+            }
+        }
+    }
+
+    // Cache miss: enforce binary filetype & 1 MiB local size OOM guard before calling `p4 print`
+    let disk_path = resolve_local_disk_path(ws, rel_path, opened.local_path.as_deref());
+    let local_len = fs::metadata(&disk_path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len());
+
+    if is_binary_filetype(&opened.file_type) || local_len.is_some_and(|l| l > MAX_SNAPSHOT_BYTES) {
+        store.put_depot_rev_blob(&DepotRevBlobRecord {
+            depot_path: opened.depot_path.clone(),
+            have_rev: rev,
+            blob_sha: None,
+            is_binary: true,
+            byte_len: local_len.unwrap_or(0) as i64,
+            fetched_at_ms: now_ms,
+        })?;
+        return Ok(Some(ResolvedBaseline {
+            sha: None,
+            text: None,
+            existed: true,
+            is_binary: true,
+            source: "p4_have".to_string(),
+            mtime_ms: None,
+            byte_len: local_len.map(|l| l as i64),
+        }));
+    }
+
+    let p4 = P4Client::new(runner, scope_for_ws(ws));
+    let rev_spec = format!("{}#{}", opened.depot_path, rev);
+    match p4.print_file(&rev_spec) {
+        Ok(printed) => {
+            let bytes = printed.as_bytes();
+            let blen = bytes.len() as i64;
+            if bytes.len() as u64 > MAX_SNAPSHOT_BYTES || bytes.contains(&0u8) {
+                store.put_depot_rev_blob(&DepotRevBlobRecord {
+                    depot_path: opened.depot_path.clone(),
+                    have_rev: rev,
+                    blob_sha: None,
+                    is_binary: true,
+                    byte_len: blen,
+                    fetched_at_ms: now_ms,
+                })?;
+                Ok(Some(ResolvedBaseline {
+                    sha: None,
+                    text: None,
+                    existed: true,
+                    is_binary: true,
+                    source: "p4_have".to_string(),
+                    mtime_ms: None,
+                    byte_len: Some(blen),
+                }))
+            } else {
+                let sha = store.put_content_blob(bytes)?;
+                store.put_depot_rev_blob(&DepotRevBlobRecord {
+                    depot_path: opened.depot_path.clone(),
+                    have_rev: rev,
+                    blob_sha: Some(sha.clone()),
+                    is_binary: false,
+                    byte_len: blen,
+                    fetched_at_ms: now_ms,
+                })?;
+                Ok(Some(ResolvedBaseline {
+                    sha: Some(sha),
+                    text: Some(printed),
+                    existed: true,
+                    is_binary: false,
+                    source: "p4_have".to_string(),
+                    mtime_ms: None,
+                    byte_len: Some(blen),
+                }))
+            }
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn baseline_from_revision(
+    store: &Store,
+    rev: &FileRevisionRecord,
+    source_label: &str,
+) -> Result<Option<ResolvedBaseline>> {
+    if !rev.existed {
+        return Ok(Some(ResolvedBaseline {
+            sha: None,
+            text: Some(String::new()),
+            existed: false,
+            is_binary: false,
+            source: "new_file".to_string(),
+            mtime_ms: Some(rev.mtime_ms),
+            byte_len: Some(0),
+        }));
+    }
+    if rev.is_binary || rev.blob_sha.is_none() {
+        return Ok(Some(ResolvedBaseline {
+            sha: None,
+            text: None,
+            existed: true,
+            is_binary: true,
+            source: source_label.to_string(),
+            mtime_ms: Some(rev.mtime_ms),
+            byte_len: Some(rev.byte_len),
+        }));
+    }
+    if let Some(ref sha) = rev.blob_sha {
+        if let Some(text) = load_blob_text(store, sha)? {
+            return Ok(Some(ResolvedBaseline {
+                sha: Some(sha.clone()),
+                text: Some(text),
+                existed: true,
+                is_binary: false,
+                source: source_label.to_string(),
+                mtime_ms: Some(rev.mtime_ms),
+                byte_len: Some(rev.byte_len),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// 5-step baseline resolution for a file within a specific agent turn:
+/// 1. `turn_file_baselines` entry (`"turn_start"`, or `"new_file"` if `existed == false`)
+/// 2. Latest `file_revisions` at or before `turn.started_at_ms` (`"prior_rev"`)
+/// 3. Earliest `hook_pre` revision during this turn (`"hook_pre"`)
+/// 4. Guarded/cached `p4 print <depot>#<have_rev>` (`"p4_have"`)
+/// 5. Empty baseline (`"new_file"`)
+pub fn resolve_baseline_for_turn(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws: &WorkspaceRecord,
+    turn: &AgentTurnRecord,
+    rel_path: &str,
+    opened_meta: Option<&CachedOpenedFile>,
+) -> Result<ResolvedBaseline> {
+    let baselines = store.list_turn_baselines(turn.id)?;
+    let baseline_map: HashMap<String, TurnFileBaselineRecord> = baselines
+        .into_iter()
+        .map(|b| (rel_key(ws, &b.rel_path), b))
+        .collect();
+    let turn_revs = store.list_recent_file_revisions(&ws.id, turn.started_at_ms, None)?;
+    resolve_baseline_for_turn_cached(
+        store,
+        runner,
+        ws,
+        turn,
+        rel_path,
+        opened_meta,
+        &baseline_map,
+        &turn_revs,
+        now_ms(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_baseline_for_turn_cached(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws: &WorkspaceRecord,
+    turn: &AgentTurnRecord,
+    rel_path: &str,
+    opened_meta: Option<&CachedOpenedFile>,
+    baseline_map: &HashMap<String, TurnFileBaselineRecord>,
+    turn_revs: &[FileRevisionRecord],
+    now: i64,
+) -> Result<ResolvedBaseline> {
+    let target_key = rel_key(ws, rel_path);
+
+    // Step 1: turn_file_baselines entry
+    if let Some(b) = baseline_map.get(&target_key) {
+        if !b.existed {
+            return Ok(ResolvedBaseline {
+                sha: None,
+                text: Some(String::new()),
+                existed: false,
+                is_binary: false,
+                source: "new_file".to_string(),
+                mtime_ms: None,
+                byte_len: Some(0),
+            });
+        }
+        let prior_meta = store
+            .latest_file_revision_at_or_before(&ws.id, rel_path, turn.started_at_ms)
+            .ok()
+            .flatten();
+        if let Some(ref sha) = b.baseline_sha {
+            if let Some(text) = load_blob_text(store, sha)? {
+                return Ok(ResolvedBaseline {
+                    sha: Some(sha.clone()),
+                    text: Some(text),
+                    existed: true,
+                    is_binary: false,
+                    source: "turn_start".to_string(),
+                    mtime_ms: prior_meta.as_ref().map(|r| r.mtime_ms),
+                    byte_len: prior_meta.as_ref().map(|r| r.byte_len),
+                });
+            }
+        } else {
+            return Ok(ResolvedBaseline {
+                sha: None,
+                text: None,
+                existed: true,
+                is_binary: true,
+                source: "turn_start".to_string(),
+                mtime_ms: prior_meta.as_ref().map(|r| r.mtime_ms),
+                byte_len: prior_meta.as_ref().map(|r| r.byte_len),
+            });
+        }
+    }
+
+    // Step 2: Latest file_revisions with observed_at_ms <= turn.started_at_ms
+    if let Some(rev) = store.latest_file_revision_at_or_before(&ws.id, rel_path, turn.started_at_ms)?
+    {
+        if let Some(res) = baseline_from_revision(store, &rev, "prior_rev")? {
+            return Ok(res);
+        }
+    }
+
+    // Step 3: Earliest source == "hook_pre" revision during this turn
+    let end_cutoff = turn.ended_at_ms.unwrap_or(i64::MAX);
+    let hook_pre = turn_revs
+        .iter()
+        .find(|r| {
+            rel_key(ws, &r.rel_path) == target_key
+                && r.source == "hook_pre"
+                && r.observed_at_ms <= end_cutoff
+                && r.terminal_id.as_deref() == Some(turn.terminal_id.as_str())
+        })
+        .or_else(|| {
+            turn_revs.iter().find(|r| {
+                rel_key(ws, &r.rel_path) == target_key
+                    && r.source == "hook_pre"
+                    && r.observed_at_ms <= end_cutoff
+            })
+        });
+    if let Some(rev) = hook_pre {
+        if let Some(res) = baseline_from_revision(store, rev, "hook_pre")? {
+            return Ok(res);
+        }
+    }
+
+    // Step 4: Guarded/cached p4 print #<have_rev>
+    if let Some(opened) = opened_meta {
+        if let Some(res) = resolve_p4_have_baseline(store, runner, ws, rel_path, opened, now)? {
+            return Ok(res);
+        }
+    }
+
+    // Step 5: Empty baseline ("new_file")
+    Ok(ResolvedBaseline {
+        sha: None,
+        text: Some(String::new()),
+        existed: false,
+        is_binary: false,
+        source: "new_file".to_string(),
+        mtime_ms: None,
+        byte_len: Some(0),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_baseline_for_since_ms(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws: &WorkspaceRecord,
+    since_ms: i64,
+    rel_path: &str,
+    opened_meta: Option<&CachedOpenedFile>,
+    in_window_revs: Option<&[FileRevisionRecord]>,
+    now: i64,
+) -> Result<ResolvedBaseline> {
+    if let Some(rev) = store.latest_file_revision_at_or_before(&ws.id, rel_path, since_ms)? {
+        if let Some(res) = baseline_from_revision(store, &rev, "prior_rev")? {
+            return Ok(res);
+        }
+    }
+
+    let target_key = rel_key(ws, rel_path);
+    let owned_revs;
+    let revs = match in_window_revs {
+        Some(r) => r,
+        None => {
+            owned_revs = store.list_recent_file_revisions(&ws.id, since_ms, None)?;
+            &owned_revs
+        }
+    };
+    if let Some(rev) = revs
+        .iter()
+        .find(|r| rel_key(ws, &r.rel_path) == target_key && r.source == "hook_pre")
+    {
+        if let Some(res) = baseline_from_revision(store, rev, "hook_pre")? {
+            return Ok(res);
+        }
+    }
+
+    if let Some(opened) = opened_meta {
+        if let Some(res) = resolve_p4_have_baseline(store, runner, ws, rel_path, opened, now)? {
+            return Ok(res);
+        }
+    }
+
+    Ok(ResolvedBaseline {
+        sha: None,
+        text: Some(String::new()),
+        existed: false,
+        is_binary: false,
+        source: "new_file".to_string(),
+        mtime_ms: None,
+        byte_len: Some(0),
+    })
+}
+
+#[derive(Debug, Clone)]
+struct AfterState {
+    sha: Option<String>,
+    text: Option<String>,
+    existed: bool,
+    is_binary: bool,
+    mtime_ms: Option<i64>,
+    byte_len: Option<i64>,
+}
+
+fn read_live_after_state(
+    disk_path: &Path,
+    file_type: Option<&str>,
+) -> Result<AfterState> {
+    match fs::metadata(disk_path) {
+        Ok(meta) if meta.is_file() => {
+            let mtime = metadata_mtime_ms(&meta);
+            let len = meta.len() as i64;
+            if file_type.is_some_and(is_binary_filetype) || meta.len() > MAX_SNAPSHOT_BYTES {
+                return Ok(AfterState {
+                    sha: None,
+                    text: None,
+                    existed: true,
+                    is_binary: true,
+                    mtime_ms: mtime,
+                    byte_len: Some(len),
+                });
+            }
+            match fs::read(disk_path) {
+                Ok(bytes) => {
+                    let blen = bytes.len() as i64;
+                    if bytes.len() as u64 > MAX_SNAPSHOT_BYTES || bytes.contains(&0u8) {
+                        return Ok(AfterState {
+                            sha: None,
+                            text: None,
+                            existed: true,
+                            is_binary: true,
+                            mtime_ms: mtime,
+                            byte_len: Some(blen),
+                        });
+                    }
+                    match String::from_utf8(bytes) {
+                        Ok(text) => {
+                            use sha2::{Digest, Sha256};
+                            let mut hasher = Sha256::new();
+                            hasher.update(text.as_bytes());
+                            let sha = format!("{:x}", hasher.finalize());
+                            Ok(AfterState {
+                                sha: Some(sha),
+                                text: Some(text),
+                                existed: true,
+                                is_binary: false,
+                                mtime_ms: mtime,
+                                byte_len: Some(blen),
+                            })
+                        }
+                        Err(_) => Ok(AfterState {
+                            sha: None,
+                            text: None,
+                            existed: true,
+                            is_binary: true,
+                            mtime_ms: mtime,
+                            byte_len: Some(blen),
+                        }),
+                    }
+                }
+                Err(_) => Ok(AfterState {
+                    sha: None,
+                    text: Some(String::new()),
+                    existed: false,
+                    is_binary: false,
+                    mtime_ms: None,
+                    byte_len: Some(0),
+                }),
+            }
+        }
+        _ => Ok(AfterState {
+            sha: None,
+            text: Some(String::new()),
+            existed: false,
+            is_binary: false,
+            mtime_ms: None,
+            byte_len: Some(0),
+        }),
+    }
+}
+
+fn read_revision_after_state(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    rel_path: &str,
+    cutoff_ms: i64,
+    baseline: Option<&ResolvedBaseline>,
+) -> Result<AfterState> {
+    if let Some(rev) = store.latest_file_revision_at_or_before(&ws.id, rel_path, cutoff_ms)? {
+        if !rev.existed {
+            return Ok(AfterState {
+                sha: None,
+                text: Some(String::new()),
+                existed: false,
+                is_binary: false,
+                mtime_ms: Some(rev.mtime_ms),
+                byte_len: Some(0),
+            });
+        }
+        if rev.is_binary || rev.blob_sha.is_none() {
+            return Ok(AfterState {
+                sha: None,
+                text: None,
+                existed: true,
+                is_binary: true,
+                mtime_ms: Some(rev.mtime_ms),
+                byte_len: Some(rev.byte_len),
+            });
+        }
+        if let Some(ref sha) = rev.blob_sha {
+            if let Some(text) = load_blob_text(store, sha)? {
+                return Ok(AfterState {
+                    sha: Some(sha.clone()),
+                    text: Some(text),
+                    existed: true,
+                    is_binary: false,
+                    mtime_ms: Some(rev.mtime_ms),
+                    byte_len: Some(rev.byte_len),
+                });
+            }
+        }
+    }
+    // Never fall back to live disk for historical turns: if no revision existed at or
+    // before cutoff_ms, mirror the baseline so unchanged/future files are omitted.
+    if let Some(base) = baseline {
+        return Ok(AfterState {
+            sha: base.sha.clone(),
+            text: base.text.clone(),
+            existed: base.existed,
+            is_binary: base.is_binary,
+            mtime_ms: base.mtime_ms,
+            byte_len: base.byte_len,
+        });
+    }
+    Ok(AfterState {
+        sha: None,
+        text: None,
+        existed: false,
+        is_binary: false,
+        mtime_ms: None,
+        byte_len: None,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentTurnSummary {
+    pub id: i64,
+    pub logical_turn: i64,
+    pub terminal_id: String,
+    pub agent_name: String,
+    pub workspace_id: Option<String>,
+    pub status: String,
+    pub end_state: Option<String>,
+    pub started_at_ms: i64,
+    pub ended_at_ms: Option<i64>,
+    pub is_live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<usize>,
+}
+
+impl RecentTurnSummary {
+    fn from_record(r: &AgentTurnRecord, file_count: Option<usize>) -> Self {
+        let is_live = r.status == "working" || r.status == "blocked";
+        Self {
+            id: r.id,
+            logical_turn: r.logical_turn,
+            terminal_id: r.terminal_id.clone(),
+            agent_name: r.agent_name.clone(),
+            workspace_id: r.workspace_id.clone(),
+            status: r.status.clone(),
+            end_state: r.end_state.clone(),
+            started_at_ms: r.started_at_ms,
+            ended_at_ms: r.ended_at_ms,
+            is_live,
+            file_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentFileChange {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub p4client: String,
+    pub depot_path: Option<String>,
+    pub rel_path: String,
+    pub local_path: String,
+    pub action: String,
+    pub cl: String,
+    pub file_type: String,
+    pub is_opened: bool,
+    pub is_binary: bool,
+    pub existed_before: bool,
+    pub existed_after: bool,
+    pub added: usize,
+    pub deleted: usize,
+    pub modified_at_ms: Option<i64>,
+    pub baseline_sha: Option<String>,
+    pub current_sha: Option<String>,
+    pub baseline_source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentReport {
+    pub generated_at: String,
+    pub window: String,
+    pub effective_window: String,
+    pub fallback_note: Option<String>,
+    pub terminal_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub workspace_name: Option<String>,
+    pub turn: Option<RecentTurnSummary>,
+    pub available_turns: Vec<RecentTurnSummary>,
+    pub files: Vec<RecentFileChange>,
+}
+
+fn infer_action(
+    opened: Option<&CachedOpenedFile>,
+    existed_before: bool,
+    existed_after: bool,
+) -> String {
+    if let Some(o) = opened {
+        return o.action.clone();
+    }
+    match (existed_before, existed_after) {
+        (false, true) => "add".to_string(),
+        (true, false) => "delete".to_string(),
+        _ => "edit".to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_file_change(
+    ws: &WorkspaceRecord,
+    rel_path: &str,
+    local_path: &str,
+    depot_fallback: Option<&str>,
+    opened: Option<&CachedOpenedFile>,
+    baseline: &ResolvedBaseline,
+    after: &AfterState,
+    window_start_ms: Option<i64>,
+) -> Option<RecentFileChange> {
+    if !baseline.existed && !after.existed {
+        return None;
+    }
+
+    let is_binary = baseline.is_binary || after.is_binary;
+    let (added, deleted) = if is_binary {
+        if baseline.existed == after.existed {
+            let same_meta = baseline.mtime_ms.is_some()
+                && baseline.mtime_ms == after.mtime_ms
+                && baseline.byte_len == after.byte_len;
+            if same_meta {
+                return None;
+            }
+            if baseline.mtime_ms.is_none() {
+                if after.mtime_ms.is_none() && baseline.byte_len == after.byte_len {
+                    return None;
+                }
+                if let (Some(start), Some(cur_m)) = (window_start_ms, after.mtime_ms) {
+                    if cur_m < start {
+                        return None;
+                    }
+                }
+            }
+        }
+        (0, 0)
+    } else {
+        if baseline.existed == after.existed
+            && baseline.sha.is_some()
+            && baseline.sha == after.sha
+        {
+            return None;
+        }
+        let old_text = baseline.text.as_deref().unwrap_or("");
+        let new_text = after.text.as_deref().unwrap_or("");
+        let diff_out = diff::compute_unified_diff(old_text, new_text, 0);
+        if baseline.existed == after.existed
+            && diff_out.added == 0
+            && diff_out.deleted == 0
+            && diff_out.lines.is_empty()
+        {
+            return None;
+        }
+        (diff_out.added, diff_out.deleted)
+    };
+
+    let depot_path = opened
+        .map(|o| o.depot_path.clone())
+        .or_else(|| depot_fallback.map(str::to_string));
+    let cl = opened.map(|o| o.cl_number.clone()).unwrap_or_default();
+    let file_type = opened
+        .map(|o| o.file_type.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if is_binary {
+                "binary".to_string()
+            } else {
+                "text".to_string()
+            }
+        });
+    let action = infer_action(opened, baseline.existed, after.existed);
+
+    Some(RecentFileChange {
+        workspace_id: ws.id.clone(),
+        workspace_name: ws.name.clone(),
+        p4client: ws.p4client.clone(),
+        depot_path,
+        rel_path: rel_path.to_string(),
+        local_path: local_path.to_string(),
+        action,
+        cl,
+        file_type,
+        is_opened: opened.is_some(),
+        is_binary,
+        existed_before: baseline.existed,
+        existed_after: after.existed,
+        added,
+        deleted,
+        modified_at_ms: after.mtime_ms,
+        baseline_sha: baseline.sha.clone(),
+        current_sha: after.sha.clone(),
+        baseline_source: baseline.source.clone(),
+    })
+}
+
+fn rolling_window_since_ms(window: &str, now: i64, retention_hours: u64) -> Option<i64> {
+    match window {
+        "5m" => Some(now.saturating_sub(5 * 60 * 1000)),
+        "15m" => Some(now.saturating_sub(15 * 60 * 1000)),
+        "1h" => Some(now.saturating_sub(60 * 60 * 1000)),
+        "all" => {
+            let ret_ms = retention_hours.min((i64::MAX / 3_600_000) as u64) as i64 * 3_600_000;
+            Some(now.saturating_sub(ret_ms))
+        }
+        _ => None,
+    }
+}
+
+/// Build a structured recent-changes report for either an agent turn (`last-turn`, `live`,
+/// or explicit `turn_id`) or a rolling time window (`5m`, `15m`, `1h`, `all`).
+pub fn build_recent_report(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws_filter: Option<&WorkspaceRecord>,
+    terminal_filter: Option<&str>,
+    window: &str,
+    explicit_turn_id: Option<i64>,
+    retention_hours: u64,
+) -> Result<RecentReport> {
+    build_recent_report_at(
+        store,
+        runner,
+        ws_filter,
+        terminal_filter,
+        window,
+        explicit_turn_id,
+        retention_hours,
+        now_ms(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_recent_report_at(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws_filter: Option<&WorkspaceRecord>,
+    terminal_filter: Option<&str>,
+    window: &str,
+    explicit_turn_id: Option<i64>,
+    retention_hours: u64,
+    now: i64,
+) -> Result<RecentReport> {
+    let norm_window = {
+        let trimmed = window.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            "last-turn".to_string()
+        } else {
+            trimmed
+        }
+    };
+
+    if explicit_turn_id.is_none()
+        && !matches!(
+            norm_window.as_str(),
+            "last-turn" | "live" | "5m" | "15m" | "1h" | "all"
+        )
+    {
+        return Err(anyhow!(
+            "unsupported --window `{window}`; expected one of: last-turn, live, 5m, 15m, 1h, all"
+        ));
+    }
+
+    let ws_id_filter = ws_filter.map(|w| w.id.as_str());
+    let mut raw_turns = store.list_turns(terminal_filter, ws_id_filter, AVAILABLE_TURNS_LIMIT)?;
+
+    let is_turn_window =
+        explicit_turn_id.is_some() || norm_window == "last-turn" || norm_window == "live";
+
+    let selected_turn: Option<AgentTurnRecord> = if let Some(tid) = explicit_turn_id {
+        let found = store
+            .get_turn_by_id(tid)?
+            .ok_or_else(|| anyhow!("turn #{tid} not found"))?;
+        if !raw_turns.iter().any(|t| t.id == found.id) {
+            raw_turns.push(found.clone());
+            raw_turns.sort_by(|a, b| {
+                b.started_at_ms
+                    .cmp(&a.started_at_ms)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            raw_turns.truncate(AVAILABLE_TURNS_LIMIT);
+        }
+        Some(found)
+    } else if norm_window == "live" {
+        raw_turns
+            .iter()
+            .find(|t| t.status == "working" || t.status == "blocked")
+            .or_else(|| raw_turns.first())
+            .cloned()
+    } else if norm_window == "last-turn" {
+        raw_turns.first().cloned()
+    } else {
+        None
+    };
+
+    let mut effective_window = norm_window.clone();
+    let mut fallback_note: Option<String> = None;
+
+    let mut files: Vec<RecentFileChange> = Vec::new();
+    let mut resolved_ws_id = ws_filter.map(|w| w.id.clone());
+    let mut resolved_ws_name = ws_filter.map(|w| w.name.clone());
+
+    if is_turn_window {
+        if let Some(ref turn) = selected_turn {
+            let is_latest_turn = raw_turns
+                .first()
+                .map(|t| t.id == turn.id)
+                .unwrap_or(true);
+            let turn_is_live = turn.status == "working" || turn.status == "blocked";
+            let use_live_disk = turn_is_live || is_latest_turn;
+            let turn_end_cutoff = if use_live_disk {
+                now
+            } else {
+                turn.ended_at_ms.unwrap_or(now)
+            };
+
+            let target_workspaces: Vec<WorkspaceRecord> = if let Some(ws) = ws_filter {
+                vec![ws.clone()]
+            } else if let Some(ref wid) = turn.workspace_id {
+                match store.get_workspace_by_id_or_name(wid)? {
+                    Some(ws) => {
+                        resolved_ws_id = Some(ws.id.clone());
+                        resolved_ws_name = Some(ws.name.clone());
+                        vec![ws]
+                    }
+                    None => store.list_workspaces()?,
+                }
+            } else {
+                store.list_workspaces()?
+            };
+
+            let raw_baselines = store.list_turn_baselines(turn.id)?;
+
+            for ws in &target_workspaces {
+                let baseline_map: HashMap<String, TurnFileBaselineRecord> = raw_baselines
+                    .iter()
+                    .map(|b| (rel_key(ws, &b.rel_path), b.clone()))
+                    .collect();
+
+                let opened_list = store.list_cached_opened_files(Some(&ws.p4client))?;
+                let mut opened_map: HashMap<String, CachedOpenedFile> = HashMap::new();
+                for o in opened_list {
+                    if let Some(rel) = normalized_rel_for_opened(ws, &o) {
+                        opened_map.insert(rel_key(ws, &rel), o);
+                    }
+                }
+
+                let turn_revs: Vec<FileRevisionRecord> = store
+                    .list_recent_file_revisions(&ws.id, turn.started_at_ms, None)?
+                    .into_iter()
+                    .filter(|r| r.observed_at_ms <= turn_end_cutoff)
+                    .collect();
+
+                // Track hook-attributed edits per terminal to avoid multi-agent bleed
+                let mut this_term_hook_keys: HashSet<String> = HashSet::new();
+                let mut other_term_hook_keys: HashSet<String> = HashSet::new();
+                for r in &turn_revs {
+                    if r.source.starts_with("hook_") {
+                        let k = rel_key(ws, &r.rel_path);
+                        match r.terminal_id.as_deref() {
+                            Some(tid) if tid == turn.terminal_id => {
+                                this_term_hook_keys.insert(k);
+                            }
+                            Some(_) => {
+                                other_term_hook_keys.insert(k);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+
+                // Candidate union: baselines + turn_revs (+ opened only for live/latest turns)
+                let mut cand_paths: BTreeMap<String, (String, Option<String>, Option<String>)> =
+                    BTreeMap::new();
+
+                for (k, b) in &baseline_map {
+                    cand_paths.insert(
+                        k.clone(),
+                        (
+                            b.rel_path.clone(),
+                            b.depot_path.clone(),
+                            Some(b.local_path.clone()),
+                        ),
+                    );
+                }
+                for r in &turn_revs {
+                    let k = rel_key(ws, &r.rel_path);
+                    cand_paths
+                        .entry(k)
+                        .and_modify(|e| {
+                            if e.1.is_none() && r.depot_path.is_some() {
+                                e.1 = r.depot_path.clone();
+                            }
+                        })
+                        .or_insert_with(|| {
+                            (
+                                r.rel_path.clone(),
+                                r.depot_path.clone(),
+                                Some(r.local_path.clone()),
+                            )
+                        });
+                }
+                for (k, o) in &opened_map {
+                    if let Some(rel) = normalized_rel_for_opened(ws, o) {
+                        if use_live_disk {
+                            cand_paths
+                                .entry(k.clone())
+                                .and_modify(|e| {
+                                    if e.1.is_none() {
+                                        e.1 = Some(o.depot_path.clone());
+                                    }
+                                    if e.2.is_none() {
+                                        e.2 = o.local_path.clone();
+                                    }
+                                })
+                                .or_insert_with(|| {
+                                    (rel, Some(o.depot_path.clone()), o.local_path.clone())
+                                });
+                        } else {
+                            cand_paths.entry(k.clone()).and_modify(|e| {
+                                if e.1.is_none() {
+                                    e.1 = Some(o.depot_path.clone());
+                                }
+                                if e.2.is_none() {
+                                    e.2 = o.local_path.clone();
+                                }
+                            });
+                        }
+                    }
+                }
+
+                for (k, (rel_path, depot_fallback, local_hint)) in cand_paths {
+                    // Exclude paths claimed exclusively by a different terminal's hooks
+                    if other_term_hook_keys.contains(&k) && !this_term_hook_keys.contains(&k) {
+                        if !this_term_hook_keys.is_empty() || !opened_map.contains_key(&k) {
+                            continue;
+                        }
+                    }
+
+                    let opened = opened_map.get(&k);
+                    let baseline = resolve_baseline_for_turn_cached(
+                        store,
+                        runner,
+                        ws,
+                        turn,
+                        &rel_path,
+                        opened,
+                        &baseline_map,
+                        &turn_revs,
+                        now,
+                    )?;
+
+                    let disk_path = resolve_local_disk_path(
+                        ws,
+                        &rel_path,
+                        opened
+                            .and_then(|o| o.local_path.as_deref())
+                            .or(local_hint.as_deref()),
+                    );
+                    let ftype = opened.map(|o| o.file_type.as_str());
+                    let after = if use_live_disk {
+                        read_live_after_state(&disk_path, ftype)?
+                    } else {
+                        read_revision_after_state(
+                            store,
+                            ws,
+                            &rel_path,
+                            turn_end_cutoff,
+                            Some(&baseline),
+                        )?
+                    };
+
+                    if let Some(change) = build_file_change(
+                        ws,
+                        &rel_path,
+                        &disk_path.to_string_lossy(),
+                        depot_fallback.as_deref(),
+                        opened,
+                        &baseline,
+                        &after,
+                        Some(turn.started_at_ms),
+                    ) {
+                        files.push(change);
+                    }
+                }
+            }
+        } else {
+            effective_window = "15m".to_string();
+            fallback_note = Some("No turn signal yet — showing last 15m window".to_string());
+            let since_ms = now.saturating_sub(15 * 60 * 1000);
+            collect_rolling_window_changes(
+                store,
+                runner,
+                ws_filter,
+                terminal_filter,
+                "15m",
+                since_ms,
+                now,
+                &mut files,
+            )?;
+        }
+    } else {
+        let since_ms = rolling_window_since_ms(&effective_window, now, retention_hours)
+            .ok_or_else(|| anyhow!("unsupported window `{window}`"))?;
+        collect_rolling_window_changes(
+            store,
+            runner,
+            ws_filter,
+            terminal_filter,
+            &effective_window,
+            since_ms,
+            now,
+            &mut files,
+        )?;
+    }
+
+    files.sort_by(|a, b| {
+        b.modified_at_ms
+            .cmp(&a.modified_at_ms)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+
+    let selected_id = selected_turn.as_ref().map(|t| t.id);
+    let file_count = files.len();
+    let turn_summary = selected_turn
+        .as_ref()
+        .map(|t| RecentTurnSummary::from_record(t, Some(file_count)));
+    let mut available_turns: Vec<RecentTurnSummary> = Vec::with_capacity(raw_turns.len());
+    for t in &raw_turns {
+        let fc = if Some(t.id) == selected_id {
+            file_count
+        } else {
+            estimate_turn_file_count(store, t, ws_filter, now)?
+        };
+        available_turns.push(RecentTurnSummary::from_record(t, Some(fc)));
+    }
+
+    Ok(RecentReport {
+        generated_at: Utc::now().to_rfc3339(),
+        window: norm_window,
+        effective_window,
+        fallback_note,
+        terminal_id: terminal_filter
+            .map(str::to_string)
+            .or_else(|| selected_turn.as_ref().map(|t| t.terminal_id.clone())),
+        workspace_id: resolved_ws_id,
+        workspace_name: resolved_ws_name,
+        turn: turn_summary,
+        available_turns,
+        files,
+    })
+}
+
+fn estimate_turn_file_count(
+    store: &Store,
+    turn: &AgentTurnRecord,
+    ws_filter: Option<&WorkspaceRecord>,
+    now: i64,
+) -> Result<usize> {
+    let cutoff_ms = turn.ended_at_ms.unwrap_or(now);
+    let target_workspaces: Vec<WorkspaceRecord> = if let Some(ws) = ws_filter {
+        vec![ws.clone()]
+    } else if let Some(ref wid) = turn.workspace_id {
+        match store.get_workspace_by_id_or_name(wid)? {
+            Some(ws) => vec![ws],
+            None => store.list_workspaces()?,
+        }
+    } else {
+        store.list_workspaces()?
+    };
+
+    let raw_baselines = store.list_turn_baselines(turn.id)?;
+    let multi_ws = target_workspaces.len() > 1;
+    let mut changed_count = 0usize;
+
+    for ws in &target_workspaces {
+        let baseline_map: HashMap<String, &TurnFileBaselineRecord> = raw_baselines
+            .iter()
+            .filter(|b| {
+                !multi_ws
+                    || b.local_path.is_empty()
+                    || normalize_rel_path(ws, Path::new(&b.local_path)).is_some()
+            })
+            .map(|b| (rel_key(ws, &b.rel_path), b))
+            .collect();
+
+        let turn_revs: Vec<FileRevisionRecord> = store
+            .list_recent_file_revisions(&ws.id, turn.started_at_ms, None)?
+            .into_iter()
+            .filter(|r| r.observed_at_ms <= cutoff_ms)
+            .collect();
+
+        let mut this_term_hook_keys: HashSet<String> = HashSet::new();
+        let mut other_term_hook_keys: HashSet<String> = HashSet::new();
+        let mut latest_in_turn: HashMap<String, &FileRevisionRecord> = HashMap::new();
+        let mut first_hook_pre: HashMap<String, &FileRevisionRecord> = HashMap::new();
+
+        for r in &turn_revs {
+            let k = rel_key(ws, &r.rel_path);
+            if r.source.starts_with("hook_") {
+                match r.terminal_id.as_deref() {
+                    Some(tid) if tid == turn.terminal_id => {
+                        this_term_hook_keys.insert(k.clone());
+                    }
+                    Some(_) => {
+                        other_term_hook_keys.insert(k.clone());
+                    }
+                    None => {}
+                }
+            }
+            if r.source == "hook_pre" {
+                match first_hook_pre.entry(k.clone()) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(r);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        if o.get().terminal_id.as_deref() != Some(turn.terminal_id.as_str())
+                            && r.terminal_id.as_deref() == Some(turn.terminal_id.as_str())
+                        {
+                            o.insert(r);
+                        }
+                    }
+                }
+            }
+            latest_in_turn.insert(k, r);
+        }
+
+        let mut cand_paths: BTreeMap<String, String> = BTreeMap::new();
+        for (k, b) in &baseline_map {
+            cand_paths.insert(k.clone(), b.rel_path.clone());
+        }
+        for (k, r) in &latest_in_turn {
+            cand_paths
+                .entry(k.clone())
+                .or_insert_with(|| r.rel_path.clone());
+        }
+
+        for (k, rel_path) in cand_paths {
+            if other_term_hook_keys.contains(&k) && !this_term_hook_keys.contains(&k) {
+                continue;
+            }
+
+            let owned_after;
+            let after_opt: Option<&FileRevisionRecord> = match latest_in_turn.get(&k) {
+                Some(r) => Some(*r),
+                None => {
+                    owned_after =
+                        store.latest_file_revision_at_or_before(&ws.id, &rel_path, cutoff_ms)?;
+                    owned_after.as_ref()
+                }
+            };
+
+            let Some(after) = after_opt else {
+                continue;
+            };
+
+            let changed = if let Some(b) = baseline_map.get(&k) {
+                if b.existed != after.existed {
+                    true
+                } else if !b.existed && !after.existed {
+                    false
+                } else if after.is_binary || b.baseline_sha.is_none() {
+                    let prior_at_start = store.latest_file_revision_at_or_before(
+                        &ws.id,
+                        &rel_path,
+                        turn.started_at_ms,
+                    )?;
+                    match prior_at_start {
+                        Some(prior) => {
+                            after.mtime_ms != prior.mtime_ms || after.byte_len != prior.byte_len
+                        }
+                        None => after.mtime_ms >= turn.started_at_ms,
+                    }
+                } else {
+                    b.baseline_sha != after.blob_sha
+                }
+            } else {
+                let prior = store.latest_file_revision_at_or_before(
+                    &ws.id,
+                    &rel_path,
+                    turn.started_at_ms,
+                )?;
+                let ref_rev = prior.as_ref().or_else(|| first_hook_pre.get(&k).copied());
+                match ref_rev {
+                    Some(base_rev) => {
+                        if base_rev.existed != after.existed {
+                            true
+                        } else if !base_rev.existed && !after.existed {
+                            false
+                        } else if base_rev.is_binary || after.is_binary {
+                            after.mtime_ms != base_rev.mtime_ms
+                                || after.byte_len != base_rev.byte_len
+                        } else {
+                            base_rev.blob_sha != after.blob_sha
+                        }
+                    }
+                    None => after.existed,
+                }
+            };
+
+            if changed {
+                changed_count += 1;
+            }
+        }
+    }
+
+    Ok(changed_count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_rolling_window_changes(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws_filter: Option<&WorkspaceRecord>,
+    terminal_filter: Option<&str>,
+    effective_window: &str,
+    since_ms: i64,
+    now: i64,
+    out: &mut Vec<RecentFileChange>,
+) -> Result<()> {
+    let target_workspaces: Vec<WorkspaceRecord> = match ws_filter {
+        Some(ws) => vec![ws.clone()],
+        None => store.list_workspaces()?,
+    };
+    let is_all = effective_window == "all";
+
+    for ws in &target_workspaces {
+        let opened_list = store.list_cached_opened_files(Some(&ws.p4client))?;
+        let mut opened_map: HashMap<String, CachedOpenedFile> = HashMap::new();
+        for o in opened_list {
+            if let Some(rel) = normalized_rel_for_opened(ws, &o) {
+                opened_map.insert(rel_key(ws, &rel), o);
+            }
+        }
+
+        // Fetch ALL recent workspace revisions so workspace-level tree_poll / checkpoint_tick
+        // snapshots (`terminal_id IS NULL`) remain visible even when `--terminal` is set.
+        let recent_revs = store.list_recent_file_revisions(&ws.id, since_ms, None)?;
+
+        let mut this_term_hook_keys: HashSet<String> = HashSet::new();
+        let mut other_term_hook_keys: HashSet<String> = HashSet::new();
+        if let Some(want_term) = terminal_filter {
+            for r in &recent_revs {
+                if r.source.starts_with("hook_") {
+                    let k = rel_key(ws, &r.rel_path);
+                    match r.terminal_id.as_deref() {
+                        Some(tid) if tid == want_term => {
+                            this_term_hook_keys.insert(k);
+                        }
+                        Some(_) => {
+                            other_term_hook_keys.insert(k);
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        let is_claimed_by_other = |k: &str| -> bool {
+            other_term_hook_keys.contains(k) && !this_term_hook_keys.contains(k)
+        };
+
+        let mut rev_keys: HashSet<String> = HashSet::new();
+        let mut cand_paths: BTreeMap<String, (String, Option<String>, Option<String>)> =
+            BTreeMap::new();
+
+        for r in &recent_revs {
+            let k = rel_key(ws, &r.rel_path);
+            if is_claimed_by_other(&k) {
+                continue;
+            }
+            if let Some(want_term) = terminal_filter {
+                if r.terminal_id
+                    .as_deref()
+                    .is_some_and(|tid| tid != want_term)
+                {
+                    continue;
+                }
+            }
+            rev_keys.insert(k.clone());
+            cand_paths
+                .entry(k)
+                .and_modify(|e| {
+                    if e.1.is_none() && r.depot_path.is_some() {
+                        e.1 = r.depot_path.clone();
+                    }
+                })
+                .or_insert_with(|| {
+                    (
+                        r.rel_path.clone(),
+                        r.depot_path.clone(),
+                        Some(r.local_path.clone()),
+                    )
+                });
+        }
+
+        for (k, o) in &opened_map {
+            if is_claimed_by_other(k) {
+                continue;
+            }
+            if let Some(rel) = normalized_rel_for_opened(ws, o) {
+                let disk_path = resolve_local_disk_path(ws, &rel, o.local_path.as_deref());
+                let disk_recent = file_mtime_ms(&disk_path).is_some_and(|m| m >= since_ms);
+                if is_all || rev_keys.contains(k) || disk_recent {
+                    cand_paths
+                        .entry(k.clone())
+                        .and_modify(|e| {
+                            if e.1.is_none() {
+                                e.1 = Some(o.depot_path.clone());
+                            }
+                            if e.2.is_none() {
+                                e.2 = o.local_path.clone();
+                            }
+                        })
+                        .or_insert_with(|| (rel, Some(o.depot_path.clone()), o.local_path.clone()));
+                }
+            }
+        }
+
+        for (k, (rel_path, depot_fallback, local_hint)) in cand_paths {
+            let opened = opened_map.get(&k);
+            let baseline = resolve_baseline_for_since_ms(
+                store,
+                runner,
+                ws,
+                since_ms,
+                &rel_path,
+                opened,
+                Some(&recent_revs),
+                now,
+            )?;
+
+            let disk_path = resolve_local_disk_path(
+                ws,
+                &rel_path,
+                opened
+                    .and_then(|o| o.local_path.as_deref())
+                    .or(local_hint.as_deref()),
+            );
+            let ftype = opened.map(|o| o.file_type.as_str());
+            let after = read_live_after_state(&disk_path, ftype)?;
+
+            // When no prior_rev existed before since_ms in a bounded window, require an in-window
+            // revision or in-window disk mtime so stale opened files don't leak into 5m/15m/1h.
+            if !is_all
+                && baseline.source != "prior_rev"
+                && !rev_keys.contains(&k)
+                && !after.mtime_ms.is_some_and(|m| m >= since_ms)
+            {
+                continue;
+            }
+
+            if let Some(change) = build_file_change(
+                ws,
+                &rel_path,
+                &disk_path.to_string_lossy(),
+                depot_fallback.as_deref(),
+                opened,
+                &baseline,
+                &after,
+                Some(since_ms),
+            ) {
+                out.push(change);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn format_epoch_ms_label(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|dt| dt.format("%H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| format!("{ms}ms"))
+}
+
+/// Compute a unified diff for a single file against a turn baseline, a rolling timestamp
+/// (`since_ms`), or local baseline for unopened files, using the Myers diff engine.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_recent_file_diff(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws: &WorkspaceRecord,
+    depot_opt: Option<&str>,
+    rel_opt: Option<&str>,
+    since_turn_id: Option<i64>,
+    since_ms: Option<i64>,
+    limit: usize,
+) -> Result<FileDiffResult> {
+    if depot_opt.is_none() && rel_opt.is_none() {
+        return Err(anyhow!("either --depot or --rel-path must be provided"));
+    }
+
+    let opened_files = store.list_cached_opened_files(Some(&ws.p4client))?;
+    let norm_rel_opt = match rel_opt {
+        Some(rp) => Some(
+            normalize_rel_path(ws, Path::new(rp))
+                .ok_or_else(|| anyhow!("path `{rp}` is outside workspace `{}`", ws.name))?,
+        ),
+        None => None,
+    };
+
+    let opened_meta: Option<CachedOpenedFile> = if let Some(dp) = depot_opt {
+        opened_files
+            .into_iter()
+            .find(|f| f.depot_path.eq_ignore_ascii_case(dp))
+    } else if let Some(ref target_rel) = norm_rel_opt {
+        let tk = rel_key(ws, target_rel);
+        opened_files.into_iter().find(|f| {
+            normalized_rel_for_opened(ws, f)
+                .map(|r| rel_key(ws, &r) == tk)
+                .unwrap_or(false)
+        })
+    } else {
+        None
+    };
+
+    let rel_path = if let Some(rp) = norm_rel_opt {
+        rp
+    } else if let Some(ref o) = opened_meta {
+        normalized_rel_for_opened(ws, o)
+            .unwrap_or_else(|| derive_rel_path(ws, &o.depot_path, o.client_file.as_deref(), o.local_path.as_deref()))
+    } else if let Some(dp) = depot_opt {
+        let derived = derive_rel_path(ws, dp, None, None);
+        normalize_rel_path(ws, Path::new(&derived)).unwrap_or(derived)
+    } else {
+        return Err(anyhow!("unable to resolve workspace-relative path"));
+    };
+
+    let depot_path = depot_opt
+        .map(str::to_string)
+        .or_else(|| opened_meta.as_ref().map(|o| o.depot_path.clone()))
+        .unwrap_or_default();
+
+    let disk_path = resolve_local_disk_path(
+        ws,
+        &rel_path,
+        opened_meta.as_ref().and_then(|o| o.local_path.as_deref()),
+    );
+    let ftype = opened_meta.as_ref().map(|o| o.file_type.as_str());
+    let now = now_ms();
+
+    let (baseline, after, diff_basis, basis_label) = if let Some(turn_id) = since_turn_id {
+        let turn = store
+            .get_turn_by_id(turn_id)?
+            .ok_or_else(|| anyhow!("turn #{turn_id} not found"))?;
+        let base = resolve_baseline_for_turn(store, runner, ws, &turn, &rel_path, opened_meta.as_ref())?;
+
+        let latest_for_term = store
+            .list_turns(Some(&turn.terminal_id), turn.workspace_id.as_deref(), 1)?
+            .into_iter()
+            .next();
+        let is_latest = latest_for_term
+            .as_ref()
+            .map(|t| t.id == turn.id)
+            .unwrap_or(true);
+        let turn_is_live = turn.status == "working" || turn.status == "blocked";
+
+        let aft = if turn_is_live || is_latest {
+            read_live_after_state(&disk_path, ftype)?
+        } else {
+            read_revision_after_state(
+                store,
+                ws,
+                &rel_path,
+                turn.ended_at_ms.unwrap_or(now),
+                Some(&base),
+            )?
+        };
+        let label = format!("Turn #{} ({})", turn.logical_turn, base.source);
+        (base, aft, "turn".to_string(), label)
+    } else if let Some(ms) = since_ms {
+        let base = resolve_baseline_for_since_ms(
+            store,
+            runner,
+            ws,
+            ms,
+            &rel_path,
+            opened_meta.as_ref(),
+            None,
+            now,
+        )?;
+        let aft = read_live_after_state(&disk_path, ftype)?;
+        let label = format!("Since {} ({})", format_epoch_ms_label(ms), base.source);
+        (base, aft, "window".to_string(), label)
+    } else {
+        let base = if let Some(ref o) = opened_meta {
+            resolve_p4_have_baseline(store, runner, ws, &rel_path, o, now)?.unwrap_or(
+                ResolvedBaseline {
+                    sha: None,
+                    text: Some(String::new()),
+                    existed: false,
+                    is_binary: false,
+                    source: "new_file".to_string(),
+                    mtime_ms: None,
+                    byte_len: Some(0),
+                },
+            )
+        } else {
+            ResolvedBaseline {
+                sha: None,
+                text: Some(String::new()),
+                existed: false,
+                is_binary: false,
+                source: "new_file".to_string(),
+                mtime_ms: None,
+                byte_len: Some(0),
+            }
+        };
+        let aft = read_live_after_state(&disk_path, ftype)?;
+        let label = format!("Local file ({})", base.source);
+        (base, aft, "unopened".to_string(), label)
+    };
+
+    let is_binary = baseline.is_binary || after.is_binary;
+    let action = infer_action(opened_meta.as_ref(), baseline.existed, after.existed);
+    let change = opened_meta
+        .as_ref()
+        .map(|o| o.cl_number.clone())
+        .unwrap_or_default();
+    let file_type = opened_meta
+        .as_ref()
+        .map(|o| o.file_type.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if is_binary {
+                "binary".to_string()
+            } else {
+                "text".to_string()
+            }
+        });
+
+    if is_binary {
+        return Ok(FileDiffResult {
+            workspace_id: ws.id.clone(),
+            workspace_name: ws.name.clone(),
+            p4client: ws.p4client.clone(),
+            depot_path,
+            rel_path,
+            change,
+            action,
+            file_type: file_type.clone(),
+            have_rev: opened_meta.as_ref().and_then(|o| o.have_rev),
+            head_rev: opened_meta.as_ref().and_then(|o| o.head_rev),
+            exclusive: opened_meta.as_ref().is_some_and(|o| o.exclusive),
+            our_lock: opened_meta.as_ref().is_some_and(|o| o.our_lock),
+            other_lock: opened_meta.as_ref().is_some_and(|o| o.other_lock),
+            is_binary: true,
+            added: 0,
+            deleted: 0,
+            truncated: false,
+            note: Some(format!("Binary or >1 MiB file ({file_type}) · {basis_label}")),
+            lines: Vec::new(),
+            diff_basis: Some(diff_basis),
+            basis_label: Some(basis_label),
+        });
+    }
+
+    let old_text = baseline.text.as_deref().unwrap_or("");
+    let new_text = after.text.as_deref().unwrap_or("");
+    let unified = diff::compute_unified_diff(old_text, new_text, 3);
+    let total = unified.lines.len();
+    let truncated = limit > 0 && total > limit;
+    let final_lines: Vec<String> = if truncated {
+        unified
+            .lines
+            .into_iter()
+            .take(limit)
+            .map(|l| sanitize_diff_line(&l))
+            .collect()
+    } else {
+        unified
+            .lines
+            .into_iter()
+            .map(|l| sanitize_diff_line(&l))
+            .collect()
+    };
+
+    let note = if truncated {
+        Some(format!("Showing first {limit} of {total} diff lines"))
+    } else if final_lines.is_empty() {
+        Some(format!("No content changes ({basis_label})"))
+    } else {
+        None
+    };
+
+    Ok(FileDiffResult {
+        workspace_id: ws.id.clone(),
+        workspace_name: ws.name.clone(),
+        p4client: ws.p4client.clone(),
+        depot_path,
+        rel_path,
+        change,
+        action,
+        file_type,
+        have_rev: opened_meta.as_ref().and_then(|o| o.have_rev),
+        head_rev: opened_meta.as_ref().and_then(|o| o.head_rev),
+        exclusive: opened_meta.as_ref().is_some_and(|o| o.exclusive),
+        our_lock: opened_meta.as_ref().is_some_and(|o| o.our_lock),
+        other_lock: opened_meta.as_ref().is_some_and(|o| o.other_lock),
+        is_binary: false,
+        added: unified.added,
+        deleted: unified.deleted,
+        truncated,
+        note,
+        lines: final_lines,
+        diff_basis: Some(diff_basis),
+        basis_label: Some(basis_label),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_ignore_patterns;
+    use crate::p4::models::OpenedFile;
+    use crate::p4::MockP4Runner;
+
+    fn make_ws(root: &str) -> WorkspaceRecord {
+        WorkspaceRecord {
+            id: "ws-1".into(),
+            name: "worker-1".into(),
+            root_path: root.into(),
+            p4client: "client_1".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        }
+    }
+
+    fn make_opened(
+        ws: &WorkspaceRecord,
+        rel: &str,
+        action: &str,
+        file_type: &str,
+        have_rev: Option<i64>,
+    ) -> OpenedFile {
+        OpenedFile {
+            depot_file: format!("//depot/Game/{rel}"),
+            client_file: Some(format!("//{}/{rel}", ws.p4client)),
+            local_path: Some(Path::new(&ws.root_path).join(rel).to_string_lossy().to_string()),
+            rev: have_rev,
+            have_rev,
+            head_rev: have_rev,
+            action: action.into(),
+            change: "100".into(),
+            file_type: file_type.into(),
+            user: "alex".into(),
+            client: ws.p4client.clone(),
+            our_lock: false,
+            other_lock: false,
+            exclusive: false,
+            unresolved: false,
+            other_opens: vec![],
+        }
+    }
+
+    #[test]
+    fn test_normalize_rel_path_posix_and_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_posix = make_ws(&dir.path().to_string_lossy());
+
+        let src_dir = dir.path().join("Source");
+        fs::create_dir_all(&src_dir).unwrap();
+        let existing_file = src_dir.join("Player.cpp");
+        fs::write(&existing_file, "int x = 1;\n").unwrap();
+
+        // Absolute existing & non-existing inside POSIX root
+        assert_eq!(
+            normalize_rel_path(&ws_posix, &existing_file).as_deref(),
+            Some("Source/Player.cpp")
+        );
+        assert_eq!(
+            normalize_rel_path(&ws_posix, &src_dir.join("NewFile.h")).as_deref(),
+            Some("Source/NewFile.h")
+        );
+        // Relative with ./ and internal ..
+        assert_eq!(
+            normalize_rel_path(&ws_posix, Path::new("./Source/Sub/../Player.cpp")).as_deref(),
+            Some("Source/Player.cpp")
+        );
+        // Escaping root rejected
+        assert!(normalize_rel_path(&ws_posix, Path::new("../outside.cpp")).is_none());
+        assert!(normalize_rel_path(&ws_posix, Path::new("Source/../../outside.cpp")).is_none());
+        assert!(normalize_rel_path(&ws_posix, dir.path()).is_none());
+        assert!(normalize_rel_path(&ws_posix, Path::new("/etc/passwd")).is_none());
+
+        // Windows root case-insensitive prefix & slash normalization
+        let ws_win = make_ws(r"C:\Work\Game");
+        assert_eq!(
+            normalize_rel_path(&ws_win, Path::new(r"c:/work/game/Source\Player.cpp")).as_deref(),
+            Some("Source/Player.cpp")
+        );
+        assert_eq!(
+            normalize_rel_path(&ws_win, Path::new(r"C:\Work\Game\Source\..\Config\App.ini"))
+                .as_deref(),
+            Some("Config/App.ini")
+        );
+        assert_eq!(
+            normalize_rel_path(&ws_win, Path::new(r".\Source\Main.cpp")).as_deref(),
+            Some("Source/Main.cpp")
+        );
+        assert!(normalize_rel_path(&ws_win, Path::new(r"C:\Work\Game2\Player.cpp")).is_none());
+        assert!(normalize_rel_path(&ws_win, Path::new(r"D:\Work\Game\Player.cpp")).is_none());
+        assert!(normalize_rel_path(&ws_win, Path::new(r"C:\Work\Game\..\Other\X.cpp")).is_none());
+        assert!(normalize_rel_path(&ws_win, Path::new("/unix/abs/file.cpp")).is_none());
+    }
+
+    #[test]
+    fn test_snapshot_workspace_files_fast_path_delete_and_ignore() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = make_ws(&dir.path().to_string_lossy());
+        store.upsert_workspace(&ws).unwrap();
+
+        let src_file = dir.path().join("Source/Player.cpp");
+        let tmp_file = dir.path().join("Intermediate/Build.obj");
+        fs::create_dir_all(src_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(tmp_file.parent().unwrap()).unwrap();
+        fs::write(&src_file, "line1\n").unwrap();
+        fs::write(&tmp_file, "ignored obj").unwrap();
+
+        store
+            .replace_opened_files_for_client(
+                &ws.p4client,
+                &[
+                    make_opened(&ws, "Source/Player.cpp", "edit", "text", Some(1)),
+                    make_opened(&ws, "Intermediate/Build.obj", "add", "text", None),
+                ],
+            )
+            .unwrap();
+
+        let ignores = default_ignore_patterns();
+        let first = snapshot_workspace_files(&store, &ws, &ignores, None, None, "poll", 1_000)
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].rel_path, "Source/Player.cpp");
+        assert!(first[0].existed);
+        let first_id = first[0].id;
+
+        // Second snapshot with unchanged mtime & size hits fast-path and reuses exact revision ID
+        let second = snapshot_workspace_files(&store, &ws, &ignores, None, None, "poll", 2_000)
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, first_id);
+
+        // Delete file -> records existed = false once
+        fs::remove_file(&src_file).unwrap();
+        let third = snapshot_workspace_files(&store, &ws, &ignores, None, None, "poll", 3_000)
+            .unwrap();
+        assert_eq!(third.len(), 1);
+        assert!(!third[0].existed);
+        assert!(third[0].blob_sha.is_none());
+        let deleted_id = third[0].id;
+        assert_ne!(deleted_id, first_id);
+
+        // Repeated snapshot while still deleted does not insert duplicate row
+        let fourth = snapshot_workspace_files(&store, &ws, &ignores, None, None, "poll", 4_000)
+            .unwrap();
+        assert_eq!(fourth.len(), 1);
+        assert_eq!(fourth[0].id, deleted_id);
+    }
+
+    #[test]
+    fn test_turn_delta_excludes_prior_cl_edits_and_supports_historical_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = make_ws(&dir.path().to_string_lossy());
+        store.upsert_workspace(&ws).unwrap();
+
+        let player = dir.path().join("Source/Player.cpp");
+        fs::create_dir_all(player.parent().unwrap()).unwrap();
+        // Prior CL edit already on disk BEFORE turn 1 starts
+        fs::write(&player, "line1\nprior_cl_edit\n").unwrap();
+
+        store
+            .replace_opened_files_for_client(
+                &ws.p4client,
+                &[make_opened(&ws, "Source/Player.cpp", "edit", "text", Some(1))],
+            )
+            .unwrap();
+
+        let ignores = default_ignore_patterns();
+        let (t1, created) =
+            record_turn_start(&store, &ws, &ignores, "t7", "claude", 1, 10_000).unwrap();
+        assert!(created);
+
+        // Agent edits Player.cpp during turn 1
+        fs::write(&player, "line1\nprior_cl_edit\nturn1_line\n").unwrap();
+        record_turn_end(&store, &ws, &ignores, "t7", "claude", 1, "done", 20_000).unwrap();
+
+        let runner = MockP4Runner::default();
+        let rep1 = build_recent_report_at(
+            &store,
+            &runner,
+            Some(&ws),
+            Some("t7"),
+            "last-turn",
+            None,
+            48,
+            25_000,
+        )
+        .unwrap();
+        assert_eq!(rep1.files.len(), 1);
+        assert_eq!(rep1.files[0].rel_path, "Source/Player.cpp");
+        assert_eq!(rep1.files[0].added, 1);
+        assert_eq!(rep1.files[0].deleted, 0);
+        assert_eq!(rep1.files[0].baseline_source, "turn_start");
+
+        // Turn-scoped unified diff only shows turn1_line, NOT prior_cl_edit
+        let diff1 = compute_recent_file_diff(
+            &store,
+            &runner,
+            &ws,
+            Some("//depot/Game/Source/Player.cpp"),
+            None,
+            Some(t1.id),
+            None,
+            1500,
+        )
+        .unwrap();
+        assert_eq!(diff1.added, 1);
+        assert_eq!(diff1.deleted, 0);
+        assert!(diff1.lines.iter().any(|l| l == "+turn1_line"));
+        assert!(!diff1.lines.iter().any(|l| l == "+prior_cl_edit"));
+
+        // Start & finish turn 2 editing another line
+        let (t2, _) = record_turn_start(&store, &ws, &ignores, "t7", "claude", 2, 30_000).unwrap();
+        fs::write(&player, "line1\nprior_cl_edit\nturn1_line\nturn2_line\n").unwrap();
+        record_turn_end(&store, &ws, &ignores, "t7", "claude", 2, "done", 40_000).unwrap();
+
+        // Latest turn report shows ONLY turn2_line
+        let rep2 = build_recent_report_at(
+            &store,
+            &runner,
+            Some(&ws),
+            Some("t7"),
+            "last-turn",
+            None,
+            48,
+            45_000,
+        )
+        .unwrap();
+        assert_eq!(rep2.turn.as_ref().unwrap().id, t2.id);
+        assert_eq!(rep2.available_turns.len(), 2);
+        assert_eq!(rep2.files[0].added, 1);
+
+        // Stepping back to historical turn 1 via explicit_turn_id shows ONLY turn 1's delta
+        let hist = build_recent_report_at(
+            &store,
+            &runner,
+            Some(&ws),
+            Some("t7"),
+            "last-turn",
+            Some(t1.id),
+            48,
+            45_000,
+        )
+        .unwrap();
+        assert_eq!(hist.turn.as_ref().unwrap().id, t1.id);
+        assert_eq!(hist.files.len(), 1);
+        assert_eq!(hist.files[0].added, 1);
+
+        let hist_diff = compute_recent_file_diff(
+            &store,
+            &runner,
+            &ws,
+            None,
+            Some("Source/Player.cpp"),
+            Some(t1.id),
+            None,
+            1500,
+        )
+        .unwrap();
+        assert!(hist_diff.lines.iter().any(|l| l == "+turn1_line"));
+        assert!(!hist_diff.lines.iter().any(|l| l == "+turn2_line"));
+    }
+
+    #[test]
+    fn test_blocked_turn_coalescing_preserves_pre_block_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = make_ws(&dir.path().to_string_lossy());
+        store.upsert_workspace(&ws).unwrap();
+
+        let file = dir.path().join("Source/Combat.cpp");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "v0\n").unwrap();
+
+        store
+            .replace_opened_files_for_client(
+                &ws.p4client,
+                &[make_opened(&ws, "Source/Combat.cpp", "edit", "text", Some(2))],
+            )
+            .unwrap();
+
+        let ignores = default_ignore_patterns();
+        let (t1, created1) =
+            record_turn_start(&store, &ws, &ignores, "t9", "claude", 1, 10_000).unwrap();
+        assert!(created1);
+
+        // Edit before approval block
+        fs::write(&file, "v0\nbefore_block\n").unwrap();
+        record_turn_end(&store, &ws, &ignores, "t9", "claude", 1, "blocked", 20_000).unwrap();
+
+        // Resume within 60m coalesce window
+        let (t1_resumed, created2) =
+            record_turn_start(&store, &ws, &ignores, "t9", "claude", 2, 25_000).unwrap();
+        assert!(!created2);
+        assert_eq!(t1_resumed.id, t1.id);
+
+        // Edit after resume
+        fs::write(&file, "v0\nbefore_block\nafter_resume\n").unwrap();
+        record_turn_end(&store, &ws, &ignores, "t9", "claude", 2, "done", 35_000).unwrap();
+
+        let report = build_recent_report_at(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t9"),
+            "last-turn",
+            None,
+            48,
+            40_000,
+        )
+        .unwrap();
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].added, 2); // Both before_block and after_resume preserved!
+        assert_eq!(report.files[0].deleted, 0);
+    }
+
+    #[test]
+    fn test_p4_have_baseline_caching_and_binary_oom_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = make_ws(&dir.path().to_string_lossy());
+        store.upsert_workspace(&ws).unwrap();
+
+        let text_file = dir.path().join("Source/Skill.cpp");
+        let bin_file = dir.path().join("Content/Hero.uasset");
+        let huge_file = dir.path().join("Source/Huge.txt");
+        fs::create_dir_all(text_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(bin_file.parent().unwrap()).unwrap();
+        fs::write(&text_file, "base_line\nnew_line\n").unwrap();
+        fs::write(&bin_file, b"\x00\x01\x02\x03").unwrap();
+        fs::write(&huge_file, vec![b'a'; (MAX_SNAPSHOT_BYTES + 16) as usize]).unwrap();
+
+        store
+            .replace_opened_files_for_client(
+                &ws.p4client,
+                &[
+                    make_opened(&ws, "Source/Skill.cpp", "edit", "text", Some(3)),
+                    make_opened(&ws, "Content/Hero.uasset", "edit", "binary+l", Some(5)),
+                    make_opened(&ws, "Source/Huge.txt", "edit", "text", Some(2)),
+                ],
+            )
+            .unwrap();
+
+        // Create turn WITHOUT snapshotting baselines (simulating mid-turn attach)
+        let (turn, _) = store
+            .begin_or_continue_turn("t5", "codex", Some(&ws.id), 1, 50_000, BLOCKED_COALESCE_MS)
+            .unwrap();
+
+        // Runner only mocks print for Skill.cpp#3; if Hero.uasset or Huge.txt ever called p4 print, it would fail!
+        let runner = MockP4Runner::default()
+            .with_response("print -q //depot/Game/Source/Skill.cpp#3", "base_line\n");
+
+        let opened_all = store.list_cached_opened_files(Some(&ws.p4client)).unwrap();
+        let skill_open = opened_all
+            .iter()
+            .find(|f| f.depot_path.ends_with("Skill.cpp"))
+            .unwrap();
+        let bin_open = opened_all
+            .iter()
+            .find(|f| f.depot_path.ends_with("Hero.uasset"))
+            .unwrap();
+        let huge_open = opened_all
+            .iter()
+            .find(|f| f.depot_path.ends_with("Huge.txt"))
+            .unwrap();
+
+        // 1. First resolution calls p4 print and caches in depot_rev_blobs
+        let b1 = resolve_baseline_for_turn(
+            &store,
+            &runner,
+            &ws,
+            &turn,
+            "Source/Skill.cpp",
+            Some(skill_open),
+        )
+        .unwrap();
+        assert_eq!(b1.source, "p4_have");
+        assert_eq!(b1.text.as_deref(), Some("base_line\n"));
+
+        // 2. Second resolution with empty runner succeeds strictly from SQLite depot_rev_blobs cache
+        let empty_runner = MockP4Runner::default();
+        let b1_cached = resolve_baseline_for_turn(
+            &store,
+            &empty_runner,
+            &ws,
+            &turn,
+            "Source/Skill.cpp",
+            Some(skill_open),
+        )
+        .unwrap();
+        assert_eq!(b1_cached.source, "p4_have");
+        assert_eq!(b1_cached.text.as_deref(), Some("base_line\n"));
+
+        // 3. Binary filetype never calls p4 print and caches is_binary = true
+        let b_bin = resolve_baseline_for_turn(
+            &store,
+            &empty_runner,
+            &ws,
+            &turn,
+            "Content/Hero.uasset",
+            Some(bin_open),
+        )
+        .unwrap();
+        assert!(b_bin.is_binary);
+        assert_eq!(b_bin.source, "p4_have");
+        assert!(store
+            .get_depot_rev_blob("//depot/Game/Content/Hero.uasset", 5)
+            .unwrap()
+            .unwrap()
+            .is_binary);
+
+        // 4. Oversized >1 MiB local file never calls p4 print (OOM guard) and caches is_binary = true
+        let b_huge = resolve_baseline_for_turn(
+            &store,
+            &empty_runner,
+            &ws,
+            &turn,
+            "Source/Huge.txt",
+            Some(huge_open),
+        )
+        .unwrap();
+        assert!(b_huge.is_binary);
+        assert_eq!(b_huge.source, "p4_have");
+    }
+
+    #[test]
+    fn test_record_hook_edit_tracks_unopened_file_with_exact_pre_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = make_ws(&dir.path().to_string_lossy());
+        store.upsert_workspace(&ws).unwrap();
+
+        let unopened = dir.path().join("Notes/Scratch.md");
+        fs::create_dir_all(unopened.parent().unwrap()).unwrap();
+        fs::write(&unopened, "heading\nold_body\n").unwrap();
+
+        let ignores = default_ignore_patterns();
+        // Start turn before Scratch.md is opened or previously known
+        let (turn, _) =
+            record_turn_start(&store, &ws, &ignores, "t3", "claude", 1, 100_000).unwrap();
+
+        // Pre-edit hook captures exact pre-edit baseline
+        let pre = record_hook_edit(
+            &store,
+            &ws,
+            &ignores,
+            &unopened,
+            "pre",
+            Some("t3"),
+            101_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(pre.source, "hook_pre");
+        assert!(pre.existed);
+
+        // Agent edits the unopened file
+        fs::write(&unopened, "heading\nnew_body\nextra\n").unwrap();
+        let post = record_hook_edit(
+            &store,
+            &ws,
+            &ignores,
+            &unopened,
+            "post",
+            Some("t3"),
+            102_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(post.source, "hook_post");
+
+        // Ignored file returns Ok(None)
+        let ignored_path = dir.path().join("Saved/Debug.log");
+        assert!(record_hook_edit(
+            &store,
+            &ws,
+            &ignores,
+            &ignored_path,
+            "pre",
+            Some("t3"),
+            103_000
+        )
+        .unwrap()
+        .is_none());
+
+        let report = build_recent_report_at(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t3"),
+            "last-turn",
+            None,
+            48,
+            105_000,
+        )
+        .unwrap();
+        assert_eq!(report.turn.as_ref().unwrap().id, turn.id);
+        assert!(report.turn.as_ref().unwrap().is_live);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].rel_path, "Notes/Scratch.md");
+        assert!(!report.files[0].is_opened);
+        assert_eq!(report.files[0].added, 2);
+        assert_eq!(report.files[0].deleted, 1);
+
+        let diff_res = compute_recent_file_diff(
+            &store,
+            &MockP4Runner::default(),
+            &ws,
+            None,
+            Some("Notes/Scratch.md"),
+            Some(turn.id),
+            None,
+            1500,
+        )
+        .unwrap();
+        assert_eq!(diff_res.diff_basis.as_deref(), Some("turn"));
+        assert!(diff_res.lines.iter().any(|l| l == "-old_body"));
+        assert!(diff_res.lines.iter().any(|l| l == "+new_body"));
+        assert!(diff_res.lines.iter().any(|l| l == "+extra"));
+    }
+
+    #[test]
+    fn test_last_turn_falls_back_to_15m_window_when_no_turns_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = make_ws(&dir.path().to_string_lossy());
+        store.upsert_workspace(&ws).unwrap();
+
+        let report = build_recent_report_at(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t-none"),
+            "last-turn",
+            None,
+            48,
+            200_000,
+        )
+        .unwrap();
+        assert_eq!(report.window, "last-turn");
+        assert_eq!(report.effective_window, "15m");
+        assert_eq!(
+            report.fallback_note.as_deref(),
+            Some("No turn signal yet — showing last 15m window")
+        );
+        assert!(report.turn.is_none());
+    }
+
+    #[test]
+    fn test_rolling_window_since_ms_diff_and_multi_agent_hook_scoping() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = make_ws(&dir.path().to_string_lossy());
+        store.upsert_workspace(&ws).unwrap();
+
+        let file_a = dir.path().join("Source/Alpha.cpp");
+        let file_b = dir.path().join("Source/Beta.cpp");
+        fs::create_dir_all(file_a.parent().unwrap()).unwrap();
+        fs::write(&file_a, "alpha_v0\n").unwrap();
+        fs::write(&file_b, "beta_v0\n").unwrap();
+
+        store
+            .replace_opened_files_for_client(
+                &ws.p4client,
+                &[
+                    make_opened(&ws, "Source/Alpha.cpp", "edit", "text", Some(1)),
+                    make_opened(&ws, "Source/Beta.cpp", "edit", "text", Some(1)),
+                ],
+            )
+            .unwrap();
+
+        let ignores = default_ignore_patterns();
+        // Baseline snapshot at t = 1_000_000
+        snapshot_workspace_files(&store, &ws, &ignores, None, None, "tree_poll", 1_000_000)
+            .unwrap();
+
+        // Two agents start working concurrently in the same workspace
+        record_turn_start(&store, &ws, &ignores, "tA", "claude", 1, 1_100_000).unwrap();
+        record_turn_start(&store, &ws, &ignores, "tB", "codex", 1, 1_100_500).unwrap();
+
+        // Agent A hooks Alpha.cpp; Agent B hooks Beta.cpp
+        record_hook_edit(&store, &ws, &ignores, &file_a, "pre", Some("tA"), 1_101_000).unwrap();
+        fs::write(&file_a, "alpha_v0\nalpha_v1\n").unwrap();
+        record_hook_edit(&store, &ws, &ignores, &file_a, "post", Some("tA"), 1_102_000).unwrap();
+
+        record_hook_edit(&store, &ws, &ignores, &file_b, "pre", Some("tB"), 1_103_000).unwrap();
+        fs::write(&file_b, "beta_v0\nbeta_v1\n").unwrap();
+        record_hook_edit(&store, &ws, &ignores, &file_b, "post", Some("tB"), 1_104_000).unwrap();
+
+        let runner = MockP4Runner::default();
+        // Agent A's recent report excludes Agent B's exclusively-hooked Beta.cpp
+        let rep_a = build_recent_report_at(
+            &store,
+            &runner,
+            Some(&ws),
+            Some("tA"),
+            "live",
+            None,
+            48,
+            1_110_000,
+        )
+        .unwrap();
+        assert_eq!(rep_a.files.len(), 1);
+        assert_eq!(rep_a.files[0].rel_path, "Source/Alpha.cpp");
+
+        // Rolling 5m window (since 1_110_000 - 300_000 = 810_000) shows both Alpha and Beta
+        let rep_5m = build_recent_report_at(
+            &store,
+            &runner,
+            Some(&ws),
+            None,
+            "5m",
+            None,
+            48,
+            1_110_000,
+        )
+        .unwrap();
+        assert_eq!(rep_5m.effective_window, "5m");
+        assert_eq!(rep_5m.files.len(), 2);
+
+        // Diff with --since-ms compares against prior_rev at 1_000_000
+        let diff_ms = compute_recent_file_diff(
+            &store,
+            &runner,
+            &ws,
+            Some("//depot/Game/Source/Alpha.cpp"),
+            None,
+            None,
+            Some(1_050_000),
+            1500,
+        )
+        .unwrap();
+        assert_eq!(diff_ms.diff_basis.as_deref(), Some("window"));
+        assert_eq!(diff_ms.added, 1);
+        assert!(diff_ms.lines.iter().any(|l| l == "+alpha_v1"));
+    }
+}

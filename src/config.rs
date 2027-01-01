@@ -43,6 +43,10 @@ pub struct Settings {
     pub p4_mcp_server_cmd: String,
     #[serde(default = "default_ignore_patterns")]
     pub ignore_patterns: Vec<String>,
+    #[serde(default = "default_true")]
+    pub recent_tracking_enabled: bool,
+    #[serde(default = "default_recent_retention_hours")]
+    pub recent_retention_hours: u64,
 }
 
 impl Default for Settings {
@@ -57,6 +61,8 @@ impl Default for Settings {
             p4_mcp_enabled: false,
             p4_mcp_server_cmd: default_p4_mcp_cmd(),
             ignore_patterns: default_ignore_patterns(),
+            recent_tracking_enabled: true,
+            recent_retention_hours: default_recent_retention_hours(),
         }
     }
 }
@@ -87,6 +93,20 @@ impl Settings {
                     .cloned()
             })
     }
+
+    /// Resolve whether recent-activity tracking is enabled (`PX_DISABLE_RECENT` env var escape hatch).
+    pub fn effective_recent_tracking_enabled(&self) -> bool {
+        if let Ok(val) = env::var("PX_DISABLE_RECENT") {
+            let trimmed = val.trim();
+            if trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+            {
+                return false;
+            }
+        }
+        self.recent_tracking_enabled
+    }
 }
 
 fn default_diff_tool() -> String {
@@ -103,6 +123,10 @@ fn default_cache_ttl() -> u64 {
 
 fn default_p4_mcp_cmd() -> String {
     "p4-mcp-server".to_string()
+}
+
+fn default_recent_retention_hours() -> u64 {
+    48
 }
 
 pub fn default_ignore_patterns() -> Vec<String> {
@@ -422,6 +446,88 @@ impl HerdrContext {
             (None, Some(t)) => Some(t.clone()),
             (Some(s), None) => Some(s.clone()),
             (None, None) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn new(key: &'static str) -> Self {
+            let prev = env::var(key).ok();
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev {
+                    Some(v) => env::set_var(self.key, v),
+                    None => env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_settings_recent_defaults_and_toml_parse() {
+        let def = Settings::default();
+        assert!(def.recent_tracking_enabled);
+        assert_eq!(def.recent_retention_hours, 48);
+
+        let empty_cfg: AppConfig = toml::from_str("").unwrap();
+        assert!(empty_cfg.settings.recent_tracking_enabled);
+        assert_eq!(empty_cfg.settings.recent_retention_hours, 48);
+
+        let custom_cfg: AppConfig = toml::from_str(
+            r#"
+            [settings]
+            recent_tracking_enabled = false
+            recent_retention_hours = 72
+            "#,
+        )
+        .unwrap();
+        assert!(!custom_cfg.settings.recent_tracking_enabled);
+        assert_eq!(custom_cfg.settings.recent_retention_hours, 72);
+    }
+
+    #[test]
+    fn test_effective_recent_tracking_enabled_env_escape_hatch() {
+        let _guard = EnvGuard::new("PX_DISABLE_RECENT");
+        let enabled = Settings::default();
+        let disabled = Settings {
+            recent_tracking_enabled: false,
+            ..Settings::default()
+        };
+
+        unsafe { env::remove_var("PX_DISABLE_RECENT") };
+        assert!(enabled.effective_recent_tracking_enabled());
+        assert!(!disabled.effective_recent_tracking_enabled());
+
+        for truthy in ["1", " 1 ", "true", "TRUE", " True ", "yes", "YES", " yEs "] {
+            unsafe { env::set_var("PX_DISABLE_RECENT", truthy) };
+            assert!(
+                !enabled.effective_recent_tracking_enabled(),
+                "expected PX_DISABLE_RECENT={truthy:?} to disable recent tracking"
+            );
+            assert!(!disabled.effective_recent_tracking_enabled());
+        }
+
+        for non_truthy in ["", "0", "false", "no", "off"] {
+            unsafe { env::set_var("PX_DISABLE_RECENT", non_truthy) };
+            assert!(
+                enabled.effective_recent_tracking_enabled(),
+                "expected PX_DISABLE_RECENT={non_truthy:?} not to disable recent tracking"
+            );
+            assert!(!disabled.effective_recent_tracking_enabled());
         }
     }
 }
