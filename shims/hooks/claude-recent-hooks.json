@@ -1,0 +1,37 @@
+{
+  "$comment": "Claude Code hook template for HerdrP4 recent-change tracking (fail-open). On Windows PowerShell, use `pwsh -NoProfile -File shims/hooks/recent-edit-hook.ps1 -Phase pre` (and `-Phase post` / `-Phase stop`).",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "shims/hooks/recent-edit-hook.sh pre"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "shims/hooks/recent-edit-hook.sh post"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "shims/hooks/recent-edit-hook.sh stop"
+          }
+        ]
+      }
+    ]
+  }
+}

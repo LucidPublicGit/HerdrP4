@@ -5,6 +5,7 @@ Following the exact zero-fork layout-cloning workflow pioneered by `wkruan/herdr
 ## Capabilities (Strictly Read-Only)
 
 - **Multi-Workspace Collapsible Tree (`Workspace -> Pending CL -> File`)**: Queries `px tree --json` across **all** registered Perforce workspaces (`worker` and `reviewer` role badges, `CL #N`, shelved file counts, `+l` lock/overlap/outdated/unresolved badges, and 5-pip `+added / −deleted` diffstat bars).
+- **Active-Agent Recent & Last-Turn Changes (`All CLs | Last Turn | 5m | 15m | 1h`)**: Switch from the full pending-CL tree to recency-scoped change inspection powered by `px recent --json` and `px file-diff --since-turn/--since-ms`. Latches onto the active Herdr agent terminal (with quick agent cycling across multiple active terminals), lets you step across turn history with **`◀ Turn #N ▶`**, toggles between **`Δ Turn #N`** (isolated turn delta) and **`P4 Have`** (full cumulative diff vs depot have revision) in both the inline viewer and the wide diff pane, and surfaces **`unopened`** badges for files edited via hooks (`shims/hooks/claude-recent-hooks.json` or `pi-extension/p4-herdr.ts`) that are not yet opened in Perforce. Set `PX_DISABLE_RECENT=1` (or `settings.recent_tracking_enabled = false`) to disable recent/turn tracking without affecting standard CL browsing.
 - **Quick Filters & Collapsible Alert Strip**: Compact filter pills (`All`, `Alerts`, `Workers`, `Reviewers`) plus a collapsible consolidated alert strip that surfaces active cross-workspace overlaps and pending `px approvals` policy gates without crowding the tree.
 - **Paired Intra-Line Word Diffs & Syntax Highlighting**: `diff-engine.js` pairs consecutive `-`/`+` edits using bounded LCS to highlight exact changed tokens (while suppressing noisy low-similarity speckling) layered over a lightweight single-pass syntax highlighter (C++/Unreal, Rust, JS/TS, Python, JSON, INI/TOML/YAML, Shell).
 - **Inline Diff Viewer & Wide Diff Pane (`{ view: "diff", space }`)**: Click any file to inspect its virtualized unified diff inline with hunk jump navigation (`Hunk i/N`) and a tall-split toggle, or press `Enter` / click **Expand** to open a full-width right pane following `shared("perforce-sidecar.selection")`. The wide pane adds a persisted **Unified / Split** side-by-side view toggle, dual line-number gutters, and rich metadata cards for binary/locked/unchanged files.
@@ -21,10 +22,13 @@ Following the exact zero-fork layout-cloning workflow pioneered by `wkruan/herdr
 | `Home` / `End` | Jump to the first or last visible file |
 | `←` / `→` or `h` / `l` | Fold / unfold the active changelist or workspace |
 | `[` / `]` or `p` / `n` | Jump to previous / next diff hunk |
+| `t` | Toggle between **Last Turn** and **All CLs** mode |
+| `d` | Toggle diff basis between **`Δ Turn #N`** (turn delta) and **`P4 Have`** |
+| `,` / `.` | Step to older / newer turn (`◀ Turn #N ▶`) in recent mode |
 | `f` | Cycle quick filter (`All` → `Alerts` → `Workers` → `Reviewers`) |
 | `c` | Toggle colorblind-safe (CVD Blue/Amber) diff palette |
 | `Enter` | Open or focus the wide diff pane |
-| `Esc` | Close the inline diff viewer (or reset active filter to `All`) |
+| `Esc` | Two-stage escape: close the inline diff viewer first; press again to exit recent mode back to **All CLs** (or reset active filter to `All`) |
 | `r` | Manually refresh all registered workspaces |
 
 ### Wide Diff Pane (`diff.js`)
@@ -32,6 +36,7 @@ Following the exact zero-fork layout-cloning workflow pioneered by `wkruan/herdr
 | Key | Action |
 | --- | --- |
 | `[` / `]` or `p` / `n` | Jump to previous / next diff hunk |
+| `d` | Toggle diff basis between **`Δ Turn #N`** (turn delta) and **`P4 Have`** |
 | `u` | Switch to Unified diff view |
 | `s` | Switch to Side-by-side Split diff view |
 | `c` | Toggle colorblind-safe (CVD Blue/Amber) diff palette |
@@ -39,16 +44,16 @@ Following the exact zero-fork layout-cloning workflow pioneered by `wkruan/herdr
 
 ## Install / Hot-Reload
 
-**Fastest (One-Command Installer)** — builds `px`, installs it onto `PATH`, copies all JS modules + `mod.json` + all 18 `*.svg` icons cleanly into Herdr's mods folder (no symlinks), and runs `herdr-app check`:
+**Fastest (One-Command Installer)** — builds `px`, installs it onto `PATH`, copies all JS modules + `mod.json` + all 19 `*.svg` icons cleanly into Herdr's mods folder (no symlinks), and runs `herdr-app check`:
 - **Windows (PowerShell)**: `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_herdr_mod.ps1`
 - **macOS / Linux**: `./scripts/install_herdr_mod.sh`
 
 **Manual Steps (or first-time Herdr layout wiring)**:
 
-1. Copy the entire `herdr-mod/mods/perforce-sidecar` directory — including `main.js`, `panel.js`, `diff.js`, `px.js`, `diff-engine.js`, `mod.json`, and all `*.svg` icons — into:
+1. Copy the entire `herdr-mod/mods/perforce-sidecar` directory — including `main.js`, `panel.js`, `diff.js`, `px.js`, `recent.js`, `diff-engine.js`, `mod.json`, and all `*.svg` icons — into:
    - macOS/Linux: `~/.config/herdr-app/mods/perforce-sidecar`
    - Windows: `%USERPROFILE%\.config\herdr-app\mods\perforce-sidecar`
-   > Note: Herdr's hot reload does not follow symlinks or Windows junctions; copy the directory directly. Ensure the rebuilt `px` binary (with `px tree` and `px file-diff`) is on `PATH`.
+   > Note: Herdr's hot reload does not follow symlinks or Windows junctions; copy the directory directly. Ensure the rebuilt `px` binary (with `px tree`, `px file-diff`, and `px recent`) is on `PATH`.
 2. Clone your layout and tab bar (or extend your existing `main-perforce` clone):
    ```sh
    herdr-app do mod.clone '{"name":"tabs","as":"tabs-p4-sidecar"}'
