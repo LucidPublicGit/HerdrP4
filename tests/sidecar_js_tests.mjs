@@ -2073,16 +2073,56 @@ test("HTML workbench: WAI-ARIA toolbar roving tabindex and polite live status wi
 /* 10. GPUI panel.js Unit & Behavior Tests (clKind, Facets, Overlaps, Keys)   */
 /* -------------------------------------------------------------------------- */
 
-function loadPanelModule() {
+function loadPxModule(herdrEnv = {}) {
+  const src = fs.readFileSync(path.join(MOD_DIR, "px.js"), "utf8");
+  const stripped = src
+    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "")
+    .replace(/^export\s*\{[\s\S]*?\};\s*$/gm, "")
+    .replace(/^export\s+(?:async\s+)?function\s+/gm, (m) => m.replace(/^export\s+/, ""))
+    .replace(/^export\s+const\s+/gm, "const ");
+
+  const mockEnv = {
+    div: () => ({}),
+    h_flex: () => ({}),
+    exec: herdrEnv.exec ?? (async () => ({ code: 0, stdout: "{}", stderr: "" })),
+    spaces: herdrEnv.spaces ?? (() => []),
+    panes: herdrEnv.panes ?? (() => []),
+    focused: herdrEnv.focused ?? (() => null),
+    buildUnifiedRows,
+    buildSplitRows,
+    diffWidth,
+    splitDiffWidth,
+    palette,
+    statRatio,
+    console,
+  };
+
+  const wrapped = `${stripped}\n;({ MOD, SELECTION, icon, isBinary, explain, hostKey, pathUnder, spaceCwds, activeTarget, fetchTree, fetchFileDiff, launchReview, buildUnifiedRows, buildSplitRows, diffWidth, splitDiffWidth, palette });`;
+  return vm.runInNewContext(wrapped, mockEnv, { filename: "px.js" });
+}
+
+function loadPanelModule(opts = {}) {
   const src = fs.readFileSync(path.join(MOD_DIR, "panel.js"), "utf8");
   const stripped = src
     .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "")
     .replace(/^export\s+function\s+/gm, "function ")
     .replace(/^export\s+class\s+/gm, "class ");
 
-  const sharedState = new Map();
-  const storage = new Map();
+  const sharedState = opts.sharedState ?? new Map();
+  const storage = opts.storage ?? new Map();
   const diffLoads = [];
+  const treeFetches = [];
+  let spaceList = opts.spaces ?? [{ id: "sp-1", active: true, folder: "/tmp/p1", tabs: [{ id: "t-1", active: true }] }];
+  let paneList = opts.panes ?? [];
+  let focusedState = opts.focused ?? null;
+  let layoutState = opts.layout ?? { id: "perforce-sidecar", type: "block", content: { mod: "perforce-sidecar" } };
+  let windowState = opts.window ?? { active: true };
+
+  const pxReal = loadPxModule({
+    spaces: () => spaceList,
+    panes: () => paneList,
+    focused: () => focusedState,
+  });
 
   const mockEnv = {
     div: () => ({}),
@@ -2094,11 +2134,11 @@ function loadPanelModule() {
     VirtualListScrollHandle: {
       new: () => ({ scrolledTo: [], scroll_to_item(idx, align) { this.scrolledTo.push({ idx, align }); } }),
     },
-    spaces: () => [{ id: "sp-1", active: true, tabs: [{ id: "t-1", active: true }] }],
-    panes: () => [],
-    focused: () => null,
-    layout: () => null,
-    window: () => ({ active: true }),
+    spaces: () => spaceList,
+    panes: () => paneList,
+    focused: () => focusedState,
+    layout: () => layoutState,
+    window: () => windowState,
     theme: () => ({}),
     settings: () => ({}),
     run: () => {},
@@ -2109,16 +2149,16 @@ function loadPanelModule() {
     props: () => ({}),
     nextCommand: () => new Promise(() => {}),
     PX: {
-      MOD: "perforce-sidecar",
-      SELECTION: "perforce-sidecar.selection",
-      explain: (e) => String(e),
-      activeTarget: () => ({ cwd: "/tmp/p1", on: null }),
-      fetchFileDiff: async (_t, wsId, depot) => {
-        diffLoads.push({ wsId, depot });
+      ...pxReal,
+      fetchTree: async (target, cached) => {
+        treeFetches.push({ target, cached });
+        if (opts.fetchTree) return opts.fetchTree(target, cached);
+        return { workspaces: [], active_overlaps: [], pending_approvals: [] };
+      },
+      fetchFileDiff: async (target, wsId, depot) => {
+        diffLoads.push({ target, wsId, depot });
         return { lines: ["@@ -1,1 +1,2 @@", "+ok"], added: 1, deleted: 0, is_binary: false };
       },
-      buildUnifiedRows,
-      diffWidth,
     },
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
@@ -2129,7 +2169,67 @@ function loadPanelModule() {
 
   const wrapped = `${stripped}\n;({ clKind, Panel });`;
   const exports = vm.runInNewContext(wrapped, mockEnv, { filename: "panel.js" });
-  return { ...exports, sharedState, storage, diffLoads };
+  return {
+    ...exports,
+    sharedState,
+    storage,
+    diffLoads,
+    treeFetches,
+    setSpaces: (next) => { spaceList = next; },
+    setPanes: (next) => { paneList = next; },
+    setFocused: (next) => { focusedState = next; },
+    setLayout: (next) => { layoutState = next; },
+    setWindow: (next) => { windowState = next; },
+  };
+}
+
+function loadDiffModule(opts = {}) {
+  const src = fs.readFileSync(path.join(MOD_DIR, "diff.js"), "utf8");
+  const stripped = src
+    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "")
+    .replace(/^export\s+class\s+/gm, "class ");
+
+  const sharedState = opts.sharedState ?? new Map();
+  const storage = opts.storage ?? new Map();
+  let spaceList = opts.spaces ?? [{ id: "sp-1", active: true, tabs: [{ id: "t-1", active: true }] }];
+  let paneProps = opts.props ?? { view: "diff", space: "sp-1" };
+
+  const pxReal = loadPxModule({ spaces: () => spaceList });
+
+  const mockEnv = {
+    div: () => ({}),
+    svg: () => ({}),
+    v_flex: () => ({}),
+    h_flex: () => ({}),
+    Scrollbar: {},
+    v_virtual_list: () => ({}),
+    VirtualListScrollHandle: {
+      new: () => ({ scrolledTo: [], scroll_to_item(idx, align) { this.scrolledTo.push({ idx, align }); } }),
+    },
+    spaces: () => spaceList,
+    panes: () => [],
+    theme: () => ({}),
+    settings: () => ({}),
+    window: () => ({ active: true }),
+    shared: (k) => sharedState.get(k),
+    setShared: (k, v) => sharedState.set(k, v),
+    props: () => paneProps,
+    PX: pxReal,
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+    },
+    console,
+  };
+
+  const wrapped = `${stripped}\n;({ DiffPane });`;
+  const exports = vm.runInNewContext(wrapped, mockEnv, { filename: "diff.js" });
+  return {
+    ...exports,
+    sharedState,
+    setSpaces: (next) => { spaceList = next; },
+    setProps: (next) => { paneProps = next; },
+  };
 }
 
 test("GPUI panel.js: clKind(ws, cl) priority (explicit kind, task_key, description conventions, workspace role)", () => {
@@ -2290,4 +2390,225 @@ test("GPUI panel.js: composable ws/kind/status filters, cross-faceted counts, al
   panel.key({ key: "a" }, cx);
   assert.equal(panel.isWsCollapsed("ws-2"), false, "jumpAlert must expand collapsed workspace with alert");
   assert.equal(panel.selKey, "ws-2\0//depot/Game/Source/Weapons/Weapon.cpp");
+});
+
+/* -------------------------------------------------------------------------- */
+/* 11. Host-Scoped Stability Across Herdr Space Switches (px, panel, diff)    */
+/* -------------------------------------------------------------------------- */
+
+test("GPUI px.js: hostKey, pathUnder (POSIX/Windows), spaceCwds, and same-host activeTarget fallback", () => {
+  const spaceA = { id: "sp-a", active: true, folder: "/work/ws-a", tabs: [{ id: "ta", active: true }] };
+  const spaceEmpty = { id: "sp-empty", active: false, folder: null, tabs: [{ id: "te", active: true }] };
+  const spaceRemote = { id: "sp-vps", active: false, machine: "vps", folder: "/srv/ws-vps", tabs: [{ id: "tv", active: true }] };
+  const px = loadPxModule({
+    spaces: () => [spaceA, spaceEmpty, spaceRemote],
+    panes: () => [{ tab: "ta", cwd: "/work/ws-a/Source" }],
+    focused: () => ({ space: "sp-a", pane: "p1", cwd: "/work/ws-a/Source/Weapons" }),
+  });
+
+  assert.equal(px.hostKey(null), "");
+  assert.equal(px.hostKey(undefined), "");
+  assert.equal(px.hostKey("vps"), "vps");
+
+  // POSIX & Windows containment
+  assert.equal(px.pathUnder("/work/ws-a/Source", "/work/ws-a"), true);
+  assert.equal(px.pathUnder("/work/ws-a", "/work/ws-a/"), true);
+  assert.equal(px.pathUnder("/work/ws-ab", "/work/ws-a"), false);
+  assert.equal(px.pathUnder("C:/Work/WS-A/Source", "c:\\work\\ws-a\\"), true);
+  assert.equal(px.pathUnder("C:\\Work\\WS-AB", "C:\\Work\\WS-A"), false);
+
+  // spaceCwds returns only paths belonging to that space
+  assert.deepEqual(Array.from(px.spaceCwds(spaceA)), [
+    "/work/ws-a/Source/Weapons",
+    "/work/ws-a/Source",
+    "/work/ws-a",
+  ]);
+  assert.deepEqual(Array.from(px.spaceCwds(spaceEmpty)), []);
+
+  // Empty local space reuses same-host fallback cwd (or another local space's cwd), never a remote space
+  assert.deepEqual({ ...px.activeTarget(spaceEmpty, { cwd: "/work/prev", on: null }) }, { cwd: "/work/prev", on: null });
+  assert.deepEqual({ ...px.activeTarget(spaceEmpty, { cwd: "/srv/other", on: "vps" }) }, { cwd: "/work/ws-a/Source", on: null });
+  assert.deepEqual({ ...px.activeTarget(spaceRemote, { cwd: "/work/prev", on: null }) }, { cwd: "/srv/ws-vps", on: "vps" });
+});
+
+test("GPUI panel.js: switching Herdr spaces on the same host does NOT reload or reset state, while updating activeWsId", async () => {
+  const localTree = {
+    workspaces: [
+      {
+        workspace_id: "ws-combat", name: "agent-combat", p4client: "dev_combat", role: "worker",
+        root_path: "/work/agent-combat", opened_total: 1,
+        changelists: [{
+          change: "501", kind: "work", description: "Dash tuning", shelved: false,
+          files: [{ depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp", action: "edit", overlaps: ["dev_audio"] }],
+        }],
+      },
+      {
+        workspace_id: "ws-audio", name: "agent-audio", p4client: "dev_audio", role: "worker",
+        root_path: "/work/agent-audio", opened_total: 1,
+        changelists: [{
+          change: "502", kind: "work", description: "SFX mix", shelved: false,
+          files: [{ depot_path: "//depot/Game/Audio.cpp", rel_path: "Game/Audio.cpp", action: "edit", overlaps: [] }],
+        }],
+      },
+    ],
+    active_overlaps: [{ depot_path: "//depot/Game/Combat.cpp", primary_client: "dev_combat", conflicting_client: "dev_audio" }],
+    pending_approvals: [],
+  };
+  const remoteTree = {
+    workspaces: [
+      {
+        workspace_id: "ws-vps", name: "vps-worker", p4client: "vps_client", role: "worker",
+        root_path: "/srv/vps-worker", opened_total: 1,
+        changelists: [{
+          change: "900", kind: "work", description: "Remote build", shelved: false,
+          files: [{ depot_path: "//depot/Game/Server.cpp", rel_path: "Game/Server.cpp", action: "edit", overlaps: [] }],
+        }],
+      },
+    ],
+    active_overlaps: [],
+    pending_approvals: [],
+  };
+
+  const makeSpaces = (activeId) => [
+    { id: "sp-combat", active: activeId === "sp-combat", folder: "/work/agent-combat", tabs: [{ id: "t1", active: true }] },
+    { id: "sp-audio", active: activeId === "sp-audio", folder: "/work/agent-audio", tabs: [{ id: "t2", active: true }] },
+    { id: "sp-scratch", active: activeId === "sp-scratch", folder: null, tabs: [{ id: "t3", active: true }] },
+    { id: "sp-vps", active: activeId === "sp-vps", machine: "vps", folder: "/srv/vps-worker", tabs: [{ id: "t4", active: true }] },
+  ];
+
+  const env = loadPanelModule({
+    spaces: makeSpaces("sp-combat"),
+    fetchTree: async (target) => (target.on === "vps" ? remoteTree : localTree),
+  });
+  const pendingTasks = [];
+  let trackSpawns = false;
+  const cx = {
+    focus_handle: () => ({ focus() {} }),
+    timer: { every() {} },
+    spawn(fn) {
+      const p = fn(cx);
+      if (trackSpawns) pendingTasks.push(p);
+    },
+    notify() { cx.notifies++; },
+    stop_propagation() {},
+    notifies: 0,
+  };
+  const flush = async () => {
+    while (pendingTasks.length) {
+      const batch = pendingTasks.splice(0);
+      await Promise.all(batch);
+    }
+  };
+
+  const panel = new env.Panel();
+  panel.init(cx);
+  trackSpawns = true;
+  panel.tick(cx, false);
+  await flush();
+
+  // Initial load populated local tree, activeWsId matched sp-combat, auto-selected first file
+  assert.equal(env.treeFetches.length, 1);
+  assert.equal(panel.host, "");
+  assert.equal(panel.loaded, true);
+  assert.equal(panel.activeWsId, "ws-combat");
+  assert.equal(panel.selKey, "ws-combat\0//depot/Game/Combat.cpp");
+
+  // User sets a filter and opens alerts strip
+  panel.toggleStatusFilter("overlaps", cx);
+  panel.alertsOpen = true;
+  assert.equal(env.storage.get("px-sidecar-filters:local"), JSON.stringify({ ws: [], kind: [], status: ["overlaps"], action: [] }));
+
+  // Switch to another local Herdr workspace (sp-audio): ZERO reload, ZERO state loss, activeWsId moves to ws-audio
+  env.setSpaces(makeSpaces("sp-audio"));
+  panel.tick(cx, false);
+  await flush();
+
+  assert.equal(env.treeFetches.length, 1, "same-host space switch must NOT trigger fetchTree reload");
+  assert.equal(panel.loaded, true);
+  assert.equal(panel.tree, localTree);
+  assert.equal(panel.activeWsId, "ws-audio");
+  assert.equal(panel.space, "sp-audio");
+  assert.equal(panel.selKey, "ws-combat\0//depot/Game/Combat.cpp", "selected file must be preserved across same-host switch");
+  assert.equal(panel.statusFilter.has("overlaps"), true, "active filters must be preserved across same-host switch");
+  assert.equal(panel.alertsOpen, true, "alertsOpen state must be preserved across same-host switch");
+  assert.equal(env.sharedState.get("perforce-sidecar.selection").byHost[""].depot, "//depot/Game/Combat.cpp");
+
+  // Switch to an empty/scratch local space (no cwd/folder): still NO reload, NO error, activeWsId clears cleanly
+  env.setSpaces(makeSpaces("sp-scratch"));
+  panel.tick(cx, false);
+  await flush();
+
+  assert.equal(env.treeFetches.length, 1, "scratch space on same host must NOT reload");
+  assert.equal(panel.loaded, true);
+  assert.equal(panel.error, null);
+  assert.equal(panel.activeWsId, null);
+  assert.equal(panel.selKey, "ws-combat\0//depot/Game/Combat.cpp");
+
+  // Switch to a DIFFERENT machine (remote "vps"): SHOULD reset, switch host, load vps filters, and fetchTree on vps
+  env.setSpaces(makeSpaces("sp-vps"));
+  panel.tick(cx, false);
+  await flush();
+
+  assert.equal(env.treeFetches.length, 2, "cross-host space switch MUST fetchTree for the new machine");
+  assert.equal(env.treeFetches[1].target.on, "vps");
+  assert.equal(panel.host, "vps");
+  assert.equal(panel.activeWsId, "ws-vps");
+  assert.equal(panel.statusFilter.size, 0, "remote host starts with its own isolated filter bucket");
+  assert.equal(panel.selKey, "ws-vps\0//depot/Game/Server.cpp");
+
+  // Switch back to local space: restores local filter bucket from px-sidecar-filters:local and fetches local tree
+  env.setSpaces(makeSpaces("sp-combat"));
+  panel.tick(cx, false);
+  await flush();
+
+  assert.equal(env.treeFetches.length, 3);
+  assert.equal(panel.host, "");
+  assert.equal(panel.activeWsId, "ws-combat");
+  assert.equal(panel.statusFilter.has("overlaps"), true, "returning to local host restores local filters");
+});
+
+test("GPUI diff.js: wide diff pane follows host-scoped selection across space switches and isolates hosts", () => {
+  const sharedState = new Map();
+  const spacesList = [
+    { id: "sp-a", active: true, tabs: [{ id: "ta", active: true }] },
+    { id: "sp-b", active: false, tabs: [{ id: "tb", active: true }] },
+    { id: "sp-vps", active: false, machine: "vps", tabs: [{ id: "tv", active: true }] },
+  ];
+
+  const diffA = loadDiffModule({ sharedState, spaces: spacesList, props: { view: "diff", space: "sp-a" } });
+  const diffB = loadDiffModule({ sharedState, spaces: spacesList, props: { view: "diff", space: "sp-b", on: null } });
+  const diffVps = loadDiffModule({ sharedState, spaces: spacesList, props: { view: "diff", space: "sp-vps", on: "vps" } });
+
+  const paneA = new diffA.DiffPane();
+  const paneB = new diffB.DiffPane();
+  const paneVps = new diffVps.DiffPane();
+
+  // Host-scoped selection written from sp-a is immediately visible to wide diff pane in sp-b (same host)
+  sharedState.set("perforce-sidecar.selection", {
+    byHost: {
+      "": { workspaceId: "ws-1", depot: "//depot/Game/Combat.cpp", on: null },
+      vps: { workspaceId: "ws-vps", depot: "//depot/Game/Server.cpp", on: "vps" },
+    },
+    "sp-a": { workspaceId: "ws-1", depot: "//depot/Game/Combat.cpp", on: null },
+  });
+
+  assert.equal(paneA.target().depot, "//depot/Game/Combat.cpp");
+  assert.equal(paneB.target().depot, "//depot/Game/Combat.cpp");
+  assert.equal(paneVps.target().depot, "//depot/Game/Server.cpp");
+
+  // Clearing local host selection clears both sp-a and sp-b panes without affecting vps
+  sharedState.set("perforce-sidecar.selection", {
+    byHost: { "": null, vps: { workspaceId: "ws-vps", depot: "//depot/Game/Server.cpp", on: "vps" } },
+    "sp-a": { workspaceId: "ws-1", depot: "//depot/Game/Combat.cpp", on: null },
+  });
+  assert.equal(paneA.target(), null);
+  assert.equal(paneB.target(), null);
+  assert.equal(paneVps.target().depot, "//depot/Game/Server.cpp");
+
+  // Legacy space-keyed selection still works when byHost is absent
+  sharedState.set("perforce-sidecar.selection", {
+    "sp-a": { workspaceId: "ws-1", depot: "//depot/Game/Legacy.cpp", on: null },
+  });
+  assert.equal(paneA.target().depot, "//depot/Game/Legacy.cpp");
+  assert.equal(paneB.target(), null);
 });

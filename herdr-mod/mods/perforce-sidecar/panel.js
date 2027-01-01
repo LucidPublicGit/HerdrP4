@@ -191,7 +191,7 @@ function selectionPayload(entry, target) {
   };
 }
 
-function openWideDiff(spaceId = null) {
+function openWideDiff(spaceId = null, hostOn = undefined) {
   const allSpaces = spaces();
   const space = (spaceId ? allSpaces.find((s) => s.id === spaceId) : null) ?? allSpaces.find((s) => s.active);
   const tab = space?.tabs?.find((x) => x.active);
@@ -201,11 +201,12 @@ function openWideDiff(spaceId = null) {
   if (open) return run("pane.focus", { pane: open.pane });
   const f = focused();
   const base = inTab.find((p) => p.pane === f?.pane && !p.mod) ?? inTab.find((p) => !p.mod) ?? inTab[0];
+  const on = hostOn !== undefined ? hostOn : (space.machine ?? null);
   run("pane.split", {
     direction: "right",
     ...(base ? { pane: base.pane } : {}),
     mod: MOD,
-    props: { view: "diff", space: space.id },
+    props: { view: "diff", space: space.id, on },
   });
 }
 
@@ -217,13 +218,16 @@ export function copyMenu() {
         .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => {
           if (item.action === "open-diff") {
-            if (item.space && item.selection) {
+            if (item.selection) {
               const all = { ...(shared(SELECTION) ?? {}) };
-              all[item.space] = item.selection;
+              const byHost = { ...(all.byHost && typeof all.byHost === "object" ? all.byHost : {}) };
+              byHost[PX.hostKey(item.selection.on)] = item.selection;
+              all.byHost = byHost;
+              if (item.space) all[item.space] = item.selection;
               setShared(SELECTION, all);
             }
             closeOverlay(overlay);
-            openWideDiff(item.space);
+            openWideDiff(item.space, item.selection?.on ?? null);
           } else if (item.action === "review" && item.target) {
             closeOverlay(overlay);
             setShared(ACTION_ERROR, null);
@@ -263,8 +267,10 @@ export class Panel {
     this.busySince = 0;
     this.manual = false;
     this.again = false;
+    this.host = null;
     this.space = null;
     this.target = null;
+    this.activeWsId = null;
     this.tallDiff = false;
     this.reset();
     this.handle = cx.focus_handle();
@@ -325,11 +331,13 @@ export class Panel {
     this.loaded = false;
     this.selKey = null;
     this.picked = false;
+    this.activeWsId = null;
     this.diff = emptyDiff(false);
   }
 
   filterStorageKey() {
-    return this.space ? `${FILTER_KEY_PREFIX}${this.space}` : null;
+    if (this.host === null || this.host === undefined) return null;
+    return `${FILTER_KEY_PREFIX}${this.host || "local"}`;
   }
 
   loadFilters() {
@@ -452,6 +460,42 @@ export class Panel {
   isShown() { return visibleMod(layout(), MOD); }
   isActive() { return window()?.active !== false; }
 
+  resolveActiveWsId(space) {
+    const workspaces = this.tree?.workspaces ?? [];
+    if (!space || !workspaces.length) return null;
+    const cwds = PX.spaceCwds(space);
+    for (const cwd of cwds) {
+      let best = null;
+      let bestLen = -1;
+      for (const ws of workspaces) {
+        if (ws.root_path && PX.pathUnder(cwd, ws.root_path)) {
+          const len = ws.root_path.length;
+          if (len > bestLen) {
+            best = ws.workspace_id;
+            bestLen = len;
+          }
+        }
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+
+  syncSpaceContext(space, target) {
+    const nextSpaceId = space?.id ?? null;
+    const spaceChanged = nextSpaceId !== this.space;
+    this.space = nextSpaceId;
+    if (target) this.target = target;
+    const nextActiveWs = this.resolveActiveWsId(space);
+    const wsChanged = nextActiveWs !== this.activeWsId;
+    this.activeWsId = nextActiveWs;
+    if (spaceChanged && this.selKey) {
+      const sel = this.fileBy.get(this.selKey);
+      if (sel) this.syncSelection(sel);
+    }
+    return wsChanged;
+  }
+
   tick(cx, force = false) {
     try {
       if (!this.isShown()) { this.visible = false; return; }
@@ -461,14 +505,23 @@ export class Panel {
         this.lastActionErrorAt = actionErrAt;
         cx.notify();
       }
-      const space = spaces().find((s) => s.active);
-      if (!space) return;
+      const space = spaces().find((s) => s.active) ?? null;
+      const nextTarget = PX.activeTarget(space, this.target);
+      const nextHost = PX.hostKey(nextTarget?.on ?? null);
+      const hostChanged = this.host === null || nextHost !== this.host;
+
+      if (!hostChanged) {
+        if (this.syncSpaceContext(space, nextTarget)) {
+          cx.notify();
+        }
+      }
+
       const now = Date.now();
-      const fresh = !this.visible || space.id !== this.space || !this.loaded;
+      const fresh = !this.visible || hostChanged || !this.loaded;
       this.visible = true;
       if (!force && !fresh && !this.isActive()) return;
       if (force || fresh || now - this.lastPoll >= POLL_MS) {
-        this.refresh(space, cx, force);
+        this.refresh(space, cx, force, nextTarget, nextHost);
       }
     } catch (e) {
       this.error = PX.explain(e?.message ?? e);
@@ -476,36 +529,41 @@ export class Panel {
     }
   }
 
-  refresh(space, cx, force) {
+  refresh(space, cx, force, resolvedTarget = null, resolvedHost = null) {
     const now = Date.now();
-    if (this.busy && now - this.busySince < HUNG_MS) {
+    const target = resolvedTarget ?? PX.activeTarget(space, this.target);
+    const host = resolvedHost ?? PX.hostKey(target?.on ?? null);
+    const hostChanged = this.host === null || host !== this.host;
+    const switchingHost = this.host !== null && host !== this.host;
+
+    if (!hostChanged && this.busy && now - this.busySince < HUNG_MS) {
       this.again = true;
       return;
     }
-    const target = PX.activeTarget(space);
-    if (!target) {
-      this.error = "Open a terminal inside a registered Perforce workspace";
-      this.loaded = false;
-      cx.notify();
-      return;
-    }
-    if (space.id !== this.space) {
-      this.space = space.id;
+    if (hostChanged) {
+      this.host = host;
+      this.space = space?.id ?? null;
+      this.target = target;
       this.reset();
       this.loadFilters();
+      this.again = false;
+      if (switchingHost) cx.notify();
+    } else {
+      this.space = space?.id ?? this.space;
+      this.target = target;
     }
-    this.target = target;
+
     const runId = ++this.runId;
-    const live = () => this.runId === runId;
+    const live = () => this.runId === runId && this.host === host;
     this.busy = true;
     this.busySince = now;
     this.lastPoll = now;
 
     cx.spawn(async (cx) => {
-      let changed = false;
+      let changed = hostChanged;
       try {
         const tree = await PX.fetchTree(target, false);
-        if (!live() || this.space !== space.id) return;
+        if (!live()) return;
         const sig = JSON.stringify([tree.workspaces, tree.active_overlaps, tree.pending_approvals]);
         if (this.error) { this.error = null; changed = true; }
         if (sig !== this.sig || !this.loaded) {
@@ -513,6 +571,7 @@ export class Panel {
           this.tree = tree;
           this.loaded = true;
           this.rebuild();
+          this.activeWsId = this.resolveActiveWsId(spaces().find((s) => s.active) ?? space);
           changed = true;
           const still = this.selKey && this.fileBy.get(this.selKey);
           if (this.selKey && !still) {
@@ -527,8 +586,15 @@ export class Panel {
               this.loadDiff(cx);
             }
           }
-        } else if (this.selKey && this.fileBy.get(this.selKey) && (force || this.diff.error)) {
-          this.loadDiff(cx);
+        } else {
+          const nextActiveWs = this.resolveActiveWsId(spaces().find((s) => s.active) ?? space);
+          if (nextActiveWs !== this.activeWsId) {
+            this.activeWsId = nextActiveWs;
+            changed = true;
+          }
+          if (this.selKey && this.fileBy.get(this.selKey) && (force || this.diff.error)) {
+            this.loadDiff(cx);
+          }
         }
       } catch (e) {
         const msg = PX.explain(e?.message ?? e);
@@ -976,16 +1042,26 @@ export class Panel {
     cx.notify();
   }
 
+  syncSelection(entry) {
+    const all = { ...(shared(SELECTION) ?? {}) };
+    const byHost = { ...(all.byHost && typeof all.byHost === "object" ? all.byHost : {}) };
+    const hk = this.host ?? PX.hostKey(this.target?.on ?? null);
+    if (entry && this.target) {
+      const payload = selectionPayload(entry, this.target);
+      byHost[hk] = payload;
+      if (this.space) all[this.space] = payload;
+    } else {
+      byHost[hk] = null;
+      if (this.space) delete all[this.space];
+    }
+    all.byHost = byHost;
+    setShared(SELECTION, all);
+  }
+
   select(entry) {
     this.selKey = entry ? entry.fk : null;
     this.diff = emptyDiff(Boolean(entry));
-    const all = { ...(shared(SELECTION) ?? {}) };
-    if (entry && this.target) {
-      all[this.space] = selectionPayload(entry, this.target);
-    } else if (this.space) {
-      delete all[this.space];
-    }
-    setShared(SELECTION, all);
+    this.syncSelection(entry);
   }
 
   pick(entry, cx) {
@@ -1053,7 +1129,7 @@ export class Panel {
   }
 
   expand() {
-    openWideDiff(this.space);
+    openWideDiff(this.space, this.target?.on ?? null);
   }
 
   itemClick(key, cx) {
@@ -1122,7 +1198,7 @@ export class Panel {
       const hit = this.fileBy.get(key.slice(2));
       if (hit) {
         const items = [];
-        if (this.target && this.space) {
+        if (this.target) {
           items.push({
             label: "Open wide diff pane",
             action: "open-diff",
@@ -1288,6 +1364,7 @@ export class Panel {
 
   wsRow(row, t) {
     const { ws, collapsed, fileCount } = row;
+    const isCurrent = Boolean(this.activeWsId) && this.activeWsId === ws.workspace_id;
     const roleLower = String(ws.role || "").toLowerCase();
     const showRoleBadge = Boolean(ws.role) && (roleLower !== "worker" || this.hasMixedRoles);
     const roleColor = roleLower === "reviewer" ? t.ansi5 : roleLower === "integration" ? t.ansi4 : t.ansi2;
@@ -1295,6 +1372,7 @@ export class Panel {
     const nonOvAlertCount = row.nonOvAlertCount ?? 0;
     const tip = [
       `${ws.name} (${ws.role || "worker"})`,
+      ...(isCurrent ? ["Active Herdr workspace"] : []),
       `client: ${ws.p4client}`,
       `root: ${ws.root_path}`,
       ...(ovCount > 0 ? [`overlaps: ${ovCount}`] : []),
@@ -1302,30 +1380,32 @@ export class Panel {
       ...(ws.error ? [`error: ${ws.error}`] : []),
     ].join("\n");
 
-    return h_flex().w_full().overflow_hidden().h(WS_ROW).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
+    return h_flex().w_full().overflow_hidden().h(WS_ROW).flex_none().pr(8).items_center().rounded(6).cursor_pointer()
       .bg(t.raised).hover((s) => s.bg(t.hover))
       .tooltip(tip)
-      .child(svg(PX.icon(collapsed ? "chevron-right" : "chevron-down")).size(12).flex_none().text_color(t.dim))
-      .child(div().flex_none().font_semibold().text_size(12).text_color(t.foreground).child(ws.name))
-      .when(showRoleBadge, (e) => e.child(
-        div().flex_none().px(5).py(0.5).rounded(4).bg(roleColor + "22").text_size(9.5).font_semibold().text_color(roleColor).child(ws.role)
-      ))
-      .when(Boolean(ws.active_cl), (e) => e.child(div().flex_none().px(5).py(0.5).rounded(4).bg(t.ansi4 + "20").text_size(9.5).text_color(t.ansi4).child(`CL #${ws.active_cl}`)))
-      .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(ws.p4client))
-      .when(Boolean(ws.error), (e) => e.child(div().flex_none().tooltip(ws.error).child(svg(PX.icon("alert")).size(11).text_color(t.ansi3))))
-      .when(ovCount > 0, (e) => e.child(
-        h_flex().flex_none().gap(2).items_center().text_size(10).font_semibold().text_color(t.ansi1)
-          .tooltip(`${ovCount} overlap alert${ovCount === 1 ? "" : "s"} in ${ws.p4client}`)
-          .child(svg(PX.icon("users")).size(11))
-          .child(String(ovCount))
-      ))
-      .when(nonOvAlertCount > 0, (e) => e.child(
-        h_flex().flex_none().gap(2).items_center().text_size(10).font_semibold().text_color(t.ansi3)
-          .tooltip(`${nonOvAlertCount} alert file${nonOvAlertCount === 1 ? "" : "s"} (lock/outdated/unresolved) in ${ws.name}`)
-          .child(svg(PX.icon("alert")).size(11))
-          .child(String(nonOvAlertCount))
-      ))
-      .child(div().flex_none().text_size(10.5).text_color(t.muted).child(`${fileCount}f`));
+      .child(div().w(3).h_full().flex_none().when(isCurrent, (e) => e.bg(t.ansi4)))
+      .child(h_flex().flex_1().min_w(0).pl(5).gap(6).items_center()
+        .child(svg(PX.icon(collapsed ? "chevron-right" : "chevron-down")).size(12).flex_none().text_color(t.dim))
+        .child(div().flex_none().font_semibold().text_size(12).text_color(t.foreground).child(ws.name))
+        .when(showRoleBadge, (e) => e.child(
+          div().flex_none().px(5).py(0.5).rounded(4).bg(roleColor + "22").text_size(9.5).font_semibold().text_color(roleColor).child(ws.role)
+        ))
+        .when(Boolean(ws.active_cl), (e) => e.child(div().flex_none().px(5).py(0.5).rounded(4).bg(t.ansi4 + "20").text_size(9.5).text_color(t.ansi4).child(`CL #${ws.active_cl}`)))
+        .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(ws.p4client))
+        .when(Boolean(ws.error), (e) => e.child(div().flex_none().tooltip(ws.error).child(svg(PX.icon("alert")).size(11).text_color(t.ansi3))))
+        .when(ovCount > 0, (e) => e.child(
+          h_flex().flex_none().gap(2).items_center().text_size(10).font_semibold().text_color(t.ansi1)
+            .tooltip(`${ovCount} overlap alert${ovCount === 1 ? "" : "s"} in ${ws.p4client}`)
+            .child(svg(PX.icon("users")).size(11))
+            .child(String(ovCount))
+        ))
+        .when(nonOvAlertCount > 0, (e) => e.child(
+          h_flex().flex_none().gap(2).items_center().text_size(10).font_semibold().text_color(t.ansi3)
+            .tooltip(`${nonOvAlertCount} alert file${nonOvAlertCount === 1 ? "" : "s"} (lock/outdated/unresolved) in ${ws.name}`)
+            .child(svg(PX.icon("alert")).size(11))
+            .child(String(nonOvAlertCount))
+        ))
+        .child(div().flex_none().text_size(10.5).text_color(t.muted).child(`${fileCount}f`)));
   }
 
   clRow(row, t) {
@@ -1613,9 +1693,23 @@ export class Panel {
 
   render(cx) {
     this.pullSharedPrefs();
-    const active = spaces().find((s) => s.active)?.id ?? null;
+    const activeSpace = spaces().find((s) => s.active) ?? null;
+    const nextTarget = PX.activeTarget(activeSpace, this.target);
+    const nextHost = PX.hostKey(nextTarget?.on ?? null);
+    const hostChanged = this.host === null || nextHost !== this.host;
+    if (!hostChanged) {
+      this.syncSpaceContext(activeSpace, nextTarget);
+    }
     const idle = !this.busy && Date.now() - this.lastPoll;
-    if (this.isShown() && (!this.visible || active !== this.space || (!this.loaded && idle > 2000) || (this.isActive() && idle > POLL_MS))) {
+    if (
+      this.isShown() &&
+      (
+        !this.visible ||
+        hostChanged ||
+        (!this.loaded && idle > 2000) ||
+        (this.isActive() && idle > POLL_MS)
+      )
+    ) {
       this.tick(cx, false);
     }
 
@@ -1670,11 +1764,13 @@ export class Panel {
 
     const wsPill = (ws) => {
       const on = this.wsFilter.has(ws.workspace_id);
+      const isCurrent = Boolean(this.activeWsId) && this.activeWsId === ws.workspace_id;
       const meta = counts.ws.get(ws.workspace_id) ?? { matched: 0, total: ws.opened_total ?? 0, hasOverlaps: false };
       const countNum = nonWsFilterActive ? meta.matched : meta.total;
       const dimmed = !on && countNum === 0;
-      const tip = `${ws.name} (${ws.p4client}) — ${meta.matched}/${meta.total} files${meta.hasOverlaps ? " · has overlaps" : ""}`;
+      const tip = `${ws.name} (${ws.p4client}) — ${meta.matched}/${meta.total} files${isCurrent ? " · active Herdr workspace" : ""}${meta.hasOverlaps ? " · has overlaps" : ""}`;
       return h_flex().id(`px-ws-pill-${ws.workspace_id}`).h(20).px(6).gap(4).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+        .border_1().border_color(isCurrent ? t.ansi4 + "88" : (on ? t.selected : t.raised))
         .when(on, (e) => e.bg(t.selected).font_semibold().text_color(t.foreground))
         .when(!on && !dimmed, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .when(dimmed, (e) => e.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.muted)))
@@ -1713,6 +1809,7 @@ export class Panel {
       .child(h_flex().h(40).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
         .child(svg(PX.icon("perforce")).size(14).flex_none().text_color(t.ansi4))
         .child(div().flex_none().font_semibold().text_size(12.5).child("P4 Sidecar"))
+        .when(Boolean(this.host), (e) => e.child(div().flex_none().px(5).py(1).rounded(4).bg(t.ansi4 + "20").text_size(10).font_semibold().text_color(t.ansi4).child(this.host)))
         .when(this.loaded, (e) => e.child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted)
           .child(`${workspaces.length} ws · ${totalFiles}f`)))
         .child(div().flex_1())

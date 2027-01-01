@@ -2,7 +2,7 @@
 // Strictly read-only: invokes only `px tree --json`, `px file-diff --json`, and `px review`. Never mutates Perforce state.
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { exec, panes, focused } from "herdr";
+import { exec, spaces, panes, focused } from "herdr";
 import {
   buildUnifiedRows,
   buildSplitRows,
@@ -38,27 +38,83 @@ export function explain(text) {
   return s.split(/\r?\n/).find(Boolean) || "px command failed";
 }
 
-// Resolve a working directory + optional remote machine for the active space.
-export function activeTarget(space) {
-  if (!space) return null;
+// Canonical machine/host key for scoping multi-workspace px state ("" = local machine).
+export const hostKey = (on) => (on ? String(on) : "");
+
+const isWindowsPath = (p) => /^[a-z]:([\\/]|$)|^[\\/]{2}[^\\/]/i.test(String(p || ""));
+
+// Cross-platform path containment check matching src/config.rs::path_is_under.
+export function pathUnder(path, root) {
+  if (!path || !root) return false;
+  if (isWindowsPath(root) || isWindowsPath(path)) {
+    const norm = (p) => String(p).replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+    const a = norm(path);
+    const b = norm(root);
+    return a === b || a.startsWith(b + "\\");
+  }
+  const a = String(path).replace(/\/+$/, "");
+  const b = String(root).replace(/\/+$/, "");
+  return b === "" ? a.startsWith("/") || a === "" : a === b || a.startsWith(b + "/");
+}
+
+function resolveSpaceMachine(space) {
+  const on = space?.machine ?? null;
   const f = focused();
-  const on = space.machine ?? null;
-  if (f?.space === space.id && f.cwd) {
-    const isBlock = f.pane === null && typeof f.terminal === "string";
-    const remote = isBlock ? (f.terminal.includes("/") ? f.terminal.split("/")[0] : null) : on;
-    return { cwd: f.cwd, on: remote };
+  if (space && f?.space === space.id && f.pane === null && typeof f.terminal === "string") {
+    return f.terminal.includes("/") ? f.terminal.split("/")[0] : null;
   }
+  return on;
+}
+
+// Ordered candidate working directories owned directly by `space` (focused pane -> space panes -> folder).
+export function spaceCwds(space) {
+  if (!space) return [];
+  const out = [];
+  const f = focused();
+  if (f?.space === space.id && f.cwd) out.push(f.cwd);
   const tabIds = new Set((space.tabs ?? []).map((t) => t.id));
-  for (const p of panes()) {
-    if (tabIds.has(p.tab) && p.cwd) return { cwd: p.cwd, on };
+  for (const p of panes() ?? []) {
+    if (tabIds.has(p.tab) && p.cwd) out.push(p.cwd);
   }
-  return space.folder ? { cwd: space.folder, on } : null;
+  if (space.folder) out.push(space.folder);
+  return [...new Set(out)];
+}
+
+// Resolve a working directory + optional remote machine for the active space.
+// Falls back to a same-host cwd (or cwd: null) because `px tree` / `px file-diff --workspace`
+// read the host's multi-workspace store and do not require the active space to be a P4 root.
+export function activeTarget(space, fallback = null) {
+  const on = space ? resolveSpaceMachine(space) : (fallback?.on ?? null);
+  const hk = hostKey(on);
+  const ownCwds = spaceCwds(space);
+  if (ownCwds.length > 0) return { cwd: ownCwds[0], on };
+  if (fallback?.cwd && hostKey(fallback.on) === hk) {
+    return { cwd: fallback.cwd, on };
+  }
+  const allSpaces = spaces() ?? [];
+  const allPanes = panes() ?? [];
+  for (const s of allSpaces) {
+    if (hostKey(s?.machine ?? null) !== hk) continue;
+    const tabIds = new Set((s.tabs ?? []).map((t) => t.id));
+    for (const p of allPanes) {
+      if (tabIds.has(p.tab) && p.cwd) return { cwd: p.cwd, on };
+    }
+    if (s.folder) return { cwd: s.folder, on };
+  }
+  return { cwd: null, on };
+}
+
+function execOpts(target) {
+  return {
+    ...(target?.cwd ? { cwd: target.cwd } : {}),
+    on: target?.on ?? null,
+  };
 }
 
 // Read-only multi-workspace -> pending CL -> file tree across all registered workspaces.
 export async function fetchTree(target, cached = false) {
   const args = ["tree", ...(cached ? ["--cached"] : []), "--json"];
-  const r = await exec("px", args, { cwd: target.cwd, on: target.on ?? null });
+  const r = await exec("px", args, execOpts(target));
   if (r.code !== 0) {
     throw new Error(explain(r.stderr || r.stdout));
   }
@@ -75,7 +131,7 @@ export async function fetchFileDiff(target, workspaceId, depot, limit = 1500, sh
     ...(shelved ? ["--shelved", String(shelved)] : []),
     "--json",
   ];
-  const r = await exec("px", args, { cwd: target.cwd, on: target.on ?? null });
+  const r = await exec("px", args, execOpts(target));
   if (r.code !== 0) {
     throw new Error(explain(r.stderr || r.stdout));
   }
@@ -91,7 +147,7 @@ export async function launchReview(target, workspaceId, cl, shelved = false) {
     ...(shelved ? ["--shelved"] : []),
     "--detach",
   ];
-  const r = await exec("px", args, { cwd: target.cwd, on: target.on ?? null });
+  const r = await exec("px", args, execOpts(target));
   if (r.code !== 0) {
     throw new Error(explain(r.stderr || r.stdout));
   }

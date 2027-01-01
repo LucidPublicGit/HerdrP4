@@ -93,8 +93,21 @@ export class DiffPane {
     });
   }
 
+  hostKey() {
+    const p = props();
+    if (p && p.on !== undefined) return PX.hostKey(p.on);
+    const sp = spaces().find((s) => s.id === p?.space);
+    return PX.hostKey(sp?.machine ?? null);
+  }
+
   target() {
-    return shared(SELECTION)?.[props()?.space] ?? null;
+    const all = shared(SELECTION);
+    if (!all) return null;
+    if (all.byHost && typeof all.byHost === "object") {
+      return all.byHost[this.hostKey()] ?? null;
+    }
+    const spaceId = props()?.space;
+    return (spaceId && all[spaceId]) || null;
   }
 
   isCvd() {
