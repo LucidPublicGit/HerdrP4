@@ -25,8 +25,12 @@ const EMPTY_DATA = Object.freeze({
   width: 300,
 });
 
-const selKey = (sel) =>
-  sel ? `${sel.on ?? ""}|${sel.workspaceId}|${sel.depot}|${sel.shelvedCl ?? ""}` : null;
+const selKey = (sel) => {
+  if (!sel) return null;
+  const b = sel.diffBasis;
+  const basisPart = b ? `${b.mode ?? ""}:${b.turnId ?? ""}:${b.sinceMs ?? ""}` : "";
+  return `${sel.on ?? ""}|${sel.workspaceId}|${sel.depot ?? ""}|${sel.rel ?? ""}|${sel.shelvedCl ?? ""}|${basisPart}`;
+};
 
 function readPref(key) {
   try {
@@ -57,7 +61,7 @@ function firstLine(text) {
 
 export class DiffPane {
   init(cx) {
-    this.key = null;
+    this.selKey = null;
     this.meta = null;
     this.rawLines = [];
     this.filePath = "";
@@ -71,6 +75,7 @@ export class DiffPane {
     this.refreshing = false;
     this.last = 0;
     this.hunkCursor = -1;
+    this.basisOverride = null;
 
     this.viewMode = readPref(MODE_KEY) === "split" ? "split" : "unified";
     const prefs = shared(PREFS);
@@ -87,7 +92,7 @@ export class DiffPane {
 
     cx.timer.every(1200, (cx) => {
       const interval = this.error ? ERROR_RETRY_MS : REFRESH_MS;
-      if (this.key && this.shown() && !this.refreshing && Date.now() - this.last >= interval) {
+      if (this.selKey && this.shown() && !this.refreshing && Date.now() - this.last >= interval) {
         this.load(cx);
       }
     });
@@ -198,6 +203,43 @@ export class DiffPane {
     cx.notify();
   }
 
+  hasRecentBasis(sel) {
+    const b = sel?.diffBasis;
+    return Boolean(b && (b.turnId != null || b.sinceMs != null));
+  }
+
+  effectiveBasisMode(sel) {
+    if (!this.hasRecentBasis(sel)) return "p4_have";
+    if (this.basisOverride === "p4_have" || this.basisOverride === "recent") {
+      return this.basisOverride;
+    }
+    return sel.diffBasis.mode === "p4_have" ? "p4_have" : "recent";
+  }
+
+  setBasisMode(mode, cx) {
+    this.handle.focus();
+    const sel = this.target();
+    if (!this.hasRecentBasis(sel)) return;
+    const next = mode === "p4_have" ? "p4_have" : "recent";
+    if (this.effectiveBasisMode(sel) === next) return;
+    this.basisOverride = next;
+    this.rawLines = [];
+    this.unified = null;
+    this.split = null;
+    this.note = null;
+    this.error = null;
+    this.hunkCursor = -1;
+    this.load(cx, true);
+    cx.notify();
+  }
+
+  toggleBasisMode(cx) {
+    const sel = this.target();
+    if (!this.hasRecentBasis(sel)) return;
+    const cur = this.effectiveBasisMode(sel);
+    this.setBasisMode(cur === "p4_have" ? "recent" : "p4_have", cx);
+  }
+
   refresh(cx) {
     this.handle.focus();
     this.load(cx, true);
@@ -224,6 +266,10 @@ export class DiffPane {
         cx.stop_propagation();
         this.setViewMode("split", cx);
         break;
+      case "d":
+        cx.stop_propagation();
+        this.toggleBasisMode(cx);
+        break;
       case "c":
         cx.stop_propagation();
         this.toggleCvd(cx);
@@ -247,6 +293,7 @@ export class DiffPane {
     this.added = 0;
     this.deleted = 0;
     this.hunkCursor = -1;
+    this.basisOverride = null;
     this.loading = false;
     this.refreshing = false;
   }
@@ -256,6 +303,18 @@ export class DiffPane {
     const key = selKey(sel);
     this.last = Date.now();
     if (!sel) return;
+
+    const useRecent = this.hasRecentBasis(sel) && this.effectiveBasisMode(sel) !== "p4_have";
+    let basisArg = null;
+    if (useRecent) {
+      basisArg = {
+        sinceTurn: sel.diffBasis.turnId ?? null,
+        sinceMs: sel.diffBasis.sinceMs ?? null,
+        relPath: sel.diffBasis.relPath || sel.rel || null,
+      };
+    } else if (!sel.depot && sel.rel) {
+      basisArg = { relPath: sel.rel };
+    }
 
     const token = (this.token ?? 0) + 1;
     this.token = token;
@@ -271,13 +330,22 @@ export class DiffPane {
       let added = 0;
       let deleted = 0;
       try {
-        const res = await PX.fetchFileDiff(
-          { cwd: sel.cwd, on: sel.on ?? null },
-          sel.workspaceId,
-          sel.depot,
-          LIMIT,
-          sel.shelvedCl ?? null,
-        );
+        const res = basisArg
+          ? await PX.fetchFileDiff(
+              { cwd: sel.cwd, on: sel.on ?? null },
+              sel.workspaceId,
+              sel.depot ?? null,
+              LIMIT,
+              sel.shelvedCl ?? null,
+              basisArg,
+            )
+          : await PX.fetchFileDiff(
+              { cwd: sel.cwd, on: sel.on ?? null },
+              sel.workspaceId,
+              sel.depot,
+              LIMIT,
+              sel.shelvedCl ?? null,
+            );
         meta = res;
         rawLines = Array.isArray(res.lines) ? res.lines : [];
         note = res.note ?? null;
@@ -286,7 +354,7 @@ export class DiffPane {
       } catch (e) {
         error = `Cannot load diff: ${PX.explain(e?.message ?? e)}`;
       }
-      if (this.token !== token || this.key !== key) return;
+      if (this.token !== token || this.selKey !== key) return;
 
       this.meta = meta;
       this.rawLines = rawLines;
@@ -309,7 +377,7 @@ export class DiffPane {
   renderHeader(sel, info, t, c) {
     const {
       action, cl, haveRev, headRev, outdated, hasLock, exclusive, ourLock, otherLock,
-      overlaps, unresolved, rel, added, deleted,
+      overlaps, unresolved, rel, added, deleted, isOpened,
     } = info;
     const { dir, name } = splitPath(rel);
     const wsName = sel?.workspaceName ?? this.meta?.workspace_name ?? "";
@@ -349,14 +417,21 @@ export class DiffPane {
               .text_color(action.includes("delete") ? t.muted : t.foreground)
               .child(name)
           ))
-        .child(h_flex().flex_none().gap(5).items_center().text_size(11).text_color(t.dim)
-          .child(div().flex_none().child(cl === "default" ? "default" : `CL #${cl}`))
-          .child(div().flex_none().child("·"))
-          .child(div().flex_none().child(`have #${haveRev ?? "–"} · head #${headRev ?? "–"}`))
-          .when(outdated, (el) => el.child(
-            div().flex_none().tooltip(`Out of date: have #${haveRev}, head #${headRev}`)
-              .child(svg(PX.icon("outdated")).size(12).text_color(t.ansi3))
-          )))
+        .when(!isOpened, (el) => el.child(
+          div().flex_none().px(6).py(1).rounded(4).bg(t.ansi3 + "22").text_size(10.5).font_semibold().text_color(t.ansi3)
+            .tooltip("Tracked via local edit hook (not opened in Perforce)")
+            .child("Unopened (local)")
+        ))
+        .when(isOpened, (el) => el.child(
+          h_flex().flex_none().gap(5).items_center().text_size(11).text_color(t.dim)
+            .child(div().flex_none().child(cl === "default" ? "default" : `CL #${cl}`))
+            .child(div().flex_none().child("·"))
+            .child(div().flex_none().child(`have #${haveRev ?? "–"} · head #${headRev ?? "–"}`))
+            .when(outdated, (o) => o.child(
+              div().flex_none().tooltip(`Out of date: have #${haveRev}, head #${headRev}`)
+                .child(svg(PX.icon("outdated")).size(12).text_color(t.ansi3))
+            ))
+        ))
         .when(Boolean(unresolved), (el) => el.child(
           div().flex_none().tooltip("Needs resolve").child(svg(PX.icon("alert")).size(12).text_color(t.ansi1))
         ))
@@ -382,11 +457,19 @@ export class DiffPane {
 
   renderToolbar(sel, info, active, t, c, cvd) {
     const isUnified = this.viewMode === "unified";
+    const hasBasis = this.hasRecentBasis(sel);
+    const recentBasisActive = hasBasis && this.effectiveBasisMode(sel) !== "p4_have";
+    const basisLabel = sel?.diffBasis?.label
+      || (sel?.diffBasis?.turnId != null ? `Turn #${sel.diffBasis.turnId}` : "Recent");
+    const altBasisLabel = info.isOpened ? "P4 Have" : "Full File";
+    const altBasisTip = info.isOpened
+      ? "Show full diff against P4 have revision (d)"
+      : "Show full file contents (d)";
     const clDescFull = String(sel?.clDesc ?? "").trim();
     const clDescSummary = firstLine(clDescFull);
     const leftText = !sel
-      ? "Shortcuts: [ / ] hunks · u / s view · c CVD · r refresh"
-      : clDescSummary || (info.cl === "default" ? "Default changelist" : `CL #${info.cl} (no description)`);
+      ? "Shortcuts: [ / ] hunks · u / s view · d basis · c CVD · r refresh"
+      : clDescSummary || (!info.isOpened ? "Unopened (local)" : info.cl === "default" ? "Default changelist" : `CL #${info.cl} (no description)`);
     const leftTip = sel ? (clDescFull || leftText) : leftText;
     const hunkCount = active.hunkCount;
     const hunkNum = hunkCount > 0 ? Math.max(1, this.hunkCursor + 1) : 0;
@@ -398,7 +481,7 @@ export class DiffPane {
         .when(!activeBtn, (e) => e.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .tooltip(tip)
         .on_click(onClick)
-        .child(svg(PX.icon(iconName)).size(11))
+        .when(Boolean(iconName), (e) => e.child(svg(PX.icon(iconName)).size(11)))
         .child(label);
 
     return h_flex().h(30).flex_none().px(12).gap(8).items_center().bg(t.raised).border_b(1).border_color(t.border)
@@ -407,6 +490,11 @@ export class DiffPane {
         .tooltip(leftTip)
         .on_click(() => this.handle.focus())
         .child(leftText))
+      .when(hasBasis, (e) => e.child(
+        h_flex().flex_none().h(22).p(1).gap(1).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
+          .child(segBtn("pxd-basis-recent", recentBasisActive, "clock", basisLabel, `Show ${basisLabel} delta diff (d)`, (_e, cx) => this.setBasisMode("recent", cx)))
+          .child(segBtn("pxd-basis-have", !recentBasisActive, null, altBasisLabel, altBasisTip, (_e, cx) => this.setBasisMode("p4_have", cx)))
+      ))
       .when(hunkCount > 0, (e) => e.child(
         h_flex().flex_none().h(22).px(4).gap(2).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
           .child(div().flex_none().px(4).text_size(10.5).text_color(t.muted).child(`Hunk ${hunkNum}/${hunkCount}`))
@@ -445,7 +533,7 @@ export class DiffPane {
       .child(div().text_size(13).font_semibold().text_color(t.muted)
         .child("Select any file in the P4 Sidecar panel to inspect its diff"))
       .child(div().text_size(11.5).text_color(t.dim)
-        .child("Supports Unified & Split views (u / s), hunk jumps ([ / ]), and colorblind-safe palette (c)"));
+        .child("Supports Unified & Split views (u / s), hunk jumps ([ / ]), diff basis (d), and colorblind-safe palette (c)"));
   }
 
   renderLoading(rel, t) {
@@ -458,7 +546,7 @@ export class DiffPane {
   renderStateCard(sel, info, t) {
     const {
       action, cl, fileType, isBinary, haveRev, headRev, outdated,
-      exclusive, ourLock, otherLock, overlaps, rel,
+      exclusive, ourLock, otherLock, overlaps, rel, isOpened,
     } = info;
     const { name } = splitPath(rel);
     const isError = Boolean(this.error);
@@ -482,7 +570,11 @@ export class DiffPane {
     const lockColor = otherLock ? t.ansi1 : (ourLock || exclusive) ? t.ansi3 : t.dim;
     const noteText = this.error
       || this.note
-      || (isBinary ? "Binary assets cannot be rendered as a line-by-line text diff." : "No content changes against the have revision.");
+      || (isBinary
+        ? "Binary assets cannot be rendered as a line-by-line text diff."
+        : !isOpened
+          ? "No content changes recorded for this unopened local file."
+          : "No content changes against the have revision.");
 
     const metaRow = (label, valueEl) =>
       h_flex().w_full().gap(10).items_center().text_size(11.5)
@@ -498,11 +590,11 @@ export class DiffPane {
         .child(div().w_full().h(1).flex_none().bg(t.border))
         .child(v_flex().w_full().gap(5)
           .child(metaRow("File", div().flex_1().min_w(0).truncate().font_semibold().text_color(t.foreground).tooltip(sel?.depot ?? rel).child(name || rel)))
-          .child(metaRow("Depot", div().flex_1().min_w(0).truncate().text_ellipsis_start().text_color(t.muted).tooltip(sel?.depot ?? "").child(this.meta?.depot_path ?? sel?.depot ?? "–")))
-          .child(metaRow("Type", div().flex_1().min_w(0).truncate().text_color(t.muted).child(`${fileType || "unknown"} · ${action} · ${cl === "default" ? "default CL" : `CL #${cl}`}`)))
+          .child(metaRow("Depot", div().flex_1().min_w(0).truncate().text_ellipsis_start().text_color(t.muted).tooltip(sel?.depot ?? rel).child(this.meta?.depot_path || sel?.depot || (!isOpened ? "Unopened (local)" : "–"))))
+          .child(metaRow("Type", div().flex_1().min_w(0).truncate().text_color(t.muted).child(`${fileType || (!isOpened ? "local" : "unknown")} · ${action} · ${!isOpened ? "Unopened (local)" : cl === "default" ? "default CL" : `CL #${cl}`}`)))
           .child(metaRow("Revisions", h_flex().flex_1().min_w(0).gap(6).items_center()
-            .child(div().text_color(t.muted).child(`have #${haveRev ?? "–"} · head #${headRev ?? "–"}`))
-            .when(outdated, (e) => e.child(
+            .child(div().text_color(t.muted).child(!isOpened ? "Unopened (local)" : `have #${haveRev ?? "–"} · head #${headRev ?? "–"}`))
+            .when(isOpened && outdated, (e) => e.child(
               h_flex().flex_none().gap(3).items_center().text_size(11).text_color(t.ansi3)
                 .child(svg(PX.icon("outdated")).size(12))
                 .child("Out of date")
@@ -523,8 +615,8 @@ export class DiffPane {
   render(cx) {
     const sel = this.target();
     const key = selKey(sel);
-    if (key !== this.key) {
-      this.key = key;
+    if (key !== this.selKey) {
+      this.selKey = key;
       this.resetSelection();
       if (sel) this.load(cx);
     }
@@ -536,13 +628,14 @@ export class DiffPane {
     const isSplit = this.viewMode === "split";
 
     const m = this.meta;
+    const isOpened = sel?.isOpened !== false;
     const action = String(m?.action ?? sel?.action ?? "edit");
     const cl = m?.change ?? sel?.cl ?? "default";
     const fileType = m?.file_type ?? sel?.fileType ?? "";
     const isBinary = Boolean(m?.is_binary || PX.isBinary(fileType));
     const haveRev = m?.have_rev ?? sel?.haveRev ?? null;
     const headRev = m?.head_rev ?? sel?.headRev ?? null;
-    const outdated = haveRev !== null && headRev !== null && haveRev < headRev;
+    const outdated = isOpened && haveRev !== null && headRev !== null && haveRev < headRev;
     const exclusive = Boolean(m?.exclusive ?? sel?.exclusive);
     const ourLock = Boolean(m?.our_lock ?? sel?.ourLock);
     const otherLock = Boolean(m?.other_lock ?? sel?.otherLock);
@@ -555,7 +648,7 @@ export class DiffPane {
 
     const info = {
       action, cl, fileType, isBinary, haveRev, headRev, outdated,
-      exclusive, ourLock, otherLock, hasLock, overlaps, unresolved, rel, added, deleted,
+      exclusive, ourLock, otherLock, hasLock, overlaps, unresolved, rel, added, deleted, isOpened,
     };
 
     const hasRows = active.rows.length > 0 && !isBinary;

@@ -1,5 +1,5 @@
 // Read-only `px` helpers and GPUI diff rendering shared by the perforce-sidecar panel and wide diff pane.
-// Strictly read-only: invokes only `px tree --json`, `px file-diff --json`, and `px review`. Never mutates Perforce state.
+// Strictly read-only toward Perforce: invokes only `px tree --json`, `px file-diff --json`, `px review`, `px recent --json`, and `px checkpoint --json`. Never mutates Perforce state.
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { exec, spaces, panes, focused } from "herdr";
@@ -122,13 +122,55 @@ export async function fetchTree(target, cached = false) {
 }
 
 // Read-only unified diff for a single file in any registered workspace.
-export async function fetchFileDiff(target, workspaceId, depot, limit = 1500, shelved = null) {
+export async function fetchFileDiff(target, workspaceId, depot, limit = 1500, shelved = null, basis = null) {
   const args = [
     "file-diff",
     "--workspace", workspaceId,
-    "--depot", depot,
+    ...(depot ? ["--depot", depot] : []),
+    ...(basis?.relPath ? ["--rel-path", String(basis.relPath)] : []),
     "--limit", String(limit),
     ...(shelved ? ["--shelved", String(shelved)] : []),
+    ...(basis?.sinceTurn != null
+      ? ["--since-turn", String(basis.sinceTurn)]
+      : basis?.sinceMs != null
+        ? ["--since-ms", String(basis.sinceMs)]
+        : []),
+    "--json",
+  ];
+  const r = await exec("px", args, execOpts(target));
+  if (r.code !== 0) {
+    throw new Error(explain(r.stderr || r.stdout));
+  }
+  return JSON.parse(r.stdout);
+}
+
+// Read-only recent/turn-scoped changes report across registered workspaces.
+export async function fetchRecent(target, opts = {}) {
+  const args = [
+    "recent",
+    ...(opts.terminal ? ["--terminal", String(opts.terminal)] : []),
+    ...(opts.workspace ? ["--workspace", String(opts.workspace)] : []),
+    ...(opts.window ? ["--window", String(opts.window)] : []),
+    ...(opts.turnId != null ? ["--turn-id", String(opts.turnId)] : []),
+    "--json",
+  ];
+  const r = await exec("px", args, execOpts(target));
+  if (r.code !== 0) {
+    throw new Error(explain(r.stderr || r.stdout));
+  }
+  return JSON.parse(r.stdout);
+}
+
+// Local SQLite turn-boundary checkpoint (read-only toward Perforce).
+export async function sendCheckpoint(target, opts = {}) {
+  const args = [
+    "checkpoint",
+    ...(opts.terminal ? ["--terminal", String(opts.terminal)] : []),
+    "--event", String(opts.event || "tick"),
+    "--turn", String(opts.turn ?? 0),
+    ...(opts.state ? ["--state", String(opts.state)] : []),
+    ...(opts.agent ? ["--agent", String(opts.agent)] : []),
+    ...(opts.cwd ? ["--cwd", String(opts.cwd)] : []),
     "--json",
   ];
   const r = await exec("px", args, execOpts(target));
