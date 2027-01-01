@@ -8,6 +8,7 @@
  *   - Runs `px check-locks <path> --json` before modifying a file:
  *       - Blocks writes on exclusive `+l` / server locks.
  *       - Warns on non-exclusive cross-workspace text overlaps.
+ *   - Records pre/post edit snapshots via `px record-edit` (fail-open, disabled via `PX_DISABLE_RECENT`).
  *   - Automatically runs `p4 edit -c <active_cl>` before editing tracked, unopened files.
  *   - Automatically runs `p4 add -c <active_cl>` after writing/editing untracked files.
  *   - Provides `/p4-auto [on|off|status]` to toggle behavior at runtime.
@@ -62,9 +63,15 @@ const IGNORED_EXTENSIONS = new Set([
 const IGNORED_BASENAMES = new Set([".p4config", ".p4ignore"]);
 
 const EXEC_TIMEOUT_MS = 8000;
+const RECORD_EDIT_TIMEOUT_MS = 3000;
 
 function p4Bin(): string {
 	return process.env.PX_P4_BIN || "p4";
+}
+
+function isRecentTrackingDisabled(): boolean {
+	const val = (process.env.PX_DISABLE_RECENT || "").trim().toLowerCase();
+	return val === "1" || val === "true" || val === "yes";
 }
 
 function hasP4ConfigUpward(startDir: string): boolean {
@@ -129,6 +136,31 @@ export default function (pi: ExtensionAPI) {
 	let enabled = true;
 	// Track files that need `p4 add` once write/edit succeeds
 	const pendingAdd = new Map<string, { targetPath: string; relPath: string; activeCl: number | null }>();
+	// Track all edits (including already-opened files) for post-edit `px record-edit`
+	const pendingRecordEdit = new Map<string, { targetPath: string; toolName: string; cwd: string }>();
+
+	async function recordEdit(
+		phase: "pre" | "post",
+		targetPath: string,
+		toolName: string,
+		cwd: string,
+		signal?: AbortSignal,
+	): Promise<void> {
+		if (isRecentTrackingDisabled()) return;
+		try {
+			await pi.exec(
+				"px",
+				["record-edit", "--phase", phase, "--path", targetPath, "--tool", toolName, "--agent", "pi", "--json"],
+				{
+					cwd,
+					signal,
+					timeout: RECORD_EDIT_TIMEOUT_MS,
+				},
+			);
+		} catch {
+			// Fail-open: a missing or older `px` binary must never block Pi edits
+		}
+	}
 
 	async function getWorkspaceStatus(cwd: string, signal?: AbortSignal): Promise<PxStatus | null> {
 		if (!hasP4ConfigUpward(cwd)) return null;
@@ -221,7 +253,17 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 
-		// 2. Check Perforce file state
+		// 2. Record pre-edit snapshot for recent-change tracking (fail-open; covers already-opened files too)
+		if (!isRecentTrackingDisabled()) {
+			await recordEdit("pre", targetPath, event.toolName, ctx.cwd);
+			pendingRecordEdit.set(event.toolCallId, {
+				targetPath,
+				toolName: event.toolName,
+				cwd: ctx.cwd,
+			});
+		}
+
+		// 3. Check Perforce file state
 		const stat = await fstatFile(targetPath, ctx.cwd);
 		if (stat.opened) return;
 
@@ -233,6 +275,7 @@ export default function (pi: ExtensionAPI) {
 				timeout: EXEC_TIMEOUT_MS,
 			});
 			if (editRes.code !== 0) {
+				pendingRecordEdit.delete(event.toolCallId);
 				const msg = (editRes.stderr || editRes.stdout || "p4 edit failed").trim();
 				return {
 					block: true,
@@ -248,6 +291,14 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_result", async (event, ctx) => {
+		const recorded = pendingRecordEdit.get(event.toolCallId);
+		if (recorded) {
+			pendingRecordEdit.delete(event.toolCallId);
+			if (enabled && !event.isError && !isRecentTrackingDisabled()) {
+				await recordEdit("post", recorded.targetPath, recorded.toolName, recorded.cwd, ctx.signal);
+			}
+		}
+
 		const queued = pendingAdd.get(event.toolCallId);
 		if (!queued) return;
 		pendingAdd.delete(event.toolCallId);

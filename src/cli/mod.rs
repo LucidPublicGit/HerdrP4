@@ -4,6 +4,7 @@ pub mod init_env;
 pub mod inspect;
 pub mod locks;
 pub mod policy;
+pub mod recent;
 pub mod watch_ui;
 
 use crate::config::{load_config, load_policy, resolve_db_path, AppConfig, PolicyConfig};
@@ -108,11 +109,21 @@ pub enum Commands {
 
     /// Render a self-contained HTML companion dashboard snapshot from current SQLite + Perforce state
     SnapshotHtml(watch_ui::SnapshotHtmlArgs),
+
+    /// Record an agent turn boundary checkpoint (`start`, `end`, `tick`) for recent-change tracking
+    Checkpoint(recent::CheckpointArgs),
+
+    /// Record a pre/post file edit hook event for recent-change tracking
+    RecordEdit(recent::RecordEditArgs),
+
+    /// Show recently changed files scoped to an agent turn or rolling time window
+    Recent(recent::RecentArgs),
 }
 
 pub struct AppContext {
     pub config: AppConfig,
     pub policy: PolicyConfig,
+    pub db_path: PathBuf,
     pub store: Store,
     pub runner: SystemP4Runner,
     pub json: bool,
@@ -170,6 +181,7 @@ pub fn run() -> Result<i32> {
     let ctx = AppContext {
         config,
         policy,
+        db_path,
         store,
         runner: SystemP4Runner::default(),
         json: cli.json,
@@ -197,5 +209,8 @@ pub fn run() -> Result<i32> {
         Commands::Watch(args) => watch_ui::cmd_watch(&ctx, args),
         Commands::Prompt(args) => watch_ui::cmd_prompt(&ctx, args),
         Commands::SnapshotHtml(args) => watch_ui::cmd_snapshot_html(&ctx, args),
+        Commands::Checkpoint(args) => recent::cmd_checkpoint(&ctx, args),
+        Commands::RecordEdit(args) => recent::cmd_record_edit(&ctx, args),
+        Commands::Recent(args) => recent::cmd_recent(&ctx, args),
     }
 }

@@ -2,8 +2,9 @@
 // Follows shared("perforce-sidecar.selection") across ALL registered workspaces. Strictly read-only.
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { spaces, panes, theme, settings, window, shared, setShared, props } from "herdr";
+import { spaces, panes, theme, settings, window, shared, setShared, props, openOverlay } from "herdr";
 import * as PX from "./px.js";
+import * as Recent from "./recent.js";
 
 const REFRESH_MS = 15000;
 const ERROR_RETRY_MS = 4000;
@@ -11,6 +12,8 @@ const LIMIT = 5000;
 const MODE_KEY = "px-sidecar-diff-mode";
 const CVD_KEY = "px-sidecar-cvd";
 const PREFS = "perforce-sidecar.prefs";
+const NAV_STATE = "perforce-sidecar.nav";
+const NAV_REQUEST = "perforce-sidecar.nav-request";
 const HUNK_ROW_H = 24;
 const CODE_ROW_H = 21;
 const { MOD, SELECTION } = PX;
@@ -25,8 +28,12 @@ const EMPTY_DATA = Object.freeze({
   width: 300,
 });
 
-const selKey = (sel) =>
-  sel ? `${sel.on ?? ""}|${sel.workspaceId}|${sel.depot}|${sel.shelvedCl ?? ""}` : null;
+const selKey = (sel) => {
+  if (!sel) return null;
+  const b = sel.diffBasis;
+  const basisPart = b ? `${b.mode ?? ""}:${b.turnId ?? ""}:${b.sinceMs ?? ""}` : "";
+  return `${sel.on ?? ""}|${sel.workspaceId}|${sel.depot ?? ""}|${sel.rel ?? ""}|${sel.shelvedCl ?? ""}|${basisPart}`;
+};
 
 function readPref(key) {
   try {
@@ -57,7 +64,7 @@ function firstLine(text) {
 
 export class DiffPane {
   init(cx) {
-    this.key = null;
+    this.selKey = null;
     this.meta = null;
     this.rawLines = [];
     this.filePath = "";
@@ -71,6 +78,8 @@ export class DiffPane {
     this.refreshing = false;
     this.last = 0;
     this.hunkCursor = -1;
+    this.basisOverride = null;
+    this.navNonce = 0;
 
     this.viewMode = readPref(MODE_KEY) === "split" ? "split" : "unified";
     const prefs = shared(PREFS);
@@ -87,7 +96,7 @@ export class DiffPane {
 
     cx.timer.every(1200, (cx) => {
       const interval = this.error ? ERROR_RETRY_MS : REFRESH_MS;
-      if (this.key && this.shown() && !this.refreshing && Date.now() - this.last >= interval) {
+      if (this.selKey && this.shown() && !this.refreshing && Date.now() - this.last >= interval) {
         this.load(cx);
       }
     });
@@ -198,13 +207,105 @@ export class DiffPane {
     cx.notify();
   }
 
+  hasRecentBasis(sel) {
+    const b = sel?.diffBasis;
+    return Boolean(b && (b.turnId != null || b.sinceMs != null));
+  }
+
+  effectiveBasisMode(sel) {
+    if (!this.hasRecentBasis(sel)) return "p4_have";
+    if (this.basisOverride === "p4_have" || this.basisOverride === "recent") {
+      return this.basisOverride;
+    }
+    return sel.diffBasis.mode === "p4_have" ? "p4_have" : "recent";
+  }
+
+  setBasisMode(mode, cx) {
+    this.handle.focus();
+    const sel = this.target();
+    if (!this.hasRecentBasis(sel)) return;
+    const next = mode === "p4_have" ? "p4_have" : "recent";
+    if (this.effectiveBasisMode(sel) === next) return;
+    this.basisOverride = next;
+    this.rawLines = [];
+    this.unified = null;
+    this.split = null;
+    this.note = null;
+    this.error = null;
+    this.hunkCursor = -1;
+    this.load(cx, true);
+    cx.notify();
+  }
+
+  toggleBasisMode(cx) {
+    const sel = this.target();
+    if (!this.hasRecentBasis(sel)) return;
+    const cur = this.effectiveBasisMode(sel);
+    this.setBasisMode(cur === "p4_have" ? "recent" : "p4_have", cx);
+  }
+
   refresh(cx) {
     this.handle.focus();
     this.load(cx, true);
   }
 
+  navState() {
+    const all = shared(NAV_STATE);
+    if (!all || typeof all !== "object") return null;
+    if (all.byHost && typeof all.byHost === "object") {
+      return all.byHost[this.hostKey()] ?? null;
+    }
+    return null;
+  }
+
+  requestNav(action, cx) {
+    this.handle.focus();
+    const hk = this.hostKey();
+    const now = Date.now();
+    this.navNonce = Math.max(now, (this.navNonce ?? 0) + 1);
+    setShared(NAV_REQUEST, {
+      hostKey: hk,
+      host: hk,
+      action,
+      nonce: this.navNonce,
+      at: now,
+    });
+    cx?.notify?.();
+  }
+
+  openShortcutsOverlay() {
+    if (typeof openOverlay !== "function") return;
+    const menu = [
+      { header: true, label: "Navigation" },
+      { label: "Previous / next hunk", shortcut: "[ / ] · p / n" },
+      { label: "Next / previous file", shortcut: "j / k" },
+      { header: true, label: "Diff & Review" },
+      { label: "Toggle diff basis (Delta / P4 Have)", shortcut: "d" },
+      { label: "Unified / Split view", shortcut: "u / s" },
+      { label: "Mark / unmark file reviewed", shortcut: "v" },
+      { header: true, label: "Display & Refresh" },
+      { label: "Toggle CVD palette", shortcut: "c" },
+      { label: "Refresh diff", shortcut: "r" },
+      { label: "Keyboard shortcuts", shortcut: "?" },
+    ];
+    const headerCount = menu.filter((m) => m.header).length;
+    const rowCount = menu.length - headerCount;
+    openOverlay({
+      mod: MOD,
+      kind: "popup",
+      width: 300,
+      height: headerCount * 24 + rowCount * 25 + 16,
+      props: { menu },
+    });
+  }
+
   key(e, cx) {
     if (e.modifiers?.control || e.modifiers?.alt || e.modifiers?.platform) return;
+    if (e.key === "?" || (e.key === "/" && e.modifiers?.shift)) {
+      cx.stop_propagation();
+      this.openShortcutsOverlay();
+      return;
+    }
     switch (e.key) {
       case "[":
       case "p":
@@ -216,6 +317,26 @@ export class DiffPane {
         cx.stop_propagation();
         this.jumpHunk(1, cx);
         break;
+      case "j": {
+        cx.stop_propagation();
+        const nav = this.navState();
+        if (!nav || nav.canNext !== false) this.requestNav("next", cx);
+        break;
+      }
+      case "k": {
+        cx.stop_propagation();
+        const nav = this.navState();
+        if (!nav || nav.canPrev !== false) this.requestNav("prev", cx);
+        break;
+      }
+      case "v": {
+        cx.stop_propagation();
+        const nav = this.navState();
+        if (nav && nav.mode && nav.mode !== "all") {
+          this.requestNav("toggle_reviewed", cx);
+        }
+        break;
+      }
       case "u":
         cx.stop_propagation();
         this.setViewMode("unified", cx);
@@ -223,6 +344,10 @@ export class DiffPane {
       case "s":
         cx.stop_propagation();
         this.setViewMode("split", cx);
+        break;
+      case "d":
+        cx.stop_propagation();
+        this.toggleBasisMode(cx);
         break;
       case "c":
         cx.stop_propagation();
@@ -247,6 +372,7 @@ export class DiffPane {
     this.added = 0;
     this.deleted = 0;
     this.hunkCursor = -1;
+    this.basisOverride = null;
     this.loading = false;
     this.refreshing = false;
   }
@@ -256,6 +382,18 @@ export class DiffPane {
     const key = selKey(sel);
     this.last = Date.now();
     if (!sel) return;
+
+    const useRecent = this.hasRecentBasis(sel) && this.effectiveBasisMode(sel) !== "p4_have";
+    let basisArg = null;
+    if (useRecent) {
+      basisArg = {
+        sinceTurn: sel.diffBasis.turnId ?? null,
+        sinceMs: sel.diffBasis.sinceMs ?? null,
+        relPath: sel.diffBasis.relPath || sel.rel || null,
+      };
+    } else if (!sel.depot && sel.rel) {
+      basisArg = { relPath: sel.rel };
+    }
 
     const token = (this.token ?? 0) + 1;
     this.token = token;
@@ -271,13 +409,22 @@ export class DiffPane {
       let added = 0;
       let deleted = 0;
       try {
-        const res = await PX.fetchFileDiff(
-          { cwd: sel.cwd, on: sel.on ?? null },
-          sel.workspaceId,
-          sel.depot,
-          LIMIT,
-          sel.shelvedCl ?? null,
-        );
+        const res = basisArg
+          ? await PX.fetchFileDiff(
+              { cwd: sel.cwd, on: sel.on ?? null },
+              sel.workspaceId,
+              sel.depot ?? null,
+              LIMIT,
+              sel.shelvedCl ?? null,
+              basisArg,
+            )
+          : await PX.fetchFileDiff(
+              { cwd: sel.cwd, on: sel.on ?? null },
+              sel.workspaceId,
+              sel.depot,
+              LIMIT,
+              sel.shelvedCl ?? null,
+            );
         meta = res;
         rawLines = Array.isArray(res.lines) ? res.lines : [];
         note = res.note ?? null;
@@ -286,7 +433,7 @@ export class DiffPane {
       } catch (e) {
         error = `Cannot load diff: ${PX.explain(e?.message ?? e)}`;
       }
-      if (this.token !== token || this.key !== key) return;
+      if (this.token !== token || this.selKey !== key) return;
 
       this.meta = meta;
       this.rawLines = rawLines;
@@ -309,7 +456,7 @@ export class DiffPane {
   renderHeader(sel, info, t, c) {
     const {
       action, cl, haveRev, headRev, outdated, hasLock, exclusive, ourLock, otherLock,
-      overlaps, unresolved, rel, added, deleted,
+      overlaps, unresolved, rel, added, deleted, isOpened,
     } = info;
     const { dir, name } = splitPath(rel);
     const wsName = sel?.workspaceName ?? this.meta?.workspace_name ?? "";
@@ -349,14 +496,27 @@ export class DiffPane {
               .text_color(action.includes("delete") ? t.muted : t.foreground)
               .child(name)
           ))
-        .child(h_flex().flex_none().gap(5).items_center().text_size(11).text_color(t.dim)
-          .child(div().flex_none().child(cl === "default" ? "default" : `CL #${cl}`))
-          .child(div().flex_none().child("·"))
-          .child(div().flex_none().child(`have #${haveRev ?? "–"} · head #${headRev ?? "–"}`))
-          .when(outdated, (el) => el.child(
-            div().flex_none().tooltip(`Out of date: have #${haveRev}, head #${headRev}`)
-              .child(svg(PX.icon("outdated")).size(12).text_color(t.ansi3))
-          )))
+        .when(!isOpened, (el) => el.child(
+          div().flex_none().px(6).py(1).rounded(4).bg(t.ansi3 + "22").text_size(10.5).font_semibold().text_color(t.ansi3)
+            .tooltip("Tracked via local edit hook (not opened in Perforce)")
+            .child("Unopened (local)")
+        ))
+        .when(isOpened, (el) => el.child(
+          h_flex().flex_none().gap(5).items_center().text_size(11).text_color(t.dim)
+            .child(div().flex_none().child(cl === "default" ? "default" : `CL #${cl}`))
+            .when(sel?.clKind === "review", (r) => r.child(
+              div().id("pxd-header-review-badge").flex_none().px(5).py(1).rounded(4)
+                .bg(t.ansi5 + "22").text_size(10).font_semibold().text_color(t.ansi5)
+                .tooltip("Review changelist")
+                .child("Review")
+            ))
+            .child(div().flex_none().child("·"))
+            .child(div().flex_none().child(`have #${haveRev ?? "–"} · head #${headRev ?? "–"}`))
+            .when(outdated, (o) => o.child(
+              div().flex_none().tooltip(`Out of date: have #${haveRev}, head #${headRev}`)
+                .child(svg(PX.icon("outdated")).size(12).text_color(t.ansi3))
+            ))
+        ))
         .when(Boolean(unresolved), (el) => el.child(
           div().flex_none().tooltip("Needs resolve").child(svg(PX.icon("alert")).size(12).text_color(t.ansi1))
         ))
@@ -382,15 +542,40 @@ export class DiffPane {
 
   renderToolbar(sel, info, active, t, c, cvd) {
     const isUnified = this.viewMode === "unified";
+    const hasBasis = this.hasRecentBasis(sel);
+    const recentBasisActive = hasBasis && this.effectiveBasisMode(sel) !== "p4_have";
+    const basisLabel = sel?.diffBasis?.label
+      || (sel?.diffBasis?.turnId != null ? `Turn #${sel.diffBasis.turnId}` : "Recent");
+    const altBasisLabel = info.isOpened ? "P4 Have" : "Full File";
+    const altBasisTip = info.isOpened
+      ? "Show full diff against P4 have revision (d)"
+      : "Show full file contents (d)";
     const clDescFull = String(sel?.clDesc ?? "").trim();
     const clDescSummary = firstLine(clDescFull);
     const leftText = !sel
-      ? "Shortcuts: [ / ] hunks · u / s view · c CVD · r refresh"
-      : clDescSummary || (info.cl === "default" ? "Default changelist" : `CL #${info.cl} (no description)`);
+      ? "Shortcuts: [ / ] hunks · j / k files · d basis · u / s view · v reviewed · ? help"
+      : clDescSummary || (!info.isOpened ? "Unopened (local)" : info.cl === "default" ? "Default changelist" : `CL #${info.cl} (no description)`);
     const leftTip = sel ? (clDescFull || leftText) : leftText;
     const hunkCount = active.hunkCount;
     const hunkNum = hunkCount > 0 ? Math.max(1, this.hunkCursor + 1) : 0;
     const spinning = this.loading || this.refreshing;
+    const nav = this.navState();
+    const showFileNav = Boolean(nav && nav.total > 1);
+    const showReviewedToggle = Boolean(nav && nav.mode && nav.mode !== "all");
+    const rawIdx = nav && nav.index != null && nav.index !== "" ? Number(nav.index) : -1;
+    const hasValidIndex = Boolean(nav && Number.isFinite(rawIdx) && rawIdx >= 0 && rawIdx < nav.total);
+    const fileNavLabel = showFileNav
+      ? (hasValidIndex ? `File ${rawIdx + 1}/${nav.total}` : `${nav.total} files`)
+      : "";
+    const canPrev = showFileNav
+      ? (nav.canPrev !== undefined ? Boolean(nav.canPrev) : (!hasValidIndex || rawIdx > 0))
+      : false;
+    const canNext = showFileNav
+      ? (nav.canNext !== undefined ? Boolean(nav.canNext) : (!hasValidIndex || rawIdx < nav.total - 1))
+      : false;
+    const reviewedLabel = showReviewedToggle && nav.reviewedCount != null && nav.total > 0
+      ? (nav.reviewed ? `Reviewed ${nav.reviewedCount}/${nav.total}` : `Mark reviewed (${nav.reviewedCount}/${nav.total})`)
+      : "Reviewed";
 
     const segBtn = (id, activeBtn, iconName, label, tip, onClick) =>
       h_flex().id(id).h(20).px(6).gap(4).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5)
@@ -398,7 +583,7 @@ export class DiffPane {
         .when(!activeBtn, (e) => e.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .tooltip(tip)
         .on_click(onClick)
-        .child(svg(PX.icon(iconName)).size(11))
+        .when(Boolean(iconName), (e) => e.child(svg(PX.icon(iconName)).size(11)))
         .child(label);
 
     return h_flex().h(30).flex_none().px(12).gap(8).items_center().bg(t.raised).border_b(1).border_color(t.border)
@@ -407,6 +592,41 @@ export class DiffPane {
         .tooltip(leftTip)
         .on_click(() => this.handle.focus())
         .child(leftText))
+      .when(hasBasis, (e) => e.child(
+        h_flex().flex_none().h(22).p(1).gap(1).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
+          .child(segBtn("pxd-basis-recent", recentBasisActive, "clock", basisLabel, `Show ${basisLabel} delta diff (d)`, (_e, cx) => this.setBasisMode("recent", cx)))
+          .child(segBtn("pxd-basis-have", !recentBasisActive, null, altBasisLabel, altBasisTip, (_e, cx) => this.setBasisMode("p4_have", cx)))
+      ))
+      .when(showFileNav, (e) => e.child(
+        h_flex().id("pxd-file-nav").flex_none().h(22).px(4).gap(2).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
+          .child(div().flex_none().px(4).text_size(10.5).text_color(t.muted).child(fileNavLabel))
+          .child(div().id("pxd-prev-file").size(18).flex_none().flex().items_center().justify_center().rounded(4)
+            .text_color(t.dim)
+            .when(canPrev, (el) => el.cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => this.requestNav("prev", cx)))
+            .when(!canPrev, (el) => el.opacity(0.4))
+            .tooltip(canPrev ? "Previous file (k)" : "At first file")
+            .child(svg(PX.icon("chevron-left")).size(11)))
+          .child(div().id("pxd-next-file").size(18).flex_none().flex().items_center().justify_center().rounded(4)
+            .text_color(t.dim)
+            .when(canNext, (el) => el.cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => this.requestNav("next", cx)))
+            .when(!canNext, (el) => el.opacity(0.4))
+            .tooltip(canNext ? "Next file (j)" : "At last file")
+            .child(svg(PX.icon("chevron-right")).size(11)))
+      ))
+      .when(showReviewedToggle, (e) => e.child(
+        h_flex().id("pxd-reviewed-toggle").flex_none().h(22).px(6).gap(4).items_center().rounded(5).border_1().cursor_pointer().text_size(10.5)
+          .border_color(nav.reviewed ? t.ansi2 : t.border)
+          .when(Boolean(nav.reviewed), (el) => el.bg(t.ansi2 + "22").text_color(t.ansi2).font_semibold())
+          .when(!nav.reviewed, (el) => el.bg(t.background).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+          .tooltip("Mark/unmark file as reviewed (v)")
+          .on_click((_e, cx) => this.requestNav("toggle_reviewed", cx))
+          .child(svg(PX.icon("check")).size(11))
+          .child(reviewedLabel)
+      ))
       .when(hunkCount > 0, (e) => e.child(
         h_flex().flex_none().h(22).px(4).gap(2).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
           .child(div().flex_none().px(4).text_size(10.5).text_color(t.muted).child(`Hunk ${hunkNum}/${hunkCount}`))
@@ -436,7 +656,74 @@ export class DiffPane {
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip("Refresh diff (r)")
         .on_click((_e, cx) => this.refresh(cx))
-        .child(spinning ? svg(PX.icon("spinner")).size(12).spin(900) : svg(PX.icon("refresh")).size(12)));
+        .child(spinning ? svg(PX.icon("spinner")).size(12).spin(900) : svg(PX.icon("refresh")).size(12)))
+      .child(div().id("pxd-help").size(22).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer().text_color(t.dim)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("Keyboard shortcuts (?)")
+        .on_click(() => this.openShortcutsOverlay())
+        .child(svg(PX.icon("help")).size(12)));
+  }
+
+  renderProvenanceBar(sel, info, t) {
+    const hasBasis = this.hasRecentBasis(sel);
+    const recentBasisActive = hasBasis && this.effectiveBasisMode(sel) !== "p4_have";
+    const provMeta = this.meta
+      ? (this.meta.have_rev == null && info.haveRev != null ? { ...this.meta, have_rev: info.haveRev } : this.meta)
+      : (info.haveRev != null ? { have_rev: info.haveRev } : null);
+    const effectiveSelBasis = sel?.diffBasis
+      ? { ...sel.diffBasis, ...(sel.basisMeta && typeof sel.basisMeta === "object" ? sel.basisMeta : {}) }
+      : null;
+    const prov = Recent.formatBasisProvenance({
+      meta: provMeta,
+      selBasis: effectiveSelBasis,
+      isOpened: info.isOpened,
+      showingRecent: recentBasisActive,
+    });
+    const turnStatus = String(effectiveSelBasis?.turnStatus || "").toLowerCase();
+    const turnPosition = effectiveSelBasis?.turnPosition || null;
+    const showHistorical = Boolean(recentBasisActive && prov.isHistorical);
+    const showLiveWorking = Boolean(recentBasisActive && !prov.isHistorical && turnStatus === "working");
+    const showLiveBlocked = Boolean(recentBasisActive && !prov.isHistorical && turnStatus === "blocked");
+    const historicalText = turnPosition
+      ? `Historical (${turnPosition}) · frozen at turn end`
+      : "Historical · frozen at turn end";
+
+    return h_flex().id("pxd-provenance-bar").h(24).flex_none().px(12).gap(8).items_center()
+      .bg(t.background).border_b(1).border_color(t.border)
+      .child(div().id("pxd-comparison").flex_1().min_w(0).truncate().text_size(10.5)
+        .text_color(prov.isFallback ? t.ansi3 : t.muted)
+        .tooltip(prov.detail)
+        .on_click(() => this.handle.focus())
+        .child(prov.comparisonText))
+      .when(showHistorical, (e) => e.child(
+        h_flex().id("pxd-historical-badge").flex_none().h(18).px(6).gap(4).items_center().rounded(4)
+          .bg(t.ansi5 + "22").text_size(10).font_semibold().text_color(t.ansi5)
+          .tooltip("Historical turn snapshot — frozen at turn end")
+          .child(svg(PX.icon("clock")).size(10))
+          .child(historicalText)
+      ))
+      .when(showLiveWorking, (e) => e.child(
+        h_flex().id("pxd-live-badge").flex_none().h(18).px(6).gap(4).items_center().rounded(4)
+          .bg(t.ansi4 + "22").text_size(10).font_semibold().text_color(t.ansi4)
+          .tooltip("Live agent turn in progress")
+          .child(svg(PX.icon("spinner")).size(10).spin(900))
+          .child("Live · working")
+      ))
+      .when(showLiveBlocked, (e) => e.child(
+        h_flex().id("pxd-live-badge").flex_none().h(18).px(6).gap(4).items_center().rounded(4)
+          .bg(t.ansi3 + "22").text_size(10).font_semibold().text_color(t.ansi3)
+          .tooltip("Agent turn blocked awaiting approval")
+          .child(svg(PX.icon("lock")).size(10))
+          .child("Blocked · awaiting approval")
+      ))
+      .child(h_flex().id("pxd-provenance").flex_none().h(18).px(6).gap(4).items_center().rounded(4)
+        .text_size(10)
+        .when(prov.isFallback, (el) => el.bg(t.ansi3 + "22").text_color(t.ansi3).font_semibold())
+        .when(!prov.isFallback && prov.tone === "ok", (el) => el.bg(t.ansi2 + "22").text_color(t.ansi2).font_semibold())
+        .when(!prov.isFallback && prov.tone !== "ok", (el) => el.bg(t.raised).border_1().border_color(t.border).text_color(t.muted))
+        .tooltip(prov.detail)
+        .when(prov.isFallback, (el) => el.child(svg(PX.icon("alert")).size(10.5).flex_none()))
+        .child(prov.shortLabel));
   }
 
   renderEmptyPrompt(t) {
@@ -445,7 +732,7 @@ export class DiffPane {
       .child(div().text_size(13).font_semibold().text_color(t.muted)
         .child("Select any file in the P4 Sidecar panel to inspect its diff"))
       .child(div().text_size(11.5).text_color(t.dim)
-        .child("Supports Unified & Split views (u / s), hunk jumps ([ / ]), and colorblind-safe palette (c)"));
+        .child("Supports Unified & Split (u / s), hunks ([ / ]), files (j / k), basis (d), reviewed (v), CVD (c), and help (?)"));
   }
 
   renderLoading(rel, t) {
@@ -458,15 +745,22 @@ export class DiffPane {
   renderStateCard(sel, info, t) {
     const {
       action, cl, fileType, isBinary, haveRev, headRev, outdated,
-      exclusive, ourLock, otherLock, overlaps, rel,
+      exclusive, ourLock, otherLock, overlaps, rel, isOpened,
     } = info;
     const { name } = splitPath(rel);
     const isError = Boolean(this.error);
+    const hasBasis = this.hasRecentBasis(sel);
+    const recentBasisActive = hasBasis && this.effectiveBasisMode(sel) !== "p4_have";
+    const basisLabel = sel?.diffBasis?.label
+      || (sel?.diffBasis?.turnId != null ? `Turn #${sel.diffBasis.turnId}` : "Recent");
+    const isRecentEmpty = !isError && !isBinary && hasBasis && recentBasisActive;
     const title = isError
       ? "Unable to Load Diff"
       : isBinary
         ? "Binary File — No Textual Diff"
-        : "No Content Changes to Display";
+        : isRecentEmpty
+          ? `No Content Changes in ${basisLabel}`
+          : "No Content Changes to Display";
     const iconName = isError ? "alert" : isBinary && (exclusive || ourLock || otherLock) ? "lock" : "perforce";
     const iconColor = isError ? t.ansi1 : isBinary ? t.ansi4 : t.muted;
 
@@ -482,7 +776,18 @@ export class DiffPane {
     const lockColor = otherLock ? t.ansi1 : (ourLock || exclusive) ? t.ansi3 : t.dim;
     const noteText = this.error
       || this.note
-      || (isBinary ? "Binary assets cannot be rendered as a line-by-line text diff." : "No content changes against the have revision.");
+      || (isBinary
+        ? "Binary assets cannot be rendered as a line-by-line text diff."
+        : isRecentEmpty
+          ? `No content changes recorded for this file in ${basisLabel}.`
+          : !isOpened
+            ? "No content changes recorded for this unopened local file."
+            : "No content changes against the have revision.");
+    const switchBasisLabel = recentBasisActive
+      ? (isOpened ? "Compare against P4 Have (d)" : "Show Full File (d)")
+      : `Switch to ${basisLabel} delta (d)`;
+    const showSwitchBasis = !isError && !isBinary && hasBasis;
+    const showActionRow = isError || showSwitchBasis;
 
     const metaRow = (label, valueEl) =>
       h_flex().w_full().gap(10).items_center().text_size(11.5)
@@ -498,11 +803,11 @@ export class DiffPane {
         .child(div().w_full().h(1).flex_none().bg(t.border))
         .child(v_flex().w_full().gap(5)
           .child(metaRow("File", div().flex_1().min_w(0).truncate().font_semibold().text_color(t.foreground).tooltip(sel?.depot ?? rel).child(name || rel)))
-          .child(metaRow("Depot", div().flex_1().min_w(0).truncate().text_ellipsis_start().text_color(t.muted).tooltip(sel?.depot ?? "").child(this.meta?.depot_path ?? sel?.depot ?? "–")))
-          .child(metaRow("Type", div().flex_1().min_w(0).truncate().text_color(t.muted).child(`${fileType || "unknown"} · ${action} · ${cl === "default" ? "default CL" : `CL #${cl}`}`)))
+          .child(metaRow("Depot", div().flex_1().min_w(0).truncate().text_ellipsis_start().text_color(t.muted).tooltip(sel?.depot ?? rel).child(this.meta?.depot_path || sel?.depot || (!isOpened ? "Unopened (local)" : "–"))))
+          .child(metaRow("Type", div().flex_1().min_w(0).truncate().text_color(t.muted).child(`${fileType || (!isOpened ? "local" : "unknown")} · ${action} · ${!isOpened ? "Unopened (local)" : cl === "default" ? "default CL" : `CL #${cl}`}`)))
           .child(metaRow("Revisions", h_flex().flex_1().min_w(0).gap(6).items_center()
-            .child(div().text_color(t.muted).child(`have #${haveRev ?? "–"} · head #${headRev ?? "–"}`))
-            .when(outdated, (e) => e.child(
+            .child(div().text_color(t.muted).child(!isOpened ? "Unopened (local)" : `have #${haveRev ?? "–"} · head #${headRev ?? "–"}`))
+            .when(isOpened && outdated, (e) => e.child(
               h_flex().flex_none().gap(3).items_center().text_size(11).text_color(t.ansi3)
                 .child(svg(PX.icon("outdated")).size(12))
                 .child("Out of date")
@@ -517,14 +822,39 @@ export class DiffPane {
           )))
         .child(div().w_full().h(1).flex_none().bg(t.border))
         .child(div().w_full().text_size(11.5).text_color(isError ? t.ansi1 : t.muted).child(noteText))
+        .when(showActionRow, (e) => e.child(
+          h_flex().w_full().pt(2).gap(8).items_center()
+            .when(isError, (el) => el.child(
+              h_flex().id("pxd-state-retry").h(26).px(10).gap(5).items_center().rounded(5)
+                .border_1().border_color(t.ansi1 + "66").bg(t.ansi1 + "1a").cursor_pointer()
+                .text_size(11.5).font_semibold().text_color(t.ansi1)
+                .hover((s) => s.bg(t.ansi1 + "30"))
+                .tooltip("Retry loading diff (r)")
+                .on_click((_e, cx) => this.refresh(cx))
+                .child(svg(PX.icon("refresh")).size(12))
+                .child("Retry")
+            ))
+            .when(showSwitchBasis, (el) => el.child(
+              h_flex().id("pxd-state-switch-basis").h(26).px(10).gap(5).items_center().rounded(5)
+                .border_1().border_color(t.border).bg(t.background).cursor_pointer()
+                .text_size(11.5).font_semibold().text_color(t.foreground)
+                .hover((s) => s.bg(t.hover))
+                .tooltip(recentBasisActive
+                  ? (isOpened ? "Compare against P4 have revision (d)" : "Show full local file (d)")
+                  : `Switch to ${basisLabel} delta diff (d)`)
+                .on_click((_e, cx) => this.setBasisMode(recentBasisActive ? "p4_have" : "recent", cx))
+                .when(!recentBasisActive, (b) => b.child(svg(PX.icon("clock")).size(11)))
+                .child(switchBasisLabel)
+            ))
+        ))
     );
   }
 
   render(cx) {
     const sel = this.target();
     const key = selKey(sel);
-    if (key !== this.key) {
-      this.key = key;
+    if (key !== this.selKey) {
+      this.selKey = key;
       this.resetSelection();
       if (sel) this.load(cx);
     }
@@ -536,13 +866,14 @@ export class DiffPane {
     const isSplit = this.viewMode === "split";
 
     const m = this.meta;
+    const isOpened = sel?.isOpened !== false;
     const action = String(m?.action ?? sel?.action ?? "edit");
     const cl = m?.change ?? sel?.cl ?? "default";
     const fileType = m?.file_type ?? sel?.fileType ?? "";
     const isBinary = Boolean(m?.is_binary || PX.isBinary(fileType));
     const haveRev = m?.have_rev ?? sel?.haveRev ?? null;
     const headRev = m?.head_rev ?? sel?.headRev ?? null;
-    const outdated = haveRev !== null && headRev !== null && haveRev < headRev;
+    const outdated = isOpened && haveRev !== null && headRev !== null && haveRev < headRev;
     const exclusive = Boolean(m?.exclusive ?? sel?.exclusive);
     const ourLock = Boolean(m?.our_lock ?? sel?.ourLock);
     const otherLock = Boolean(m?.other_lock ?? sel?.otherLock);
@@ -555,11 +886,12 @@ export class DiffPane {
 
     const info = {
       action, cl, fileType, isBinary, haveRev, headRev, outdated,
-      exclusive, ourLock, otherLock, hasLock, overlaps, unresolved, rel, added, deleted,
+      exclusive, ourLock, otherLock, hasLock, overlaps, unresolved, rel, added, deleted, isOpened,
     };
 
     const hasRows = active.rows.length > 0 && !isBinary;
     const showCard = Boolean(sel) && !this.loading && !hasRows;
+    const showProvenanceBar = Boolean(sel) && (this.hasRecentBasis(sel) || Boolean(this.meta?.basis_label));
 
     return v_flex().id("perforce-sidecar-diff").size_full().min_h(0)
       .bg(t.background).text_color(t.foreground).text_size(12.5)
@@ -567,6 +899,7 @@ export class DiffPane {
       .on_key_down((e, cx) => this.key(e, cx))
       .child(this.renderHeader(sel, info, t, c))
       .child(this.renderToolbar(sel, info, active, t, c, cvd))
+      .when(showProvenanceBar, (e) => e.child(this.renderProvenanceBar(sel, info, t)))
       .child(div().flex_1().min_h(0).relative()
         .when(!sel, (e) => e.child(this.renderEmptyPrompt(t)))
         .when(Boolean(sel) && this.loading && !hasRows, (e) => e.child(this.renderLoading(rel, t)))

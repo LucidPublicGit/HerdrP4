@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 # Spins up a real local Helix Core (p4d 2026.2) demo environment with 4 workspaces,
 # seed game code + binary (+l) map asset, pending CLs, cross-workspace overlaps,
-# exclusive locks, shelved handoff, generated build artifacts, and px SQLite state.
+# exclusive locks, shelved handoff, tracked multi-turn agent checkpoints/edits,
+# generated build artifacts, and px SQLite state.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 P4_BIN="${PX_P4_BIN:-$REPO_ROOT/.tools/perforce/p4}"
 P4D_BIN="${PX_P4D_BIN:-$REPO_ROOT/.tools/perforce/p4d}"
-PX_BIN="${PX_BIN:-$REPO_ROOT/target/debug/px}"
+if [[ -n "${PX_BIN:-}" ]]; then
+  PX_BIN="$PX_BIN"
+elif [[ -x "$REPO_ROOT/target/release/px" ]]; then
+  PX_BIN="$REPO_ROOT/target/release/px"
+else
+  PX_BIN="$REPO_ROOT/target/debug/px"
+fi
 RUNTIME="$REPO_ROOT/.demo-runtime"
 PORT="${PX_DEMO_PORT:-127.0.0.1:16667}"
 DB_PATH="$RUNTIME/px-state.db"
@@ -188,12 +195,23 @@ CL_LIGHTING="$(
 
 echo "   Claimed CLs: combat=#$CL_COMBAT, weapons=#$CL_WEAPONS, lighting=#$CL_LIGHTING"
 
-# 1) agent-combat edits PlayerCharacter.h, adds DashAbility.cpp, AND touches shared Weapon.cpp
+echo "==> Recording tracked multi-turn agent edits (px checkpoint + px record-edit)"
+
+# 1) agent-combat: Turn 1 (initial dash scaffold) + Turn 2 (cooldown/stamina polish + unopened DashTuning.h)
+#    Inside the same long-lived CL ($CL_COMBAT) to showcase isolated per-turn diffs vs full P4 Have diffs.
+TURN_COMBAT_1="$(
+  cd "$RUNTIME/workspaces/agent-combat"
+  "$PX_BIN" --db "$DB_PATH" checkpoint --event start --turn 1 --terminal t1 --agent claude-code --json \
+    | python3 -c 'import sys,json; print(json.load(sys.stdin)["turn"]["id"])'
+)"
 (
   cd "$RUNTIME/workspaces/agent-combat"
   "$P4_BIN" -p "$PORT" -u alex -c dev_game_agent_combat edit -c "$CL_COMBAT" \
     Game/Source/Player/PlayerCharacter.h \
-    Game/Source/Weapons/Weapon.cpp >/dev/null
+    Game/Source/Weapons/Weapon.cpp \
+    Game/Source/Player/PlayerCharacter.cpp >/dev/null
+
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase pre --path Game/Source/Player/PlayerCharacter.h --terminal t1 --agent claude-code --tool Edit >/dev/null
   cat > Game/Source/Player/PlayerCharacter.h <<'EOF'
 #pragma once
 class APlayerCharacter {
@@ -207,58 +225,136 @@ public:
     float SprintSpeed = 950.f;
     float MaxHealth = 100.f;
     float DashStrength = 1400.f;
-    float DashCooldown = 1.25f;
+    float DashCooldown = 1.50f;
     float Health = 100.f;
     float LastDashTime = -10.f;
 };
 EOF
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase post --path Game/Source/Player/PlayerCharacter.h --terminal t1 --agent claude-code --tool Edit >/dev/null
+
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase pre --path Game/Source/Player/Abilities/DashAbility.cpp --terminal t1 --agent claude-code --tool Write >/dev/null
   cat > Game/Source/Player/Abilities/DashAbility.cpp <<'EOF'
 #include "../PlayerCharacter.h"
+void APlayerCharacter::Dash() {
+    // Initial dash impulse
+    LastDashTime = 0.f;
+}
+EOF
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase post --path Game/Source/Player/Abilities/DashAbility.cpp --terminal t1 --agent claude-code --tool Write >/dev/null
+  "$P4_BIN" -p "$PORT" -u alex -c dev_game_agent_combat add -c "$CL_COMBAT" \
+    Game/Source/Player/Abilities/DashAbility.cpp >/dev/null
+
+  "$PX_BIN" --db "$DB_PATH" checkpoint --event end --turn 1 --terminal t1 --agent claude-code --state done >/dev/null
+)
+
+TURN_COMBAT_2="$(
+  cd "$RUNTIME/workspaces/agent-combat"
+  "$PX_BIN" --db "$DB_PATH" checkpoint --event start --turn 2 --terminal t1 --agent claude-code --json \
+    | python3 -c 'import sys,json; print(json.load(sys.stdin)["turn"]["id"])'
+)"
+(
+  cd "$RUNTIME/workspaces/agent-combat"
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase pre --path Game/Source/Player/PlayerCharacter.h --terminal t1 --agent claude-code --tool Edit >/dev/null
+  cat > Game/Source/Player/PlayerCharacter.h <<'EOF'
+#pragma once
+class APlayerCharacter {
+public:
+    virtual void SetupPlayerInputComponent();
+    void StartSprint();
+    void StopSprint();
+    void Dash();
+    bool CanDash(float CurrentTime) const;
+
+    float WalkSpeed = 600.f;
+    float SprintSpeed = 950.f;
+    float MaxHealth = 100.f;
+    float DashStrength = 1400.f;
+    float DashCooldown = 1.25f;
+    float DashStaminaCost = 25.f;
+    float Health = 100.f;
+    float LastDashTime = -10.f;
+};
+EOF
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase post --path Game/Source/Player/PlayerCharacter.h --terminal t1 --agent claude-code --tool Edit >/dev/null
+
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase pre --path Game/Source/Player/Abilities/DashAbility.cpp --terminal t1 --agent claude-code --tool Edit >/dev/null
+  cat > Game/Source/Player/Abilities/DashAbility.cpp <<'EOF'
+#include "../PlayerCharacter.h"
+
+bool APlayerCharacter::CanDash(float CurrentTime) const {
+    return (CurrentTime - LastDashTime) >= DashCooldown;
+}
+
 void APlayerCharacter::Dash() {
     // Impulse burst with cooldown guard
     LastDashTime = 0.f;
 }
 EOF
-  "$P4_BIN" -p "$PORT" -u alex -c dev_game_agent_combat add -c "$CL_COMBAT" \
-    Game/Source/Player/Abilities/DashAbility.cpp >/dev/null
-  # Also create an unchanged opened file to showcase revert-unchanged
-  "$P4_BIN" -p "$PORT" -u alex -c dev_game_agent_combat edit -c "$CL_COMBAT" \
-    Game/Source/Player/PlayerCharacter.cpp >/dev/null
-  # Create untracked source + generated build artifacts for reconcile-preview demo
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase post --path Game/Source/Player/Abilities/DashAbility.cpp --terminal t1 --agent claude-code --tool Edit >/dev/null
+
+  # Create untracked source (tracked via record-edit even before p4 add!) + generated build artifacts for reconcile-preview demo
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase pre --path Game/Source/Player/DashTuning.h --terminal t1 --agent claude-code --tool Write >/dev/null
   cat > Game/Source/Player/DashTuning.h <<'EOF'
 #pragma once
 constexpr float kDashStaminaCost = 25.f;
+constexpr float kDashCooldownSeconds = 1.25f;
 EOF
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase post --path Game/Source/Player/DashTuning.h --terminal t1 --agent claude-code --tool Write >/dev/null
+
   mkdir -p Game/Intermediate/Build/Win64 Game/Binaries/Win64 Game/Saved/Logs
   echo "obj-bytes" > Game/Intermediate/Build/Win64/Game.obj
   echo "pdb-bytes" > Game/Binaries/Win64/GameEditor.pdb
   echo "runtime-log" > Game/Saved/Logs/Game.log
+
+  "$PX_BIN" --db "$DB_PATH" checkpoint --event end --turn 2 --terminal t1 --agent claude-code --state done >/dev/null
 )
 
-# 2) agent-weapons edits Weapon.cpp (CREATES REAL CROSS-WORKSPACE OVERLAP!) & DefaultGame.ini
+# 2) agent-weapons edits Weapon.cpp (CREATES REAL CROSS-WORKSPACE OVERLAP!) & DefaultGame.ini inside Turn 1
+TURN_WEAPONS_1="$(
+  cd "$RUNTIME/workspaces/agent-weapons"
+  "$PX_BIN" --db "$DB_PATH" checkpoint --event start --turn 1 --terminal t2 --agent codex --json \
+    | python3 -c 'import sys,json; print(json.load(sys.stdin)["turn"]["id"])'
+)"
 (
   cd "$RUNTIME/workspaces/agent-weapons"
   "$P4_BIN" -p "$PORT" -u alex -c dev_game_agent_weapons edit -c "$CL_WEAPONS" \
     Game/Source/Weapons/Weapon.cpp \
     Game/Config/DefaultGame.ini >/dev/null
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase pre --path Game/Source/Weapons/Weapon.cpp --terminal t2 --agent codex --tool Edit >/dev/null
   cat >> Game/Source/Weapons/Weapon.cpp <<'EOF'
 
 // Prevent wasting partial magazine when cancelling reload early
 static constexpr bool kPreservePartialMag = true;
 EOF
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase post --path Game/Source/Weapons/Weapon.cpp --terminal t2 --agent codex --tool Edit >/dev/null
+
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase pre --path Game/Config/DefaultGame.ini --terminal t2 --agent codex --tool Edit >/dev/null
   cat >> Game/Config/DefaultGame.ini <<'EOF'
 PreservePartialMagazine=true
 EOF
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase post --path Game/Config/DefaultGame.ini --terminal t2 --agent codex --tool Edit >/dev/null
+
+  "$PX_BIN" --db "$DB_PATH" checkpoint --event end --turn 1 --terminal t2 --agent codex --state done >/dev/null
 )
 
-# 3) lighting checks out Arena.umap (+l EXCLUSIVE LOCK!) and shelves it
+# 3) lighting checks out Arena.umap (+l EXCLUSIVE LOCK!) and shelves it inside Turn 1
+TURN_LIGHTING_1="$(
+  cd "$RUNTIME/workspaces/lighting"
+  "$PX_BIN" --db "$DB_PATH" checkpoint --event start --turn 1 --terminal t3 --agent lighting-agent --json \
+    | python3 -c 'import sys,json; print(json.load(sys.stdin)["turn"]["id"])'
+)"
 (
   cd "$RUNTIME/workspaces/lighting"
   "$P4_BIN" -p "$PORT" -u maya -c dev_game_lighting edit -c "$CL_LIGHTING" \
     Game/Content/Maps/Arena.umap >/dev/null
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase pre --path Game/Content/Maps/Arena.umap --terminal t3 --agent lighting-agent --tool Write >/dev/null
   printf '\x89UMAP\x00\x02ARENA_BAKED_GI_LIGHTING_V2\n' > Game/Content/Maps/Arena.umap
+  "$PX_BIN" --db "$DB_PATH" record-edit --phase post --path Game/Content/Maps/Arena.umap --terminal t3 --agent lighting-agent --tool Write >/dev/null
   "$P4_BIN" -p "$PORT" -u maya -c dev_game_lighting shelve -c "$CL_LIGHTING" >/dev/null
+  "$PX_BIN" --db "$DB_PATH" checkpoint --event end --turn 1 --terminal t3 --agent lighting-agent --state done >/dev/null
 )
+
+echo "   Recorded turns: combat=#$TURN_COMBAT_1,#$TURN_COMBAT_2, weapons=#$TURN_WEAPONS_1, lighting=#$TURN_LIGHTING_1"
 
 # Save demo metadata for run_demo.sh
 cat > "$RUNTIME/demo_env.sh" <<EOF
@@ -271,6 +367,10 @@ export DEMO_RUNTIME="$RUNTIME"
 export CL_COMBAT="$CL_COMBAT"
 export CL_WEAPONS="$CL_WEAPONS"
 export CL_LIGHTING="$CL_LIGHTING"
+export TURN_COMBAT_1="$TURN_COMBAT_1"
+export TURN_COMBAT_2="$TURN_COMBAT_2"
+export TURN_WEAPONS_1="$TURN_WEAPONS_1"
+export TURN_LIGHTING_1="$TURN_LIGHTING_1"
 EOF
 
 echo "==> Running initial px watch --once to populate SQLite cache & detect overlaps"

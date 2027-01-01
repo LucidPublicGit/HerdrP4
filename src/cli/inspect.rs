@@ -1,11 +1,11 @@
 use crate::cli::{AppContext, EXIT_OK};
-use crate::config::is_windows_path;
+use crate::config::{is_windows_path, Settings};
 use crate::p4::{P4Client, P4Runner, P4Scope};
 use crate::store::{
     effective_cl_kind, CachedOpenedFile, ChangelistRecord, OverlapEvent, PolicyApproval, Store,
     WorkspaceRecord,
 };
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use chrono::Utc;
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,19 @@ pub struct TreeArgs {
 pub struct FileDiffArgs {
     /// Depot path of the file to inspect (e.g. //depot/Game/Source/Player/PlayerCharacter.h)
     #[arg(long)]
-    pub depot: String,
+    pub depot: Option<String>,
+
+    /// Workspace-relative file path (supports both opened and unopened files)
+    #[arg(long)]
+    pub rel_path: Option<String>,
+
+    /// Diff against the baseline captured at the start of a specific tracked agent turn ID
+    #[arg(long)]
+    pub since_turn: Option<i64>,
+
+    /// Diff against the baseline captured at or before a specific epoch timestamp (ms)
+    #[arg(long)]
+    pub since_ms: Option<i64>,
 
     /// Inspect shelved diff from a specific changelist (`p4 describe -S -du <cl>`)
     #[arg(long)]
@@ -99,6 +111,8 @@ pub struct TreeFile {
     pub overlaps: Vec<String>,
     pub added: Option<usize>,
     pub deleted: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +136,10 @@ pub struct FileDiffResult {
     pub truncated: bool,
     pub note: Option<String>,
     pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_basis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_label: Option<String>,
 }
 
 pub fn is_binary_filetype(file_type: &str) -> bool {
@@ -216,7 +234,7 @@ fn split_text_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
-fn sanitize_diff_line(line: &str) -> String {
+pub(crate) fn sanitize_diff_line(line: &str) -> String {
     let s = line.trim_end_matches('\r');
     if s.chars().count() > MAX_LINE_CHARS {
         let truncated: String = s.chars().take(MAX_LINE_CHARS).collect();
@@ -239,7 +257,7 @@ fn count_local_text_lines(path: &Path) -> Option<usize> {
     Some(split_text_lines(text).len())
 }
 
-fn resolve_local_disk_path(
+pub(crate) fn resolve_local_disk_path(
     ws: &WorkspaceRecord,
     rel_path: &str,
     local_path: Option<&str>,
@@ -257,6 +275,15 @@ pub fn build_tree_report(
     runner: &dyn P4Runner,
     cached: bool,
 ) -> Result<TreeReport> {
+    build_tree_report_with_settings(store, runner, cached, None)
+}
+
+pub fn build_tree_report_with_settings(
+    store: &Store,
+    runner: &dyn P4Runner,
+    cached: bool,
+    settings: Option<&Settings>,
+) -> Result<TreeReport> {
     let workspaces = store.list_workspaces()?;
     let mut poll_errors: HashMap<String, String> = HashMap::new();
 
@@ -268,6 +295,26 @@ pub fn build_tree_report(
             }
         }
         let _ = store.recompute_local_overlaps();
+        if let Some(s) = settings.filter(|s| s.effective_recent_tracking_enabled()) {
+            let now = crate::recent::now_ms();
+            for ws in &workspaces {
+                let _ = crate::recent::snapshot_workspace_files(
+                    store,
+                    ws,
+                    &s.ignore_patterns,
+                    None,
+                    None,
+                    "tree_poll",
+                    now,
+                );
+            }
+            let _ = store.maybe_prune_recent_history(
+                s.recent_retention_hours,
+                crate::recent::MAX_TURNS_PER_WORKSPACE,
+                s.recent_max_storage_mb,
+                now,
+            );
+        }
     }
 
     let sessions = store.list_sessions()?;
@@ -409,6 +456,8 @@ pub fn build_tree_report(
             }
 
             let stat = diff_stats.get(&f.depot_path).copied();
+            let disk_path = resolve_local_disk_path(ws, &rel_path, f.local_path.as_deref());
+            let modified_at_ms = crate::recent::file_mtime_ms(&disk_path);
             let tf = TreeFile {
                 depot_path: f.depot_path.clone(),
                 client_file,
@@ -425,6 +474,7 @@ pub fn build_tree_report(
                 overlaps: overlaps_set.into_iter().collect(),
                 added: stat.map(|(a, _)| a),
                 deleted: stat.map(|(_, d)| d),
+                modified_at_ms,
             };
             files_by_cl
                 .entry(f.cl_number.clone())
@@ -533,7 +583,12 @@ pub fn build_tree_report(
 }
 
 pub fn cmd_tree(ctx: &AppContext, args: TreeArgs) -> Result<i32> {
-    let mut report = build_tree_report(&ctx.store, ctx.runner(), args.cached)?;
+    let mut report = build_tree_report_with_settings(
+        &ctx.store,
+        ctx.runner(),
+        args.cached,
+        Some(&ctx.config.settings),
+    )?;
     report.review_configured = ctx.config.settings.effective_review_command().is_some();
     report.review_url_template = ctx.config.settings.effective_review_url_template();
 
@@ -853,6 +908,8 @@ pub fn compute_file_diff(
             truncated,
             note: final_note,
             lines: final_lines,
+            diff_basis: None,
+            basis_label: None,
         }
     };
 
@@ -1029,26 +1086,113 @@ pub fn compute_file_diff(
 }
 
 pub fn cmd_file_diff(ctx: &AppContext, args: FileDiffArgs) -> Result<i32> {
+    if args.depot.is_none() && args.rel_path.is_none() {
+        return Err(anyhow!(
+            "either --depot <depot_path> or --rel-path <path> must be provided"
+        ));
+    }
+
     let ws = ctx.resolve_workspace()?;
-    let result = compute_file_diff(
-        &ctx.store,
-        ctx.runner(),
-        &ws,
-        &args.depot,
-        args.shelved,
-        args.limit,
-    )?;
+    let result = if args.since_turn.is_some() || args.since_ms.is_some() {
+        crate::recent::compute_recent_file_diff(
+            &ctx.store,
+            ctx.runner(),
+            &ws,
+            args.depot.as_deref(),
+            args.rel_path.as_deref(),
+            args.since_turn,
+            args.since_ms,
+            args.limit,
+        )?
+    } else if let Some(ref depot) = args.depot {
+        compute_file_diff(
+            &ctx.store,
+            ctx.runner(),
+            &ws,
+            depot,
+            args.shelved,
+            args.limit,
+        )?
+    } else {
+        // `--depot` is None and `--rel-path` is Some: use P4 diff if opened, else recent local diff
+        let rel = args.rel_path.as_deref().unwrap_or_default();
+        let norm_rel = crate::recent::normalize_rel_path(&ws, Path::new(rel));
+        let opened_depot = norm_rel.as_deref().and_then(|nr| {
+            let is_win = is_windows_path(&ws.root_path);
+            ctx.store
+                .list_cached_opened_files(Some(&ws.p4client))
+                .ok()
+                .and_then(|files| {
+                    files.into_iter().find_map(|f| {
+                        let derived = derive_rel_path(
+                            &ws,
+                            &f.depot_path,
+                            f.client_file.as_deref(),
+                            f.local_path.as_deref(),
+                        );
+                        let cand = crate::recent::normalize_rel_path(&ws, Path::new(&derived))
+                            .unwrap_or(derived);
+                        let matches = if is_win {
+                            cand.eq_ignore_ascii_case(nr)
+                        } else {
+                            cand == nr
+                        };
+                        if matches {
+                            Some(f.depot_path)
+                        } else {
+                            None
+                        }
+                    })
+                })
+        });
+        if let Some(depot) = opened_depot {
+            compute_file_diff(
+                &ctx.store,
+                ctx.runner(),
+                &ws,
+                &depot,
+                args.shelved,
+                args.limit,
+            )?
+        } else {
+            crate::recent::compute_recent_file_diff(
+                &ctx.store,
+                ctx.runner(),
+                &ws,
+                None,
+                args.rel_path.as_deref(),
+                None,
+                None,
+                args.limit,
+            )?
+        }
+    };
 
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(EXIT_OK);
     }
 
+    let display_path = if result.depot_path.is_empty() {
+        &result.rel_path
+    } else {
+        &result.depot_path
+    };
+    let cl_label = if result.change.is_empty() {
+        "unopened".to_string()
+    } else {
+        format!("CL {}", result.change)
+    };
+    let basis_suffix = result
+        .basis_label
+        .as_deref()
+        .map(|b| format!(" · {b}"))
+        .unwrap_or_default();
     println!(
-        "{} · {} (CL {}) · {} [{}] +{} -{}",
+        "{} · {} ({}) · {} [{}] +{} -{}{}",
         result.p4client,
-        result.depot_path,
-        result.change,
+        display_path,
+        cl_label,
         result.action,
         if result.file_type.is_empty() {
             "?"
@@ -1056,7 +1200,8 @@ pub fn cmd_file_diff(ctx: &AppContext, args: FileDiffArgs) -> Result<i32> {
             &result.file_type
         },
         result.added,
-        result.deleted
+        result.deleted,
+        basis_suffix
     );
     if result.lines.is_empty() {
         if let Some(ref note) = result.note {
@@ -1174,5 +1319,94 @@ mod tests {
         let b = tree.workspaces.iter().find(|w| w.workspace_id == "ws-b").unwrap();
         assert_eq!(b.changelists[0].kind, "review");
         assert!(b.changelists[0].files[0].overlaps.is_empty());
+        assert!(b.changelists[0].files[0].modified_at_ms.is_none());
+    }
+
+    #[test]
+    fn test_build_tree_report_populates_modified_at_ms_and_snapshots_when_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = WorkspaceRecord {
+            id: "ws-1".into(),
+            name: "worker-1".into(),
+            root_path: dir.path().to_string_lossy().to_string(),
+            p4client: "client_1".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        };
+        store.upsert_workspace(&ws).unwrap();
+
+        let existing = dir.path().join("Source/Player.cpp");
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, "int hp = 100;\n").unwrap();
+
+        let mk_file = |rel: &str, local: Option<String>| OpenedFile {
+            depot_file: format!("//depot/Game/{rel}"),
+            client_file: Some(format!("//client_1/{rel}")),
+            local_path: local,
+            rev: Some(1),
+            have_rev: Some(1),
+            head_rev: Some(1),
+            action: "edit".into(),
+            change: "100".into(),
+            file_type: "text".into(),
+            user: "alex".into(),
+            client: "client_1".into(),
+            our_lock: false,
+            other_lock: false,
+            exclusive: false,
+            unresolved: false,
+            other_opens: vec![],
+        };
+        store
+            .replace_opened_files_for_client(
+                "client_1",
+                &[
+                    mk_file(
+                        "Source/Player.cpp",
+                        Some(existing.to_string_lossy().to_string()),
+                    ),
+                    mk_file("Source/Missing.cpp", None),
+                ],
+            )
+            .unwrap();
+
+        // Cached report still reads local mtime when present, None when missing
+        let tree = build_tree_report(&store, &MockP4Runner::default(), true).unwrap();
+        let files = &tree.workspaces[0].changelists[0].files;
+        let player = files.iter().find(|f| f.rel_path == "Source/Player.cpp").unwrap();
+        let missing = files.iter().find(|f| f.rel_path == "Source/Missing.cpp").unwrap();
+        assert!(player.modified_at_ms.is_some());
+        assert!(missing.modified_at_ms.is_none());
+
+        // Live report with recent tracking enabled opportunistically records tree_poll revisions
+        let settings = Settings::default();
+        let runner = MockP4Runner::default()
+            .with_response("changes", "")
+            .with_response(
+                "fstat",
+                format!(
+                    "... depotFile //depot/Game/Source/Player.cpp\n\
+                     ... clientFile //client_1/Source/Player.cpp\n\
+                     ... path {}\n\
+                     ... haveRev 1\n\
+                     ... headRev 1\n\
+                     ... action edit\n\
+                     ... change 100\n\
+                     ... type text\n\n",
+                    existing.to_string_lossy()
+                ),
+            )
+            .with_response("diff", "");
+        let _live = build_tree_report_with_settings(&store, &runner, false, Some(&settings)).unwrap();
+        let rev = store
+            .latest_file_revision("ws-1", "Source/Player.cpp")
+            .unwrap()
+            .expect("tree_poll revision should be recorded");
+        assert_eq!(rev.source, "tree_poll");
+        assert!(rev.existed);
     }
 }

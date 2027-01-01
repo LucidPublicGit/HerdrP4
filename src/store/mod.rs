@@ -1,14 +1,26 @@
 use crate::config::path_is_under;
 use crate::p4::models::OpenedFile;
 use anyhow::{Context, Result};
-use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 
 const INIT_SQL: &str = include_str!("../../migrations/001_init.sql");
+const SCHEMA_VERSION: i64 = 3;
+
+pub const PRUNE_INTERVAL_MS: i64 = 15 * 60 * 1000;
+pub const MAX_REVISIONS_PER_FILE: usize = 30;
+pub const MAX_DEPOT_REV_BLOBS: usize = 500;
+
+const ABANDONED_TURN_AGE_MS: i64 = 24 * 3_600_000;
+const PRUNE_CLOCK_SKEW_TOLERANCE_MS: i64 = 24 * 3_600_000;
+const ZERO_EDIT_TURN_MIN_AGE_MS: i64 = 3_600_000;
+const ZERO_EDIT_TURNS_KEEP_PER_TERM: i64 = 3;
+const STALE_OPS_RETENTION_MS: i64 = 30 * 86_400_000;
+const DEFAULT_MAX_STORAGE_BYTES: i64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceRecord {
@@ -165,6 +177,84 @@ pub struct AuditEvent {
     pub event_hash: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepotRevBlobRecord {
+    pub depot_path: String,
+    pub have_rev: i64,
+    pub blob_sha: Option<String>,
+    pub is_binary: bool,
+    pub byte_len: i64,
+    pub fetched_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileRevisionRecord {
+    pub id: i64,
+    pub workspace_id: String,
+    pub depot_path: Option<String>,
+    pub rel_path: String,
+    pub local_path: String,
+    pub blob_sha: Option<String>,
+    pub existed: bool,
+    pub is_binary: bool,
+    pub mtime_ms: i64,
+    pub byte_len: i64,
+    pub observed_at_ms: i64,
+    pub terminal_id: Option<String>,
+    pub turn_num: Option<i64>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTurnRecord {
+    pub id: i64,
+    pub terminal_id: String,
+    pub agent_name: String,
+    pub workspace_id: Option<String>,
+    pub raw_turn_start: i64,
+    pub raw_turn_end: Option<i64>,
+    pub logical_turn: i64,
+    pub status: String,
+    pub end_state: Option<String>,
+    pub started_at_ms: i64,
+    pub ended_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnFileBaselineRecord {
+    pub turn_id: i64,
+    pub rel_path: String,
+    pub depot_path: Option<String>,
+    pub local_path: String,
+    pub baseline_sha: Option<String>,
+    pub existed: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PruneStats {
+    pub abandoned_turns_closed: usize,
+    pub turns_deleted: usize,
+    pub zero_edit_turns_deleted: usize,
+    pub revisions_deleted: usize,
+    pub depot_blobs_deleted: usize,
+    pub blobs_deleted: usize,
+    pub stale_overlaps_deleted: usize,
+    pub stale_approvals_deleted: usize,
+    pub remaining_blob_bytes: i64,
+}
+
+impl PruneStats {
+    pub fn total_deleted(&self) -> usize {
+        self.turns_deleted
+            + self.zero_edit_turns_deleted
+            + self.revisions_deleted
+            + self.depot_blobs_deleted
+            + self.blobs_deleted
+            + self.stale_overlaps_deleted
+            + self.stale_approvals_deleted
+    }
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -192,33 +282,63 @@ impl Store {
         Ok(store)
     }
 
+    fn begin_immediate(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Immediate,
+        )?)
+    }
+
     fn migrate(&self) -> Result<()> {
-        self.conn.execute_batch(INIT_SQL)?;
-        // Safe forward migration for existing DBs created before client_file was added
-        let mut stmt = self
+        self.conn
+            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
+        let version: i64 = self
             .conn
-            .prepare("PRAGMA table_info(opened_files_cache)")?;
-        let cols: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(|r| r.ok())
-            .collect();
-        if !cols.iter().any(|c| c == "client_file") {
-            self.conn.execute(
-                "ALTER TABLE opened_files_cache ADD COLUMN client_file TEXT",
-                [],
-            )?;
-        }
-        // Safe forward migration for existing DBs created before changelists.kind was added
-        let mut cl_stmt = self.conn.prepare("PRAGMA table_info(changelists)")?;
-        let cl_cols: Vec<String> = cl_stmt
-            .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(|r| r.ok())
-            .collect();
-        if !cl_cols.iter().any(|c| c == "kind") {
-            self.conn.execute(
-                "ALTER TABLE changelists ADD COLUMN kind TEXT NOT NULL DEFAULT ''",
-                [],
-            )?;
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < SCHEMA_VERSION {
+            self.conn.execute_batch(INIT_SQL)?;
+            // Safe forward migration for existing DBs created before client_file was added
+            let mut stmt = self
+                .conn
+                .prepare("PRAGMA table_info(opened_files_cache)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !cols.iter().any(|c| c == "client_file") {
+                self.conn.execute(
+                    "ALTER TABLE opened_files_cache ADD COLUMN client_file TEXT",
+                    [],
+                )?;
+            }
+            // Safe forward migration for existing DBs created before changelists.kind was added
+            let mut cl_stmt = self.conn.prepare("PRAGMA table_info(changelists)")?;
+            let cl_cols: Vec<String> = cl_stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !cl_cols.iter().any(|c| c == "kind") {
+                self.conn.execute(
+                    "ALTER TABLE changelists ADD COLUMN kind TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            // Pre-v3 databases (both version == 0 pre-versioned DBs and version == 2 DBs)
+            // were created with auto_vacuum = NONE (0). Setting PRAGMA auto_vacuum = INCREMENTAL
+            // only takes effect after VACUUM (run outside any transaction). Brand-new DBs
+            // already have auto_vacuum == 2 from INIT_SQL and skip VACUUM.
+            // Stamp PRAGMA user_version AFTER VACUUM succeeds so any transient SQLITE_BUSY
+            // during VACUUM remains cleanly retryable on the next Store::open().
+            let auto_vac: i64 = self
+                .conn
+                .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+                .unwrap_or(0);
+            if auto_vac != 2 {
+                self.conn
+                    .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+            }
+            self.conn
+                .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         }
         Ok(())
     }
@@ -938,6 +1058,1164 @@ impl Store {
         }
         Ok(out)
     }
+
+    // --- Recent Activity: Content Blobs, Depot Revision Cache, File Revisions & Agent Turns ---
+
+    pub fn put_content_blob(&self, bytes: &[u8]) -> Result<String> {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let sha256 = format!("{:x}", hasher.finalize());
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO content_blobs (sha256, content, byte_len, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![sha256, bytes, bytes.len() as i64, now],
+        )?;
+        Ok(sha256)
+    }
+
+    pub fn get_content_blob(&self, sha256: &str) -> Result<Option<Vec<u8>>> {
+        let blob = self
+            .conn
+            .query_row(
+                "SELECT content FROM content_blobs WHERE sha256 = ?1",
+                params![sha256],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        Ok(blob)
+    }
+
+    pub fn put_depot_rev_blob(&self, rec: &DepotRevBlobRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO depot_rev_blobs (depot_path, have_rev, blob_sha, is_binary, byte_len, fetched_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                rec.depot_path,
+                rec.have_rev,
+                rec.blob_sha,
+                if rec.is_binary { 1 } else { 0 },
+                rec.byte_len,
+                rec.fetched_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_depot_rev_blob(
+        &self,
+        depot_path: &str,
+        have_rev: i64,
+    ) -> Result<Option<DepotRevBlobRecord>> {
+        let exact = self
+            .conn
+            .query_row(
+                "SELECT depot_path, have_rev, blob_sha, is_binary, byte_len, fetched_at_ms
+                 FROM depot_rev_blobs
+                 WHERE depot_path = ?1 AND have_rev = ?2",
+                params![depot_path, have_rev],
+                row_to_depot_rev_blob,
+            )
+            .optional()?;
+        if exact.is_some() {
+            return Ok(exact);
+        }
+        let ci = self
+            .conn
+            .query_row(
+                "SELECT depot_path, have_rev, blob_sha, is_binary, byte_len, fetched_at_ms
+                 FROM depot_rev_blobs
+                 WHERE LOWER(depot_path) = LOWER(?1) AND have_rev = ?2
+                 LIMIT 1",
+                params![depot_path, have_rev],
+                row_to_depot_rev_blob,
+            )
+            .optional()?;
+        Ok(ci)
+    }
+
+    pub fn insert_file_revision(&self, rec: &FileRevisionRecord) -> Result<i64> {
+        let source = if rec.source.is_empty() {
+            "poll"
+        } else {
+            &rec.source
+        };
+        self.conn.execute(
+            "INSERT INTO file_revisions (
+                workspace_id, depot_path, rel_path, local_path, blob_sha,
+                existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                terminal_id, turn_num, source
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                rec.workspace_id,
+                rec.depot_path,
+                rec.rel_path,
+                rec.local_path,
+                rec.blob_sha,
+                if rec.existed { 1 } else { 0 },
+                if rec.is_binary { 1 } else { 0 },
+                rec.mtime_ms,
+                rec.byte_len,
+                rec.observed_at_ms,
+                rec.terminal_id,
+                rec.turn_num,
+                source
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn latest_file_revision(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+    ) -> Result<Option<FileRevisionRecord>> {
+        let rec = self
+            .conn
+            .query_row(
+                "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                        existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                        terminal_id, turn_num, source
+                 FROM file_revisions
+                 WHERE workspace_id = ?1 AND rel_path = ?2
+                 ORDER BY observed_at_ms DESC, id DESC
+                 LIMIT 1",
+                params![workspace_id, rel_path],
+                row_to_file_revision,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn latest_file_revision_at_or_before(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        cutoff_ms: i64,
+    ) -> Result<Option<FileRevisionRecord>> {
+        let rec = self
+            .conn
+            .query_row(
+                "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                        existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                        terminal_id, turn_num, source
+                 FROM file_revisions
+                 WHERE workspace_id = ?1 AND rel_path = ?2 AND observed_at_ms <= ?3
+                 ORDER BY observed_at_ms DESC, id DESC
+                 LIMIT 1",
+                params![workspace_id, rel_path, cutoff_ms],
+                row_to_file_revision,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn list_recent_file_revisions(
+        &self,
+        workspace_id: &str,
+        since_ms: i64,
+        terminal_id: Option<&str>,
+    ) -> Result<Vec<FileRevisionRecord>> {
+        let mut out = Vec::new();
+        if let Some(tid) = terminal_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                        existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                        terminal_id, turn_num, source
+                 FROM file_revisions
+                 WHERE workspace_id = ?1 AND observed_at_ms >= ?2 AND terminal_id = ?3
+                 ORDER BY observed_at_ms ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![workspace_id, since_ms, tid], row_to_file_revision)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                        existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                        terminal_id, turn_num, source
+                 FROM file_revisions
+                 WHERE workspace_id = ?1 AND observed_at_ms >= ?2
+                 ORDER BY observed_at_ms ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![workspace_id, since_ms], row_to_file_revision)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_distinct_recent_paths(
+        &self,
+        workspace_id: &str,
+        since_ms: i64,
+    ) -> Result<Vec<(String, Option<String>, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rel_path, depot_path, local_path
+             FROM (
+                 SELECT rel_path, depot_path, local_path, observed_at_ms,
+                        ROW_NUMBER() OVER (PARTITION BY rel_path ORDER BY observed_at_ms DESC, id DESC) AS rn
+                 FROM file_revisions
+                 WHERE workspace_id = ?1 AND observed_at_ms >= ?2
+             )
+             WHERE rn = 1
+             ORDER BY observed_at_ms DESC, rel_path ASC",
+        )?;
+        let rows = stmt.query_map(params![workspace_id, since_ms], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn begin_or_continue_turn(
+        &self,
+        terminal_id: &str,
+        agent_name: &str,
+        workspace_id: Option<&str>,
+        raw_turn: i64,
+        now_ms: i64,
+        blocked_coalesce_ms: i64,
+    ) -> Result<(AgentTurnRecord, bool)> {
+        let tx = self.begin_immediate()?;
+        let latest: Option<AgentTurnRecord> = tx
+            .query_row(
+                "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
+                        logical_turn, status, end_state, started_at_ms, ended_at_ms
+                 FROM agent_turns
+                 WHERE terminal_id = ?1
+                 ORDER BY id DESC
+                 LIMIT 1",
+                params![terminal_id],
+                row_to_agent_turn,
+            )
+            .optional()?;
+
+        if let Some(mut turn) = latest {
+            if turn.status == "working" {
+                let mut changed = false;
+                if turn.agent_name.is_empty() && !agent_name.is_empty() {
+                    turn.agent_name = agent_name.to_string();
+                    changed = true;
+                }
+                if turn.workspace_id.is_none() && workspace_id.is_some() {
+                    turn.workspace_id = workspace_id.map(str::to_string);
+                    changed = true;
+                }
+                if changed {
+                    tx.execute(
+                        "UPDATE agent_turns SET agent_name = ?1, workspace_id = ?2 WHERE id = ?3",
+                        params![turn.agent_name, turn.workspace_id, turn.id],
+                    )?;
+                }
+                tx.commit()?;
+                return Ok((turn, false));
+            }
+
+            let is_blocked = turn.end_state.as_deref() == Some("blocked");
+            let within_window = blocked_coalesce_ms >= 0
+                && turn.ended_at_ms.is_some_and(|ended| {
+                    let delta = now_ms.saturating_sub(ended);
+                    delta >= 0 && delta <= blocked_coalesce_ms
+                });
+            let same_ws = match (turn.workspace_id.as_deref(), workspace_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            if is_blocked && within_window && same_ws {
+                if turn.agent_name.is_empty() && !agent_name.is_empty() {
+                    turn.agent_name = agent_name.to_string();
+                }
+                if turn.workspace_id.is_none() && workspace_id.is_some() {
+                    turn.workspace_id = workspace_id.map(str::to_string);
+                }
+                turn.status = "working".to_string();
+                turn.end_state = None;
+                turn.ended_at_ms = None;
+                turn.raw_turn_end = None;
+                tx.execute(
+                    "UPDATE agent_turns
+                     SET agent_name = ?1, workspace_id = ?2, status = 'working',
+                         end_state = NULL, ended_at_ms = NULL, raw_turn_end = NULL
+                     WHERE id = ?3",
+                    params![turn.agent_name, turn.workspace_id, turn.id],
+                )?;
+                tx.commit()?;
+                return Ok((turn, false));
+            }
+
+            let logical_turn = turn.logical_turn + 1;
+            tx.execute(
+                "INSERT INTO agent_turns (
+                    terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
+                    logical_turn, status, end_state, started_at_ms, ended_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, 'working', NULL, ?6, NULL)",
+                params![
+                    terminal_id,
+                    agent_name,
+                    workspace_id,
+                    raw_turn,
+                    logical_turn,
+                    now_ms
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.commit()?;
+            return Ok((
+                AgentTurnRecord {
+                    id,
+                    terminal_id: terminal_id.to_string(),
+                    agent_name: agent_name.to_string(),
+                    workspace_id: workspace_id.map(str::to_string),
+                    raw_turn_start: raw_turn,
+                    raw_turn_end: None,
+                    logical_turn,
+                    status: "working".to_string(),
+                    end_state: None,
+                    started_at_ms: now_ms,
+                    ended_at_ms: None,
+                },
+                true,
+            ));
+        }
+
+        tx.execute(
+            "INSERT INTO agent_turns (
+                terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
+                logical_turn, status, end_state, started_at_ms, ended_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, NULL, 1, 'working', NULL, ?5, NULL)",
+            params![terminal_id, agent_name, workspace_id, raw_turn, now_ms],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok((
+            AgentTurnRecord {
+                id,
+                terminal_id: terminal_id.to_string(),
+                agent_name: agent_name.to_string(),
+                workspace_id: workspace_id.map(str::to_string),
+                raw_turn_start: raw_turn,
+                raw_turn_end: None,
+                logical_turn: 1,
+                status: "working".to_string(),
+                end_state: None,
+                started_at_ms: now_ms,
+                ended_at_ms: None,
+            },
+            true,
+        ))
+    }
+
+    pub fn finish_turn(
+        &self,
+        terminal_id: &str,
+        agent_name: &str,
+        workspace_id: Option<&str>,
+        raw_turn: i64,
+        end_state: &str,
+        now_ms: i64,
+    ) -> Result<AgentTurnRecord> {
+        let tx = self.begin_immediate()?;
+        let latest: Option<AgentTurnRecord> = tx
+            .query_row(
+                "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
+                        logical_turn, status, end_state, started_at_ms, ended_at_ms
+                 FROM agent_turns
+                 WHERE terminal_id = ?1
+                 ORDER BY id DESC
+                 LIMIT 1",
+                params![terminal_id],
+                row_to_agent_turn,
+            )
+            .optional()?;
+
+        if let Some(mut turn) = latest {
+            if turn.status == "working" {
+                if turn.agent_name.is_empty() && !agent_name.is_empty() {
+                    turn.agent_name = agent_name.to_string();
+                }
+                if turn.workspace_id.is_none() && workspace_id.is_some() {
+                    turn.workspace_id = workspace_id.map(str::to_string);
+                }
+                turn.status = end_state.to_string();
+                turn.end_state = Some(end_state.to_string());
+                turn.raw_turn_end = Some(raw_turn);
+                turn.ended_at_ms = Some(now_ms);
+                tx.execute(
+                    "UPDATE agent_turns
+                     SET agent_name = ?1, workspace_id = ?2, status = ?3,
+                         end_state = ?4, raw_turn_end = ?5, ended_at_ms = ?6
+                     WHERE id = ?7",
+                    params![
+                        turn.agent_name,
+                        turn.workspace_id,
+                        turn.status,
+                        turn.end_state,
+                        turn.raw_turn_end,
+                        turn.ended_at_ms,
+                        turn.id
+                    ],
+                )?;
+                tx.commit()?;
+                return Ok(turn);
+            }
+
+            const FINISH_COALESCE_MS: i64 = 10_000;
+            let same_positive_raw = raw_turn > 0 && turn.raw_turn_end == Some(raw_turn);
+            let recently_ended = turn
+                .ended_at_ms
+                .is_some_and(|e| now_ms.saturating_sub(e).saturating_abs() <= FINISH_COALESCE_MS);
+            let zero_turn_race = recently_ended && (raw_turn == 0 || turn.raw_turn_end == Some(0));
+            if same_positive_raw || zero_turn_race {
+                if raw_turn > 0 && turn.raw_turn_end == Some(0) {
+                    tx.execute(
+                        "UPDATE agent_turns SET raw_turn_end = ?1 WHERE id = ?2",
+                        params![raw_turn, turn.id],
+                    )?;
+                    turn.raw_turn_end = Some(raw_turn);
+                }
+                tx.commit()?;
+                return Ok(turn);
+            }
+
+            let logical_turn = turn.logical_turn + 1;
+            tx.execute(
+                "INSERT INTO agent_turns (
+                    terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
+                    logical_turn, status, end_state, started_at_ms, ended_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?6, ?7, ?7)",
+                params![
+                    terminal_id,
+                    agent_name,
+                    workspace_id,
+                    raw_turn,
+                    logical_turn,
+                    end_state,
+                    now_ms
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.commit()?;
+            return Ok(AgentTurnRecord {
+                id,
+                terminal_id: terminal_id.to_string(),
+                agent_name: agent_name.to_string(),
+                workspace_id: workspace_id.map(str::to_string),
+                raw_turn_start: raw_turn,
+                raw_turn_end: Some(raw_turn),
+                logical_turn,
+                status: end_state.to_string(),
+                end_state: Some(end_state.to_string()),
+                started_at_ms: now_ms,
+                ended_at_ms: Some(now_ms),
+            });
+        }
+
+        tx.execute(
+            "INSERT INTO agent_turns (
+                terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
+                logical_turn, status, end_state, started_at_ms, ended_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?4, 1, ?5, ?5, ?6, ?6)",
+            params![
+                terminal_id,
+                agent_name,
+                workspace_id,
+                raw_turn,
+                end_state,
+                now_ms
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(AgentTurnRecord {
+            id,
+            terminal_id: terminal_id.to_string(),
+            agent_name: agent_name.to_string(),
+            workspace_id: workspace_id.map(str::to_string),
+            raw_turn_start: raw_turn,
+            raw_turn_end: Some(raw_turn),
+            logical_turn: 1,
+            status: end_state.to_string(),
+            end_state: Some(end_state.to_string()),
+            started_at_ms: now_ms,
+            ended_at_ms: Some(now_ms),
+        })
+    }
+
+    pub fn get_turn_by_id(&self, turn_id: i64) -> Result<Option<AgentTurnRecord>> {
+        let rec = self
+            .conn
+            .query_row(
+                "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
+                        logical_turn, status, end_state, started_at_ms, ended_at_ms
+                 FROM agent_turns
+                 WHERE id = ?1",
+                params![turn_id],
+                row_to_agent_turn,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn list_turns(
+        &self,
+        terminal_id: Option<&str>,
+        workspace_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AgentTurnRecord>> {
+        let mut out = Vec::new();
+        let limit_i64 = limit as i64;
+        match (terminal_id, workspace_id) {
+            (Some(tid), Some(wid)) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
+                            logical_turn, status, end_state, started_at_ms, ended_at_ms
+                     FROM agent_turns
+                     WHERE terminal_id = ?1 AND workspace_id = ?2
+                     ORDER BY started_at_ms DESC, id DESC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![tid, wid, limit_i64], row_to_agent_turn)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (Some(tid), None) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
+                            logical_turn, status, end_state, started_at_ms, ended_at_ms
+                     FROM agent_turns
+                     WHERE terminal_id = ?1
+                     ORDER BY started_at_ms DESC, id DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![tid, limit_i64], row_to_agent_turn)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (None, Some(wid)) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
+                            logical_turn, status, end_state, started_at_ms, ended_at_ms
+                     FROM agent_turns
+                     WHERE workspace_id = ?1
+                     ORDER BY started_at_ms DESC, id DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![wid, limit_i64], row_to_agent_turn)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (None, None) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
+                            logical_turn, status, end_state, started_at_ms, ended_at_ms
+                     FROM agent_turns
+                     ORDER BY started_at_ms DESC, id DESC
+                     LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit_i64], row_to_agent_turn)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_turn_baselines(
+        &self,
+        turn_id: i64,
+        baselines: &[TurnFileBaselineRecord],
+    ) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        for b in baselines {
+            tx.execute(
+                "INSERT OR IGNORE INTO turn_file_baselines (
+                    turn_id, rel_path, depot_path, local_path, baseline_sha, existed
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    turn_id,
+                    b.rel_path,
+                    b.depot_path,
+                    b.local_path,
+                    b.baseline_sha,
+                    if b.existed { 1 } else { 0 }
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_turn_baselines(&self, turn_id: i64) -> Result<Vec<TurnFileBaselineRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT turn_id, rel_path, depot_path, local_path, baseline_sha, existed
+             FROM turn_file_baselines
+             WHERE turn_id = ?1
+             ORDER BY rel_path ASC",
+        )?;
+        let rows = stmt.query_map(params![turn_id], row_to_turn_file_baseline)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_file_revision_mtime(
+        &self,
+        id: i64,
+        mtime_ms: i64,
+        depot_path: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE file_revisions
+             SET mtime_ms = ?1, depot_path = COALESCE(?2, depot_path)
+             WHERE id = ?3",
+            params![mtime_ms, depot_path, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_turn_baselines_for_paths(
+        &self,
+        turn_id: i64,
+        rel_paths: &[String],
+    ) -> Result<usize> {
+        if rel_paths.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.begin_immediate()?;
+        let mut deleted = 0usize;
+        for rel_path in rel_paths {
+            deleted += tx.execute(
+                "DELETE FROM turn_file_baselines WHERE turn_id = ?1 AND rel_path = ?2",
+                params![turn_id, rel_path],
+            )?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let val = self
+            .conn
+            .query_row(
+                "SELECT value FROM maintenance_meta WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO maintenance_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn content_blobs_total_bytes(&self) -> Result<i64> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(byte_len), 0) FROM content_blobs",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(total)
+    }
+
+    pub fn prune_recent_history(
+        &self,
+        retention_hours: u64,
+        max_turns_per_ws: usize,
+        now_ms: i64,
+    ) -> Result<usize> {
+        let stats = self.prune_recent_history_with_budget(
+            retention_hours,
+            max_turns_per_ws,
+            DEFAULT_MAX_STORAGE_BYTES,
+            now_ms,
+        )?;
+        Ok(stats.total_deleted())
+    }
+
+    pub fn prune_recent_history_with_budget(
+        &self,
+        retention_hours: u64,
+        max_turns_per_ws: usize,
+        max_storage_bytes: i64,
+        now_ms: i64,
+    ) -> Result<PruneStats> {
+        let tx = self.begin_immediate()?;
+        let stats = prune_recent_history_in_tx(
+            &tx,
+            retention_hours,
+            max_turns_per_ws,
+            max_storage_bytes,
+            now_ms,
+        )?;
+        tx.commit()?;
+
+        self.reclaim_pages_after_prune(stats.blobs_deleted);
+        Ok(stats)
+    }
+
+    pub fn maybe_prune_recent_history(
+        &self,
+        retention_hours: u64,
+        max_turns_per_ws: usize,
+        max_storage_mb: u64,
+        now_ms: i64,
+    ) -> Result<Option<PruneStats>> {
+        let is_throttled = |last_str: Option<String>| -> bool {
+            if let Some(s) = last_str {
+                if let Ok(last_ms) = s.parse::<i64>() {
+                    let within_interval =
+                        now_ms >= last_ms && now_ms.saturating_sub(last_ms) < PRUNE_INTERVAL_MS;
+                    let minor_clock_skew = now_ms < last_ms
+                        && last_ms.saturating_sub(now_ms) < PRUNE_CLOCK_SKEW_TOLERANCE_MS;
+                    return within_interval || minor_clock_skew;
+                }
+            }
+            false
+        };
+
+        // Unlocked fast-path pre-check to avoid taking a reserved write lock on throttled hot calls.
+        if is_throttled(self.get_meta("last_prune_ms")?) {
+            return Ok(None);
+        }
+
+        let tx = self.begin_immediate()?;
+        let last_str: Option<String> = tx
+            .query_row(
+                "SELECT value FROM maintenance_meta WHERE key = 'last_prune_ms'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        if is_throttled(last_str) {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let max_storage_bytes = (max_storage_mb.max(1) as i64).saturating_mul(1024 * 1024);
+        let stats = prune_recent_history_in_tx(
+            &tx,
+            retention_hours,
+            max_turns_per_ws,
+            max_storage_bytes,
+            now_ms,
+        )?;
+        tx.execute(
+            "INSERT INTO maintenance_meta (key, value) VALUES ('last_prune_ms', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now_ms.to_string()],
+        )?;
+        tx.commit()?;
+
+        self.reclaim_pages_after_prune(stats.blobs_deleted);
+        Ok(Some(stats))
+    }
+
+    fn reclaim_pages_after_prune(&self, blobs_deleted: usize) {
+        // 10. Bounded page reclamation (outside BEGIN IMMEDIATE tx).
+        // Run incremental_vacuum before wal_checkpoint so one passive checkpoint
+        // covers both prune deletions and pages moved by incremental_vacuum.
+        let freelist: i64 = self
+            .conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        let vacuumed = freelist >= 512;
+        if vacuumed {
+            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(256);");
+        }
+        if blobs_deleted > 0 || vacuumed {
+            let _ = self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+        }
+    }
+}
+
+fn prune_recent_history_in_tx(
+    tx: &Transaction<'_>,
+    retention_hours: u64,
+    max_turns_per_ws: usize,
+    max_storage_bytes: i64,
+    now_ms: i64,
+) -> Result<PruneStats> {
+    let retention_ms = retention_hours
+        .min((i64::MAX / 3_600_000) as u64) as i64
+        * 3_600_000;
+    let cutoff_ms = now_ms.saturating_sub(retention_ms);
+    let abandoned_cutoff_ms = now_ms.saturating_sub(ABANDONED_TURN_AGE_MS);
+    let zero_edit_cutoff_ms = now_ms.saturating_sub(ZERO_EDIT_TURN_MIN_AGE_MS);
+
+    let mut stats = PruneStats::default();
+
+    // 1. Auto-close abandoned `working` and `blocked` turns older than 24h while
+    // preserving existing ended_at_ms on `blocked` turns and in-turn edit timestamps
+    // on crashed `working` turns.
+    stats.abandoned_turns_closed = tx.execute(
+        "UPDATE agent_turns
+         SET status = 'abandoned',
+             end_state = 'abandoned',
+             ended_at_ms = COALESCE(
+                 ended_at_ms,
+                 (SELECT MAX(fr.observed_at_ms)
+                  FROM file_revisions fr
+                  WHERE fr.workspace_id = agent_turns.workspace_id
+                    AND (fr.terminal_id = agent_turns.terminal_id OR fr.terminal_id IS NULL)
+                    AND fr.observed_at_ms >= agent_turns.started_at_ms
+                    AND fr.observed_at_ms <= agent_turns.started_at_ms + ?2),
+                 started_at_ms
+             )
+         WHERE status IN ('working', 'blocked')
+           AND COALESCE(ended_at_ms, started_at_ms) < ?1",
+        params![abandoned_cutoff_ms, ABANDONED_TURN_AGE_MS],
+    )?;
+
+    // 2. Age TTL prune (never deleting live working/blocked turns)
+    stats.turns_deleted += tx.execute(
+        "DELETE FROM agent_turns
+         WHERE status NOT IN ('working', 'blocked')
+           AND COALESCE(ended_at_ms, started_at_ms) < ?1",
+        params![cutoff_ms],
+    )?;
+    stats.revisions_deleted += tx.execute(
+        "DELETE FROM file_revisions WHERE observed_at_ms < ?1",
+        params![cutoff_ms],
+    )?;
+    stats.depot_blobs_deleted += tx.execute(
+        "DELETE FROM depot_rev_blobs WHERE fetched_at_ms < ?1",
+        params![cutoff_ms],
+    )?;
+
+    // 3. Zero-edit turn compaction (>1h old, 0 baselines, 0 in-turn revisions, keep 3 newest per (ws, terminal))
+    stats.zero_edit_turns_deleted += tx.execute(
+        "DELETE FROM agent_turns
+         WHERE id IN (
+             SELECT id FROM (
+                 SELECT t.id,
+                        COALESCE(t.ended_at_ms, t.started_at_ms) AS end_ts,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY COALESCE(t.workspace_id, ''), t.terminal_id
+                            ORDER BY t.started_at_ms DESC, t.id DESC
+                        ) AS rn
+                 FROM agent_turns t
+                 WHERE t.status NOT IN ('working', 'blocked')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM turn_file_baselines tb WHERE tb.turn_id = t.id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM file_revisions fr
+                       WHERE fr.workspace_id = t.workspace_id
+                         AND fr.observed_at_ms BETWEEN t.started_at_ms AND COALESCE(t.ended_at_ms, t.started_at_ms)
+                   )
+             )
+             WHERE rn > ?1 AND end_ts < ?2
+         )",
+        params![ZERO_EDIT_TURNS_KEEP_PER_TERM, zero_edit_cutoff_ms],
+    )?;
+
+    // 4. Per-workspace turn cap (never deleting live working/blocked turns)
+    stats.turns_deleted += tx.execute(
+        "DELETE FROM agent_turns
+         WHERE id IN (
+             SELECT id FROM (
+                 SELECT id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY workspace_id
+                            ORDER BY started_at_ms DESC, id DESC
+                        ) AS rn
+                 FROM agent_turns
+                 WHERE status NOT IN ('working', 'blocked')
+             )
+             WHERE rn > ?1
+         )",
+        params![max_turns_per_ws as i64],
+    )?;
+
+    // 5. Per-file revision cap (keep latest + top 30, evicting noisy poll/tick revisions first)
+    stats.revisions_deleted += tx.execute(
+        "DELETE FROM file_revisions
+         WHERE id IN (
+             SELECT id FROM (
+                 SELECT id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY workspace_id, rel_path
+                            ORDER BY
+                                CASE WHEN is_latest = 1 THEN 0 ELSE 1 END ASC,
+                                CASE WHEN source IN ('tree_poll', 'checkpoint_tick', 'poll') THEN 1 ELSE 0 END ASC,
+                                observed_at_ms DESC,
+                                id DESC
+                        ) AS keep_rn
+                 FROM (
+                     SELECT id, workspace_id, rel_path, source, observed_at_ms,
+                            CASE WHEN ROW_NUMBER() OVER (
+                                PARTITION BY workspace_id, rel_path
+                                ORDER BY observed_at_ms DESC, id DESC
+                            ) = 1 THEN 1 ELSE 0 END AS is_latest
+                     FROM file_revisions
+                 )
+             )
+             WHERE keep_rn > ?1
+         )",
+        params![MAX_REVISIONS_PER_FILE as i64],
+    )?;
+
+    // 6. depot_rev_blobs LRU cap (keep 500 most recently fetched)
+    stats.depot_blobs_deleted += tx.execute(
+        "DELETE FROM depot_rev_blobs
+         WHERE rowid IN (
+             SELECT rowid FROM (
+                 SELECT rowid,
+                        ROW_NUMBER() OVER (
+                            ORDER BY fetched_at_ms DESC, rowid DESC
+                        ) AS rn
+                 FROM depot_rev_blobs
+             )
+             WHERE rn > ?1
+         )",
+        params![MAX_DEPOT_REV_BLOBS as i64],
+    )?;
+
+    // 7. Stale non-recent operational table bounds (30 days; never touch active overlaps,
+    // pending/approved approvals, workspaces, changelists, or hash-chained audit_events)
+    if let Some(ops_cutoff_dt) =
+        DateTime::<Utc>::from_timestamp_millis(now_ms.saturating_sub(STALE_OPS_RETENTION_MS))
+    {
+        let ops_cutoff = ops_cutoff_dt.to_rfc3339();
+        stats.stale_overlaps_deleted += tx.execute(
+            "DELETE FROM overlap_events
+             WHERE resolved_at IS NOT NULL AND resolved_at < ?1",
+            params![ops_cutoff],
+        )?;
+        stats.stale_approvals_deleted += tx.execute(
+            "DELETE FROM policy_approvals
+             WHERE status IN ('consumed', 'denied')
+               AND COALESCE(decided_at, created_at) < ?1",
+            params![ops_cutoff],
+        )?;
+    }
+
+    // 8. GC unreferenced content_blobs
+    stats.blobs_deleted += gc_unreferenced_blobs_tx(tx)?;
+
+    // 9. Hard storage budget enforcement
+    if max_storage_bytes > 0 {
+        // Stage A: evict oldest 50% of depot_rev_blobs + GC until empty or under budget
+        while blob_bytes_tx(tx)? > max_storage_bytes {
+            let depot_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM depot_rev_blobs",
+                [],
+                |r| r.get(0),
+            )?;
+            if depot_count <= 0 {
+                break;
+            }
+            let to_delete = ((depot_count + 1) / 2).max(1);
+            let deleted = tx.execute(
+                "DELETE FROM depot_rev_blobs
+                 WHERE rowid IN (
+                     SELECT rowid FROM depot_rev_blobs
+                     ORDER BY fetched_at_ms ASC, rowid ASC
+                     LIMIT ?1
+                 )",
+                params![to_delete],
+            )?;
+            if deleted == 0 {
+                break;
+            }
+            stats.depot_blobs_deleted += deleted;
+            stats.blobs_deleted += gc_unreferenced_blobs_tx(tx)?;
+        }
+
+        // Stage B: evict oldest file_revisions (always preserving single latest per
+        // (workspace_id, rel_path) AND any revision belonging to newest/live turn per workspace)
+        while blob_bytes_tx(tx)? > max_storage_bytes {
+            let evictable_ids: Vec<i64> = {
+                let mut stmt = tx.prepare(
+                    "SELECT fr.id
+                     FROM (
+                         SELECT id, workspace_id, rel_path, observed_at_ms,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY workspace_id, rel_path
+                                    ORDER BY observed_at_ms DESC, id DESC
+                                ) AS latest_rn
+                         FROM file_revisions
+                     ) fr
+                     WHERE fr.latest_rn > 1
+                       AND NOT EXISTS (
+                           SELECT 1
+                           FROM (
+                               SELECT id, workspace_id, started_at_ms, ended_at_ms, status,
+                                      ROW_NUMBER() OVER (
+                                          PARTITION BY workspace_id
+                                          ORDER BY started_at_ms DESC, id DESC
+                                      ) AS ws_rn
+                               FROM agent_turns
+                               WHERE workspace_id IS NOT NULL
+                           ) pt
+                           WHERE pt.workspace_id = fr.workspace_id
+                             AND (pt.ws_rn = 1 OR pt.status IN ('working', 'blocked'))
+                             AND fr.observed_at_ms >= pt.started_at_ms
+                             AND (pt.ended_at_ms IS NULL OR fr.observed_at_ms <= pt.ended_at_ms)
+                       )
+                     ORDER BY fr.observed_at_ms ASC, fr.id ASC",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    ids.push(row?);
+                }
+                ids
+            };
+            if evictable_ids.is_empty() {
+                break;
+            }
+            let batch_len = ((evictable_ids.len() + 1) / 2).max(1);
+            let mut deleted = 0usize;
+            for id in evictable_ids.into_iter().take(batch_len) {
+                deleted += tx.execute("DELETE FROM file_revisions WHERE id = ?1", params![id])?;
+            }
+            if deleted == 0 {
+                break;
+            }
+            stats.revisions_deleted += deleted;
+            stats.blobs_deleted += gc_unreferenced_blobs_tx(tx)?;
+        }
+
+        // Stage C: evict oldest completed agent_turns (never working/blocked, always preserving
+        // at least the 1 most recent completed turn per workspace_id) + GC
+        while blob_bytes_tx(tx)? > max_storage_bytes {
+            let oldest_evictable_turn: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM (
+                         SELECT id, started_at_ms,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY workspace_id
+                                    ORDER BY started_at_ms DESC, id DESC
+                                ) AS rn
+                         FROM agent_turns
+                         WHERE status NOT IN ('working', 'blocked')
+                     )
+                     WHERE rn > 1
+                     ORDER BY started_at_ms ASC, id ASC
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(turn_id) = oldest_evictable_turn else {
+                break;
+            };
+            let deleted = tx.execute(
+                "DELETE FROM agent_turns WHERE id = ?1",
+                params![turn_id],
+            )?;
+            if deleted == 0 {
+                break;
+            }
+            stats.turns_deleted += deleted;
+            stats.blobs_deleted += gc_unreferenced_blobs_tx(tx)?;
+        }
+    }
+
+    stats.remaining_blob_bytes = blob_bytes_tx(tx)?;
+    Ok(stats)
+}
+
+fn gc_unreferenced_blobs_tx(tx: &Transaction<'_>) -> Result<usize> {
+    let deleted = tx.execute(
+        "DELETE FROM content_blobs
+         WHERE NOT EXISTS (SELECT 1 FROM file_revisions fr WHERE fr.blob_sha = content_blobs.sha256)
+           AND NOT EXISTS (SELECT 1 FROM depot_rev_blobs dr WHERE dr.blob_sha = content_blobs.sha256)
+           AND NOT EXISTS (SELECT 1 FROM turn_file_baselines tb WHERE tb.baseline_sha = content_blobs.sha256)",
+        [],
+    )?;
+    Ok(deleted)
+}
+
+fn blob_bytes_tx(tx: &Transaction<'_>) -> Result<i64> {
+    let total: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(byte_len), 0) FROM content_blobs",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(total)
+}
+
+fn row_to_depot_rev_blob(r: &rusqlite::Row<'_>) -> rusqlite::Result<DepotRevBlobRecord> {
+    Ok(DepotRevBlobRecord {
+        depot_path: r.get(0)?,
+        have_rev: r.get(1)?,
+        blob_sha: r.get(2)?,
+        is_binary: r.get::<_, i64>(3)? != 0,
+        byte_len: r.get(4)?,
+        fetched_at_ms: r.get(5)?,
+    })
+}
+
+fn row_to_file_revision(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRevisionRecord> {
+    Ok(FileRevisionRecord {
+        id: r.get(0)?,
+        workspace_id: r.get(1)?,
+        depot_path: r.get(2)?,
+        rel_path: r.get(3)?,
+        local_path: r.get(4)?,
+        blob_sha: r.get(5)?,
+        existed: r.get::<_, i64>(6)? != 0,
+        is_binary: r.get::<_, i64>(7)? != 0,
+        mtime_ms: r.get(8)?,
+        byte_len: r.get(9)?,
+        observed_at_ms: r.get(10)?,
+        terminal_id: r.get(11)?,
+        turn_num: r.get(12)?,
+        source: r.get(13)?,
+    })
+}
+
+fn row_to_agent_turn(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTurnRecord> {
+    Ok(AgentTurnRecord {
+        id: r.get(0)?,
+        terminal_id: r.get(1)?,
+        agent_name: r.get(2)?,
+        workspace_id: r.get(3)?,
+        raw_turn_start: r.get(4)?,
+        raw_turn_end: r.get(5)?,
+        logical_turn: r.get(6)?,
+        status: r.get(7)?,
+        end_state: r.get(8)?,
+        started_at_ms: r.get(9)?,
+        ended_at_ms: r.get(10)?,
+    })
+}
+
+fn row_to_turn_file_baseline(r: &rusqlite::Row<'_>) -> rusqlite::Result<TurnFileBaselineRecord> {
+    Ok(TurnFileBaselineRecord {
+        turn_id: r.get(0)?,
+        rel_path: r.get(1)?,
+        depot_path: r.get(2)?,
+        local_path: r.get(3)?,
+        baseline_sha: r.get(4)?,
+        existed: r.get::<_, i64>(5)? != 0,
+    })
 }
 
 fn row_to_cl(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChangelistRecord> {
@@ -1105,6 +2383,17 @@ mod tests {
         let store = Store { conn };
         store.migrate().unwrap();
 
+        let auto_vac: i64 = store
+            .conn
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        assert_eq!(auto_vac, 2, "version==0 legacy DB must upgrade to INCREMENTAL auto_vacuum");
+        let uv: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, SCHEMA_VERSION);
+
         let ws = sample_ws("ws-1", "client_1", "worker");
         store.upsert_workspace(&ws).unwrap();
         store
@@ -1269,5 +2558,1500 @@ mod tests {
         let overlaps = store.recompute_local_overlaps().unwrap();
         assert_eq!(overlaps.len(), 1);
         assert_eq!(overlaps[0].depot_path, "//depot/Game/Bar.cpp");
+    }
+
+    #[test]
+    fn test_migrate_user_version_and_idempotency() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            let ver: i64 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            let fk: i64 = store
+                .conn
+                .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                .unwrap();
+            let sync: i64 = store
+                .conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, SCHEMA_VERSION);
+            assert_eq!(fk, 1);
+            assert_eq!(sync, 1); // NORMAL
+
+            // Re-running migrate on an already-migrated DB is idempotent
+            store.migrate().unwrap();
+            let ver2: i64 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver2, SCHEMA_VERSION);
+        }
+        // Re-opening from disk preserves schema version and sets connection pragmas
+        let reopened = Store::open(&db_path).unwrap();
+        let ver: i64 = reopened
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        let fk: i64 = reopened
+            .conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        let sync: i64 = reopened
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        assert_eq!(fk, 1);
+        assert_eq!(sync, 1);
+    }
+
+    #[test]
+    fn test_content_blob_dedup_and_depot_rev_cache() {
+        let store = Store::open_in_memory().unwrap();
+        let payload = b"int main() { return 0; }\n";
+        let sha1 = store.put_content_blob(payload).unwrap();
+        let sha2 = store.put_content_blob(payload).unwrap();
+        assert_eq!(sha1, sha2);
+
+        let count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM content_blobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            store.get_content_blob(&sha1).unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
+        assert!(store.get_content_blob("deadbeef").unwrap().is_none());
+
+        let rec = DepotRevBlobRecord {
+            depot_path: "//depot/Game/Source/Player.cpp".into(),
+            have_rev: 7,
+            blob_sha: Some(sha1.clone()),
+            is_binary: false,
+            byte_len: payload.len() as i64,
+            fetched_at_ms: 1_000,
+        };
+        store.put_depot_rev_blob(&rec).unwrap();
+
+        // Exact lookup
+        let got_exact = store
+            .get_depot_rev_blob("//depot/Game/Source/Player.cpp", 7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_exact.blob_sha.as_deref(), Some(sha1.as_str()));
+        assert_eq!(got_exact.byte_len, payload.len() as i64);
+
+        // Case-insensitive fallback lookup
+        let got_ci = store
+            .get_depot_rev_blob("//depot/game/source/player.cpp", 7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_ci.depot_path, "//depot/Game/Source/Player.cpp");
+        assert!(store
+            .get_depot_rev_blob("//depot/Game/Source/Player.cpp", 8)
+            .unwrap()
+            .is_none());
+
+        // INSERT OR REPLACE updates existing entry
+        let updated = DepotRevBlobRecord {
+            fetched_at_ms: 2_500,
+            ..rec
+        };
+        store.put_depot_rev_blob(&updated).unwrap();
+        let got_updated = store
+            .get_depot_rev_blob("//depot/Game/Source/Player.cpp", 7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_updated.fetched_at_ms, 2_500);
+    }
+
+    #[test]
+    fn test_file_revisions_queries_and_distinct_paths() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        let s1 = store.put_content_blob(b"v1").unwrap();
+        let s2 = store.put_content_blob(b"v2").unwrap();
+        let s3 = store.put_content_blob(b"other").unwrap();
+
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: "ws-1".into(),
+                depot_path: None,
+                rel_path: "src/a.rs".into(),
+                local_path: "/tmp/ws-1/src/a.rs".into(),
+                blob_sha: Some(s1.clone()),
+                existed: true,
+                is_binary: false,
+                mtime_ms: 100,
+                byte_len: 2,
+                observed_at_ms: 1_000,
+                terminal_id: Some("term-1".into()),
+                turn_num: Some(1),
+                source: "poll".into(),
+            })
+            .unwrap();
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: "ws-1".into(),
+                depot_path: Some("//depot/Game/src/a.rs".into()),
+                rel_path: "src/a.rs".into(),
+                local_path: "/tmp/ws-1/src/a.rs".into(),
+                blob_sha: Some(s2.clone()),
+                existed: true,
+                is_binary: false,
+                mtime_ms: 200,
+                byte_len: 2,
+                observed_at_ms: 2_000,
+                terminal_id: Some("term-2".into()),
+                turn_num: Some(2),
+                source: "turn_end".into(),
+            })
+            .unwrap();
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: "ws-1".into(),
+                depot_path: Some("//depot/Game/src/b.rs".into()),
+                rel_path: "src/b.rs".into(),
+                local_path: "/tmp/ws-1/src/b.rs".into(),
+                blob_sha: Some(s3.clone()),
+                existed: true,
+                is_binary: false,
+                mtime_ms: 150,
+                byte_len: 5,
+                observed_at_ms: 1_500,
+                terminal_id: Some("term-1".into()),
+                turn_num: Some(1),
+                source: "poll".into(),
+            })
+            .unwrap();
+
+        let latest_a = store.latest_file_revision("ws-1", "src/a.rs").unwrap().unwrap();
+        assert_eq!(latest_a.blob_sha.as_deref(), Some(s2.as_str()));
+
+        let at_1500 = store
+            .latest_file_revision_at_or_before("ws-1", "src/a.rs", 1_500)
+            .unwrap()
+            .unwrap();
+        assert_eq!(at_1500.blob_sha.as_deref(), Some(s1.as_str()));
+        assert!(store
+            .latest_file_revision_at_or_before("ws-1", "src/a.rs", 999)
+            .unwrap()
+            .is_none());
+
+        let all_recent = store.list_recent_file_revisions("ws-1", 1_000, None).unwrap();
+        assert_eq!(all_recent.len(), 3);
+        assert_eq!(all_recent[0].observed_at_ms, 1_000);
+        assert_eq!(all_recent[1].observed_at_ms, 1_500);
+        assert_eq!(all_recent[2].observed_at_ms, 2_000);
+
+        let term1_recent = store
+            .list_recent_file_revisions("ws-1", 1_000, Some("term-1"))
+            .unwrap();
+        assert_eq!(term1_recent.len(), 2);
+        assert_eq!(term1_recent[0].rel_path, "src/a.rs");
+        assert_eq!(term1_recent[1].rel_path, "src/b.rs");
+
+        let distinct = store.list_distinct_recent_paths("ws-1", 1_000).unwrap();
+        assert_eq!(distinct.len(), 2);
+        assert_eq!(distinct[0].0, "src/a.rs");
+        assert_eq!(distinct[0].1.as_deref(), Some("//depot/Game/src/a.rs"));
+        assert_eq!(distinct[1].0, "src/b.rs");
+    }
+
+    #[test]
+    fn test_blocked_turn_coalescing_preserves_baselines() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        let ws2 = sample_ws("ws-2", "client_2", "worker");
+        store.upsert_workspace(&ws).unwrap();
+        store.upsert_workspace(&ws2).unwrap();
+
+        let pre_sha = store.put_content_blob(b"original before block").unwrap();
+        let mid_sha = store.put_content_blob(b"modified during block").unwrap();
+        let other_sha = store.put_content_blob(b"new file").unwrap();
+
+        // Start logical turn 1
+        let (t1, created) = store
+            .begin_or_continue_turn("term-1", "claude", Some("ws-1"), 1, 10_000, 60_000)
+            .unwrap();
+        assert!(created);
+        assert_eq!(t1.logical_turn, 1);
+        assert_eq!(t1.status, "working");
+
+        store
+            .upsert_turn_baselines(
+                t1.id,
+                &[TurnFileBaselineRecord {
+                    turn_id: t1.id,
+                    rel_path: "src/foo.cpp".into(),
+                    depot_path: Some("//depot/Game/src/foo.cpp".into()),
+                    local_path: "/tmp/ws-1/src/foo.cpp".into(),
+                    baseline_sha: Some(pre_sha.clone()),
+                    existed: true,
+                }],
+            )
+            .unwrap();
+
+        // Turn pauses as blocked (e.g., approval prompt)
+        let blocked = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 1, "blocked", 20_000)
+            .unwrap();
+        assert_eq!(blocked.id, t1.id);
+        assert_eq!(blocked.status, "blocked");
+        assert_eq!(blocked.end_state.as_deref(), Some("blocked"));
+        assert_eq!(blocked.ended_at_ms, Some(20_000));
+
+        // Agent resumes within blocked_coalesce_ms (25_000 - 20_000 = 5_000 <= 60_000)
+        let (resumed, created2) = store
+            .begin_or_continue_turn("term-1", "claude", Some("ws-1"), 2, 25_000, 60_000)
+            .unwrap();
+        assert!(!created2);
+        assert_eq!(resumed.id, t1.id);
+        assert_eq!(resumed.logical_turn, 1);
+        assert_eq!(resumed.started_at_ms, 10_000);
+        assert_eq!(resumed.status, "working");
+        assert_eq!(resumed.end_state, None);
+        assert_eq!(resumed.ended_at_ms, None);
+
+        // Attempting to overwrite existing baseline uses INSERT OR IGNORE, preserving pre-block baseline
+        store
+            .upsert_turn_baselines(
+                resumed.id,
+                &[
+                    TurnFileBaselineRecord {
+                        turn_id: resumed.id,
+                        rel_path: "src/foo.cpp".into(),
+                        depot_path: Some("//depot/Game/src/foo.cpp".into()),
+                        local_path: "/tmp/ws-1/src/foo.cpp".into(),
+                        baseline_sha: Some(mid_sha.clone()),
+                        existed: true,
+                    },
+                    TurnFileBaselineRecord {
+                        turn_id: resumed.id,
+                        rel_path: "src/bar.cpp".into(),
+                        depot_path: None,
+                        local_path: "/tmp/ws-1/src/bar.cpp".into(),
+                        baseline_sha: Some(other_sha.clone()),
+                        existed: false,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let baselines = store.list_turn_baselines(resumed.id).unwrap();
+        assert_eq!(baselines.len(), 2);
+        assert_eq!(baselines[0].rel_path, "src/bar.cpp");
+        assert_eq!(baselines[0].baseline_sha.as_deref(), Some(other_sha.as_str()));
+        assert!(!baselines[0].existed);
+        assert_eq!(baselines[1].rel_path, "src/foo.cpp");
+        assert_eq!(baselines[1].baseline_sha.as_deref(), Some(pre_sha.as_str()));
+
+        // Finish as blocked again, then resume AFTER coalesce window -> starts logical turn 2
+        store
+            .finish_turn("term-1", "claude", Some("ws-1"), 2, "blocked", 30_000)
+            .unwrap();
+        let (t2, created3) = store
+            .begin_or_continue_turn("term-1", "claude", Some("ws-1"), 3, 100_000, 60_000)
+            .unwrap();
+        assert!(created3);
+        assert_ne!(t2.id, t1.id);
+        assert_eq!(t2.logical_turn, 2);
+
+        // Finish as blocked in ws-1, then resume immediately in ws-2 -> different workspace starts logical turn 3
+        store
+            .finish_turn("term-1", "claude", Some("ws-1"), 3, "blocked", 101_000)
+            .unwrap();
+        let (t3, created4) = store
+            .begin_or_continue_turn("term-1", "claude", Some("ws-2"), 4, 102_000, 60_000)
+            .unwrap();
+        assert!(created4);
+        assert_eq!(t3.logical_turn, 3);
+        assert_eq!(t3.workspace_id.as_deref(), Some("ws-2"));
+    }
+
+    #[test]
+    fn test_turn_begin_and_finish_idempotency() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        // First begin with empty agent_name and None workspace_id
+        let (t1, created1) = store
+            .begin_or_continue_turn("term-1", "", None, 1, 1_000, 30_000)
+            .unwrap();
+        assert!(created1);
+        assert_eq!(t1.agent_name, "");
+        assert_eq!(t1.workspace_id, None);
+
+        // Duplicate begin while working returns same turn (created=false) and backfills metadata
+        let (t1_dup, created2) = store
+            .begin_or_continue_turn("term-1", "codex", Some("ws-1"), 1, 1_500, 30_000)
+            .unwrap();
+        assert!(!created2);
+        assert_eq!(t1_dup.id, t1.id);
+        assert_eq!(t1_dup.agent_name, "codex");
+        assert_eq!(t1_dup.workspace_id.as_deref(), Some("ws-1"));
+
+        // Finish turn 1
+        let f1 = store
+            .finish_turn("term-1", "codex", Some("ws-1"), 1, "completed", 2_000)
+            .unwrap();
+        assert_eq!(f1.id, t1.id);
+        assert_eq!(f1.status, "completed");
+        assert_eq!(f1.raw_turn_end, Some(1));
+
+        // Duplicate finish with same raw_turn and end_state is idempotent
+        let f1_dup = store
+            .finish_turn("term-1", "codex", Some("ws-1"), 1, "completed", 2_500)
+            .unwrap();
+        assert_eq!(f1_dup.id, f1.id);
+        assert_eq!(f1_dup.ended_at_ms, Some(2_000));
+
+        // Duplicate finish with same positive raw_turn even with different end_state is idempotent
+        let f1_dup2 = store
+            .finish_turn("term-1", "codex", Some("ws-1"), 1, "idle", 2_600)
+            .unwrap();
+        assert_eq!(f1_dup2.id, f1.id);
+
+        // Finish with new raw_turn when no working turn exists creates completed turn 2
+        let f2 = store
+            .finish_turn("term-1", "codex", Some("ws-1"), 2, "completed", 3_000)
+            .unwrap();
+        assert_ne!(f2.id, f1.id);
+        assert_eq!(f2.logical_turn, 2);
+        assert_eq!(f2.started_at_ms, 3_000);
+        assert_eq!(f2.ended_at_ms, Some(3_000));
+
+        // Verify get_turn_by_id & list_turns DESC ordering
+        let fetched = store.get_turn_by_id(f2.id).unwrap().unwrap();
+        assert_eq!(fetched.logical_turn, 2);
+        let turns = store.list_turns(Some("term-1"), Some("ws-1"), 10).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].id, f2.id);
+        assert_eq!(turns[1].id, f1.id);
+    }
+
+    #[test]
+    fn test_finish_turn_zero_turn_race_coalescing() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        // Order A: hc finishes with raw_turn=1 first, then Stop hook fires with raw_turn=0 50ms later
+        let (ta, created_a) = store
+            .begin_or_continue_turn("term-a", "claude", Some("ws-1"), 1, 10_000, 60_000)
+            .unwrap();
+        assert!(created_a);
+        let fa_hc = store
+            .finish_turn("term-a", "claude", Some("ws-1"), 1, "completed", 20_000)
+            .unwrap();
+        let fa_stop = store
+            .finish_turn("term-a", "claude", Some("ws-1"), 0, "done", 20_050)
+            .unwrap();
+        assert_eq!(fa_hc.id, ta.id);
+        assert_eq!(fa_stop.id, ta.id);
+        assert_eq!(fa_stop.raw_turn_end, Some(1));
+        let turns_a = store.list_turns(Some("term-a"), Some("ws-1"), 10).unwrap();
+        assert_eq!(turns_a.len(), 1);
+        assert_eq!(turns_a[0].raw_turn_end, Some(1));
+
+        // Order B: Stop hook finishes with raw_turn=0 first, then hc fires with raw_turn=1 50ms later
+        let (tb, created_b) = store
+            .begin_or_continue_turn("term-b", "claude", Some("ws-1"), 1, 10_000, 60_000)
+            .unwrap();
+        assert!(created_b);
+        let fb_stop = store
+            .finish_turn("term-b", "claude", Some("ws-1"), 0, "done", 20_000)
+            .unwrap();
+        assert_eq!(fb_stop.id, tb.id);
+        assert_eq!(fb_stop.raw_turn_end, Some(0));
+        let fb_hc = store
+            .finish_turn("term-b", "claude", Some("ws-1"), 1, "completed", 20_050)
+            .unwrap();
+        assert_eq!(fb_hc.id, tb.id);
+        assert_eq!(fb_hc.raw_turn_end, Some(1));
+        let turns_b = store.list_turns(Some("term-b"), Some("ws-1"), 10).unwrap();
+        assert_eq!(turns_b.len(), 1);
+        assert_eq!(turns_b[0].raw_turn_end, Some(1));
+
+        // Later distinct turn (> 10_000ms after turn end) still records normally
+        let fa_later = store
+            .finish_turn("term-a", "claude", Some("ws-1"), 0, "done", 35_000)
+            .unwrap();
+        assert_ne!(fa_later.id, ta.id);
+        assert_eq!(fa_later.logical_turn, 2);
+        let turns_a_after = store.list_turns(Some("term-a"), Some("ws-1"), 10).unwrap();
+        assert_eq!(turns_a_after.len(), 2);
+
+        let fb_later = store
+            .finish_turn("term-b", "claude", Some("ws-1"), 2, "completed", 35_000)
+            .unwrap();
+        assert_ne!(fb_later.id, tb.id);
+        assert_eq!(fb_later.logical_turn, 2);
+        let turns_b_after = store.list_turns(Some("term-b"), Some("ws-1"), 10).unwrap();
+        assert_eq!(turns_b_after.len(), 2);
+
+        // Stop-hook-only mode (raw_turn = 0, end_state = "done", no positive raw_turn):
+        // duplicate within <= 10_000ms coalesces, while a subsequent turn > 10_000ms later creates logical turn #2
+        let s1 = store
+            .finish_turn("term-stop-only", "claude", Some("ws-1"), 0, "done", 100_000)
+            .unwrap();
+        assert_eq!(s1.logical_turn, 1);
+        assert_eq!(s1.raw_turn_end, Some(0));
+        let s1_dup = store
+            .finish_turn("term-stop-only", "claude", Some("ws-1"), 0, "done", 105_000)
+            .unwrap();
+        assert_eq!(s1_dup.id, s1.id);
+        assert_eq!(s1_dup.logical_turn, 1);
+        let s2 = store
+            .finish_turn("term-stop-only", "claude", Some("ws-1"), 0, "done", 400_000)
+            .unwrap();
+        assert_ne!(s2.id, s1.id);
+        assert_eq!(s2.logical_turn, 2);
+        let s3 = store
+            .finish_turn("term-stop-only", "claude", Some("ws-1"), 0, "done", 420_000)
+            .unwrap();
+        assert_ne!(s3.id, s2.id);
+        assert_eq!(s3.logical_turn, 3);
+        let stop_only_turns = store
+            .list_turns(Some("term-stop-only"), Some("ws-1"), 10)
+            .unwrap();
+        assert_eq!(stop_only_turns.len(), 3);
+        assert_eq!(stop_only_turns[0].logical_turn, 3);
+        assert_eq!(stop_only_turns[1].logical_turn, 2);
+        assert_eq!(stop_only_turns[2].logical_turn, 1);
+    }
+
+    #[test]
+    fn test_prune_recent_history_gc_unreferenced_blobs() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        let hour_ms: i64 = 3_600_000;
+        let now_ms: i64 = 100 * hour_ms;
+        let old_ms: i64 = now_ms - 72 * hour_ms; // older than 48h
+        let fresh_ms: i64 = now_ms - 2 * hour_ms; // within 48h
+
+        let blob_orphan = store.put_content_blob(b"orphan").unwrap();
+        let blob_old_rev = store.put_content_blob(b"old rev").unwrap();
+        let blob_fresh_rev = store.put_content_blob(b"fresh rev").unwrap();
+        let blob_old_depot = store.put_content_blob(b"old depot").unwrap();
+        let blob_fresh_depot = store.put_content_blob(b"fresh depot").unwrap();
+        let blob_pruned_turn = store.put_content_blob(b"pruned turn baseline").unwrap();
+        let blob_kept_turn = store.put_content_blob(b"kept turn baseline").unwrap();
+
+        // 1 old turn + 3 fresh turns (with max_turns_per_ws = 2, oldest fresh turn is also pruned)
+        let t_old = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 1, "completed", old_ms)
+            .unwrap();
+        let t_f1 = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 2, "completed", fresh_ms)
+            .unwrap();
+        let t_f2 = store
+            .finish_turn(
+                "term-1",
+                "claude",
+                Some("ws-1"),
+                3,
+                "completed",
+                fresh_ms + 1_000,
+            )
+            .unwrap();
+        let t_f3 = store
+            .finish_turn(
+                "term-1",
+                "claude",
+                Some("ws-1"),
+                4,
+                "completed",
+                fresh_ms + 2_000,
+            )
+            .unwrap();
+
+        store
+            .upsert_turn_baselines(
+                t_f1.id,
+                &[TurnFileBaselineRecord {
+                    turn_id: t_f1.id,
+                    rel_path: "a.cpp".into(),
+                    depot_path: None,
+                    local_path: "/tmp/ws-1/a.cpp".into(),
+                    baseline_sha: Some(blob_pruned_turn.clone()),
+                    existed: true,
+                }],
+            )
+            .unwrap();
+        store
+            .upsert_turn_baselines(
+                t_f3.id,
+                &[TurnFileBaselineRecord {
+                    turn_id: t_f3.id,
+                    rel_path: "b.cpp".into(),
+                    depot_path: None,
+                    local_path: "/tmp/ws-1/b.cpp".into(),
+                    baseline_sha: Some(blob_kept_turn.clone()),
+                    existed: true,
+                }],
+            )
+            .unwrap();
+
+        // Old & fresh file revisions
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: "ws-1".into(),
+                depot_path: None,
+                rel_path: "old.cpp".into(),
+                local_path: "/tmp/ws-1/old.cpp".into(),
+                blob_sha: Some(blob_old_rev.clone()),
+                existed: true,
+                is_binary: false,
+                mtime_ms: old_ms,
+                byte_len: 7,
+                observed_at_ms: old_ms,
+                terminal_id: None,
+                turn_num: None,
+                source: "poll".into(),
+            })
+            .unwrap();
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: "ws-1".into(),
+                depot_path: None,
+                rel_path: "fresh.cpp".into(),
+                local_path: "/tmp/ws-1/fresh.cpp".into(),
+                blob_sha: Some(blob_fresh_rev.clone()),
+                existed: true,
+                is_binary: false,
+                mtime_ms: fresh_ms,
+                byte_len: 9,
+                observed_at_ms: fresh_ms,
+                terminal_id: None,
+                turn_num: None,
+                source: "poll".into(),
+            })
+            .unwrap();
+
+        // Old & fresh depot rev blobs
+        store
+            .put_depot_rev_blob(&DepotRevBlobRecord {
+                depot_path: "//depot/Game/Old.cpp".into(),
+                have_rev: 1,
+                blob_sha: Some(blob_old_depot.clone()),
+                is_binary: false,
+                byte_len: 9,
+                fetched_at_ms: old_ms,
+            })
+            .unwrap();
+        store
+            .put_depot_rev_blob(&DepotRevBlobRecord {
+                depot_path: "//depot/Game/Fresh.cpp".into(),
+                have_rev: 1,
+                blob_sha: Some(blob_fresh_depot.clone()),
+                is_binary: false,
+                byte_len: 11,
+                fetched_at_ms: fresh_ms,
+            })
+            .unwrap();
+
+        let deleted = store.prune_recent_history(48, 2, now_ms).unwrap();
+        assert!(deleted > 0);
+
+        // Surviving turns: only t_f3 and t_f2
+        let remaining_turns = store.list_turns(None, Some("ws-1"), 10).unwrap();
+        assert_eq!(remaining_turns.len(), 2);
+        assert_eq!(remaining_turns[0].id, t_f3.id);
+        assert_eq!(remaining_turns[1].id, t_f2.id);
+        assert!(store.get_turn_by_id(t_old.id).unwrap().is_none());
+        assert!(store.get_turn_by_id(t_f1.id).unwrap().is_none());
+        assert!(store.list_turn_baselines(t_f1.id).unwrap().is_empty());
+        assert_eq!(store.list_turn_baselines(t_f3.id).unwrap().len(), 1);
+
+        // Surviving revisions & depot cache
+        assert!(store.latest_file_revision("ws-1", "old.cpp").unwrap().is_none());
+        assert!(store.latest_file_revision("ws-1", "fresh.cpp").unwrap().is_some());
+        assert!(store
+            .get_depot_rev_blob("//depot/Game/Old.cpp", 1)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_depot_rev_blob("//depot/Game/Fresh.cpp", 1)
+            .unwrap()
+            .is_some());
+
+        // Garbage-collected unreferenced blobs vs surviving referenced blobs
+        assert!(store.get_content_blob(&blob_orphan).unwrap().is_none());
+        assert!(store.get_content_blob(&blob_old_rev).unwrap().is_none());
+        assert!(store.get_content_blob(&blob_old_depot).unwrap().is_none());
+        assert!(store.get_content_blob(&blob_pruned_turn).unwrap().is_none());
+
+        assert!(store.get_content_blob(&blob_fresh_rev).unwrap().is_some());
+        assert!(store.get_content_blob(&blob_fresh_depot).unwrap().is_some());
+        assert!(store.get_content_blob(&blob_kept_turn).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_migrate_v2_to_v3_creates_maintenance_meta_and_incremental_vacuum() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v2_upgrade.db");
+        {
+            // Simulate a fresh v3 DB having auto_vacuum = INCREMENTAL (2)
+            let fresh_path = dir.path().join("fresh.db");
+            let fresh = Store::open(&fresh_path).unwrap();
+            let auto_vac: i64 = fresh
+                .conn
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(auto_vac, 2, "new DB should have auto_vacuum = INCREMENTAL (2)");
+            fresh.set_meta("test_key", "v1").unwrap();
+            assert_eq!(fresh.get_meta("test_key").unwrap().as_deref(), Some("v1"));
+            fresh.set_meta("test_key", "v2").unwrap();
+            assert_eq!(fresh.get_meta("test_key").unwrap().as_deref(), Some("v2"));
+        }
+
+        // Simulate an existing v2 DB missing maintenance_meta
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(INIT_SQL).unwrap();
+            conn.execute_batch("DROP TABLE maintenance_meta; PRAGMA user_version = 2;")
+                .unwrap();
+        }
+        let upgraded = Store::open(&db_path).unwrap();
+        let ver: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        assert!(upgraded.get_meta("last_prune_ms").unwrap().is_none());
+        upgraded.set_meta("last_prune_ms", "12345").unwrap();
+        assert_eq!(
+            upgraded.get_meta("last_prune_ms").unwrap().as_deref(),
+            Some("12345")
+        );
+    }
+
+    #[test]
+    fn test_prune_cross_session_ttl_and_abandoned_working_turn_autoclose() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        let hour_ms: i64 = 3_600_000;
+        let day_ms: i64 = 24 * hour_ms;
+        let now_ms: i64 = 20 * day_ms;
+
+        // 5-day-old completed turn (with a baseline so it's not a zero-edit turn) -> survives 7-day (168h) TTL
+        let sha_5d = store.put_content_blob(b"friday edit").unwrap();
+        let t_5d = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 1, "done", now_ms - 5 * day_ms)
+            .unwrap();
+        store
+            .upsert_turn_baselines(
+                t_5d.id,
+                &[TurnFileBaselineRecord {
+                    turn_id: t_5d.id,
+                    rel_path: "src/fri.rs".into(),
+                    depot_path: None,
+                    local_path: "/tmp/ws-1/src/fri.rs".into(),
+                    baseline_sha: Some(sha_5d.clone()),
+                    existed: true,
+                }],
+            )
+            .unwrap();
+
+        // 8-day-old completed turn -> pruned by 7-day TTL
+        let t_8d = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 2, "done", now_ms - 8 * day_ms)
+            .unwrap();
+
+        // Abandoned working turn (>24h old, 30h ago) -> auto-closed as 'abandoned' and kept within 7-day TTL
+        let (t_abandoned, _) = store
+            .begin_or_continue_turn("term-crash", "claude", Some("ws-1"), 1, now_ms - 30 * hour_ms, 0)
+            .unwrap();
+        // Give it a baseline so zero-edit compaction won't delete it right away
+        let sha_ab = store.put_content_blob(b"crashed edit").unwrap();
+        store
+            .upsert_turn_baselines(
+                t_abandoned.id,
+                &[TurnFileBaselineRecord {
+                    turn_id: t_abandoned.id,
+                    rel_path: "src/crash.rs".into(),
+                    depot_path: None,
+                    local_path: "/tmp/ws-1/src/crash.rs".into(),
+                    baseline_sha: Some(sha_ab),
+                    existed: true,
+                }],
+            )
+            .unwrap();
+
+        // Active working turn (2h old) -> stays 'working'
+        let (t_live, _) = store
+            .begin_or_continue_turn("term-live", "claude", Some("ws-1"), 1, now_ms - 2 * hour_ms, 0)
+            .unwrap();
+
+        let stats = store
+            .prune_recent_history_with_budget(168, 50, 32 * 1024 * 1024, now_ms)
+            .unwrap();
+
+        assert_eq!(stats.abandoned_turns_closed, 1);
+        assert!(store.get_turn_by_id(t_5d.id).unwrap().is_some(), "5-day turn should survive 7-day TTL");
+        assert!(store.get_turn_by_id(t_8d.id).unwrap().is_none(), "8-day turn should be pruned");
+
+        let closed = store.get_turn_by_id(t_abandoned.id).unwrap().unwrap();
+        assert_eq!(closed.status, "abandoned");
+        assert_eq!(closed.end_state.as_deref(), Some("abandoned"));
+        assert_eq!(closed.ended_at_ms, Some(closed.started_at_ms));
+
+        let live = store.get_turn_by_id(t_live.id).unwrap().unwrap();
+        assert_eq!(live.status, "working");
+    }
+
+    #[test]
+    fn test_prune_zero_edit_turn_compaction() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        let hour_ms: i64 = 3_600_000;
+        let now_ms: i64 = 100 * hour_ms;
+
+        // 5 zero-edit completed turns >1h old for (ws-1, term-1)
+        let mut zero_ids = Vec::new();
+        for i in 1..=5i64 {
+            let ts = now_ms - (10 - i) * hour_ms; // 9h, 8h, 7h, 6h, 5h ago
+            let t = store
+                .finish_turn("term-1", "claude", Some("ws-1"), i, "done", ts)
+                .unwrap();
+            zero_ids.push(t.id);
+        }
+
+        // 1 older editing turn (12h ago) with a baseline -> must be kept
+        let sha = store.put_content_blob(b"edited").unwrap();
+        let t_edit_base = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 99, "done", now_ms - 12 * hour_ms)
+            .unwrap();
+        store
+            .upsert_turn_baselines(
+                t_edit_base.id,
+                &[TurnFileBaselineRecord {
+                    turn_id: t_edit_base.id,
+                    rel_path: "src/edited.rs".into(),
+                    depot_path: None,
+                    local_path: "/tmp/ws-1/src/edited.rs".into(),
+                    baseline_sha: Some(sha.clone()),
+                    existed: true,
+                }],
+            )
+            .unwrap();
+
+        // 1 older turn (11h ago) with 0 baselines but 1 in-turn file_revision -> must be kept
+        let t_edit_rev = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 100, "done", now_ms - 11 * hour_ms)
+            .unwrap();
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: "ws-1".into(),
+                depot_path: None,
+                rel_path: "src/rev.rs".into(),
+                local_path: "/tmp/ws-1/src/rev.rs".into(),
+                blob_sha: Some(sha),
+                existed: true,
+                is_binary: false,
+                mtime_ms: now_ms - 11 * hour_ms,
+                byte_len: 6,
+                observed_at_ms: now_ms - 11 * hour_ms,
+                terminal_id: Some("term-1".into()),
+                turn_num: Some(100),
+                source: "hook_post".into(),
+            })
+            .unwrap();
+
+        // 1 zero-edit turn <1h old (10m ago) -> never compacted even if >3 total
+        let t_recent_zero = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 6, "done", now_ms - 600_000)
+            .unwrap();
+
+        let stats = store
+            .prune_recent_history_with_budget(168, 50, 32 * 1024 * 1024, now_ms)
+            .unwrap();
+
+        // 6 total zero-edit turns (t_recent_zero + 5 older). Top 3 kept: t_recent_zero, zero_ids[4], zero_ids[3].
+        // Older 3 (>1h old): zero_ids[0], zero_ids[1], zero_ids[2] are deleted.
+        assert_eq!(stats.zero_edit_turns_deleted, 3);
+        assert!(store.get_turn_by_id(zero_ids[0]).unwrap().is_none());
+        assert!(store.get_turn_by_id(zero_ids[1]).unwrap().is_none());
+        assert!(store.get_turn_by_id(zero_ids[2]).unwrap().is_none());
+        assert!(store.get_turn_by_id(zero_ids[3]).unwrap().is_some());
+        assert!(store.get_turn_by_id(zero_ids[4]).unwrap().is_some());
+        assert!(store.get_turn_by_id(t_recent_zero.id).unwrap().is_some());
+        assert!(store.get_turn_by_id(t_edit_base.id).unwrap().is_some());
+        assert!(store.get_turn_by_id(t_edit_rev.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_prune_per_file_revision_cap_and_depot_blob_lru_cap() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        let now_ms: i64 = 10_000_000;
+        let mut important_ids = Vec::new();
+        let mut latest_poll_id = 0i64;
+
+        // Insert 20 turn_end/hook_post revisions + 20 tree_poll revisions (40 total for same file),
+        // with the very newest revision being a tree_poll so we verify latest is ALWAYS kept.
+        for i in 0..20i64 {
+            let sha = store
+                .put_content_blob(format!("important-{i}").as_bytes())
+                .unwrap();
+            let id = store
+                .insert_file_revision(&FileRevisionRecord {
+                    id: 0,
+                    workspace_id: "ws-1".into(),
+                    depot_path: None,
+                    rel_path: "src/hot.rs".into(),
+                    local_path: "/tmp/ws-1/src/hot.rs".into(),
+                    blob_sha: Some(sha),
+                    existed: true,
+                    is_binary: false,
+                    mtime_ms: now_ms - 500_000 + i * 1_000,
+                    byte_len: 12,
+                    observed_at_ms: now_ms - 500_000 + i * 1_000,
+                    terminal_id: Some("term-1".into()),
+                    turn_num: Some(i),
+                    source: if i % 2 == 0 { "turn_end" } else { "hook_post" }.into(),
+                })
+                .unwrap();
+            important_ids.push(id);
+        }
+        for i in 0..20i64 {
+            let sha = store
+                .put_content_blob(format!("poll-{i}").as_bytes())
+                .unwrap();
+            let id = store
+                .insert_file_revision(&FileRevisionRecord {
+                    id: 0,
+                    workspace_id: "ws-1".into(),
+                    depot_path: None,
+                    rel_path: "src/hot.rs".into(),
+                    local_path: "/tmp/ws-1/src/hot.rs".into(),
+                    blob_sha: Some(sha),
+                    existed: true,
+                    is_binary: false,
+                    mtime_ms: now_ms - 200_000 + i * 1_000,
+                    byte_len: 7,
+                    observed_at_ms: now_ms - 200_000 + i * 1_000,
+                    terminal_id: None,
+                    turn_num: None,
+                    source: "tree_poll".into(),
+                })
+                .unwrap();
+            latest_poll_id = id;
+        }
+
+        // Insert 520 depot_rev_blobs
+        let depot_sha = store.put_content_blob(b"depot payload").unwrap();
+        for i in 1..=520i64 {
+            store
+                .put_depot_rev_blob(&DepotRevBlobRecord {
+                    depot_path: format!("//depot/Game/File{i}.cpp"),
+                    have_rev: 1,
+                    blob_sha: Some(depot_sha.clone()),
+                    is_binary: false,
+                    byte_len: 13,
+                    fetched_at_ms: now_ms - 1_000_000 + i,
+                })
+                .unwrap();
+        }
+
+        let stats = store
+            .prune_recent_history_with_budget(168, 50, 32 * 1024 * 1024, now_ms)
+            .unwrap();
+
+        assert_eq!(stats.revisions_deleted, 10);
+        assert_eq!(stats.depot_blobs_deleted, 20);
+
+        let remaining_revs = store.list_recent_file_revisions("ws-1", 0, None).unwrap();
+        assert_eq!(remaining_revs.len(), MAX_REVISIONS_PER_FILE);
+        // All 20 important revisions survived + the single newest tree_poll survived
+        for imp_id in &important_ids {
+            assert!(
+                remaining_revs.iter().any(|r| r.id == *imp_id),
+                "expected important revision #{imp_id} to survive before noisy poll revisions"
+            );
+        }
+        assert!(
+            remaining_revs.iter().any(|r| r.id == latest_poll_id),
+            "expected newest revision to always be preserved"
+        );
+
+        let depot_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM depot_rev_blobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(depot_count, MAX_DEPOT_REV_BLOBS as i64);
+        assert!(store
+            .get_depot_rev_blob("//depot/Game/File1.cpp", 1)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_depot_rev_blob("//depot/Game/File520.cpp", 1)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn test_prune_hard_storage_budget_stage_a_b_c_preserves_latest_and_live() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        let now_ms: i64 = 50_000_000;
+        let mk_blob = |tag: u8, len: usize| -> String {
+            let mut data = vec![tag; len];
+            data[0] = tag;
+            store.put_content_blob(&data).unwrap()
+        };
+
+        // Stage A candidates: 2 depot blobs (1000 bytes each)
+        let sha_dep1 = mk_blob(b'A', 1000);
+        let sha_dep2 = mk_blob(b'B', 1000);
+        store
+            .put_depot_rev_blob(&DepotRevBlobRecord {
+                depot_path: "//depot/Game/D1.cpp".into(),
+                have_rev: 1,
+                blob_sha: Some(sha_dep1.clone()),
+                is_binary: false,
+                byte_len: 1000,
+                fetched_at_ms: now_ms - 50_000,
+            })
+            .unwrap();
+        store
+            .put_depot_rev_blob(&DepotRevBlobRecord {
+                depot_path: "//depot/Game/D2.cpp".into(),
+                have_rev: 1,
+                blob_sha: Some(sha_dep2.clone()),
+                is_binary: false,
+                byte_len: 1000,
+                fetched_at_ms: now_ms - 40_000,
+            })
+            .unwrap();
+
+        // Stage B candidates: 2 old revisions + 1 latest revision of same file (1000 bytes each)
+        let sha_rev_old1 = mk_blob(b'C', 1000);
+        let sha_rev_old2 = mk_blob(b'D', 1000);
+        let sha_rev_latest = mk_blob(b'E', 1000);
+        for (idx, sha) in [(&sha_rev_old1, 1), (&sha_rev_old2, 2), (&sha_rev_latest, 3)]
+            .into_iter()
+            .map(|(s, i)| (i, s))
+        {
+            store
+                .insert_file_revision(&FileRevisionRecord {
+                    id: 0,
+                    workspace_id: "ws-1".into(),
+                    depot_path: None,
+                    rel_path: "src/main.rs".into(),
+                    local_path: "/tmp/ws-1/src/main.rs".into(),
+                    blob_sha: Some(sha.clone()),
+                    existed: true,
+                    is_binary: false,
+                    mtime_ms: now_ms - 30_000 + idx * 1_000,
+                    byte_len: 1000,
+                    observed_at_ms: now_ms - 30_000 + idx * 1_000,
+                    terminal_id: Some("term-1".into()),
+                    turn_num: Some(idx),
+                    source: "turn_end".into(),
+                })
+                .unwrap();
+        }
+
+        // Stage C candidates: 2 older completed turns + 1 newest completed turn + 1 working + 1 blocked (1000 bytes each)
+        let sha_t1 = mk_blob(b'F', 1000);
+        let sha_t2 = mk_blob(b'G', 1000);
+        let sha_t3_newest_done = mk_blob(b'H', 1000);
+        let sha_t_working = mk_blob(b'I', 1000);
+        let sha_t_blocked = mk_blob(b'J', 1000);
+
+        let t1 = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 1, "done", now_ms - 20_000)
+            .unwrap();
+        let t2 = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 2, "done", now_ms - 15_000)
+            .unwrap();
+        let t3 = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 3, "done", now_ms - 10_000)
+            .unwrap();
+        let (t_working, _) = store
+            .begin_or_continue_turn("term-live", "claude", Some("ws-1"), 1, now_ms - 5_000, 0)
+            .unwrap();
+        let (t_blocked_start, _) = store
+            .begin_or_continue_turn("term-blk", "claude", Some("ws-1"), 1, now_ms - 4_000, 0)
+            .unwrap();
+        let t_blocked = store
+            .finish_turn("term-blk", "claude", Some("ws-1"), 1, "blocked", now_ms - 3_000)
+            .unwrap();
+        assert_eq!(t_blocked.id, t_blocked_start.id);
+
+        for (tid, rel, sha) in [
+            (t1.id, "f1.rs", &sha_t1),
+            (t2.id, "f2.rs", &sha_t2),
+            (t3.id, "f3.rs", &sha_t3_newest_done),
+            (t_working.id, "fw.rs", &sha_t_working),
+            (t_blocked.id, "fb.rs", &sha_t_blocked),
+        ] {
+            store
+                .upsert_turn_baselines(
+                    tid,
+                    &[TurnFileBaselineRecord {
+                        turn_id: tid,
+                        rel_path: rel.into(),
+                        depot_path: None,
+                        local_path: format!("/tmp/ws-1/{rel}"),
+                        baseline_sha: Some(sha.clone()),
+                        existed: true,
+                    }],
+                )
+                .unwrap();
+        }
+
+        // Initial total: 10 blobs * 1000 bytes = 10,000 bytes
+        assert_eq!(store.content_blobs_total_bytes().unwrap(), 10_000);
+
+        // Set budget = 4,500 bytes: must evict Stage A (2000), Stage B (2000), and Stage C (t1 + t2 = 2000) -> 4,000 bytes left!
+        // Protected: sha_rev_latest (1000) + t3 newest completed (1000) + t_working (1000) + t_blocked (1000) = 4,000 bytes.
+        let stats = store
+            .prune_recent_history_with_budget(168, 50, 4_500, now_ms)
+            .unwrap();
+
+        assert!(
+            stats.remaining_blob_bytes <= 4_500,
+            "expected remaining bytes <= 4500, got {}",
+            stats.remaining_blob_bytes
+        );
+        assert_eq!(store.content_blobs_total_bytes().unwrap(), 4_000);
+
+        // Stage A evicted
+        assert!(store.get_content_blob(&sha_dep1).unwrap().is_none());
+        assert!(store.get_content_blob(&sha_dep2).unwrap().is_none());
+        // Stage B evicted old revs, preserved latest rev
+        assert!(store.get_content_blob(&sha_rev_old1).unwrap().is_none());
+        assert!(store.get_content_blob(&sha_rev_old2).unwrap().is_none());
+        assert!(store.get_content_blob(&sha_rev_latest).unwrap().is_some());
+        // Stage C evicted t1 & t2, ALWAYS preserved newest completed t3 + working + blocked
+        assert!(store.get_turn_by_id(t1.id).unwrap().is_none());
+        assert!(store.get_turn_by_id(t2.id).unwrap().is_none());
+        assert!(store.get_turn_by_id(t3.id).unwrap().is_some());
+        assert!(store.get_turn_by_id(t_working.id).unwrap().is_some());
+        assert!(store.get_turn_by_id(t_blocked.id).unwrap().is_some());
+        assert!(store.get_content_blob(&sha_t3_newest_done).unwrap().is_some());
+        assert!(store.get_content_blob(&sha_t_working).unwrap().is_some());
+        assert!(store.get_content_blob(&sha_t_blocked).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_maybe_prune_throttling_15m_window() {
+        let store = Store::open_in_memory().unwrap();
+        let t0: i64 = 100_000_000;
+
+        // First call runs maintenance and records last_prune_ms
+        let r1 = store.maybe_prune_recent_history(168, 50, 32, t0).unwrap();
+        assert!(r1.is_some());
+        assert_eq!(
+            store.get_meta("last_prune_ms").unwrap().as_deref(),
+            Some(t0.to_string().as_str())
+        );
+
+        // Call within 15m window skips immediately
+        let r2 = store
+            .maybe_prune_recent_history(168, 50, 32, t0 + PRUNE_INTERVAL_MS - 1)
+            .unwrap();
+        assert!(r2.is_none());
+
+        // Call at/after 15m window runs again
+        let t1 = t0 + PRUNE_INTERVAL_MS;
+        let r3 = store.maybe_prune_recent_history(168, 50, 32, t1).unwrap();
+        assert!(r3.is_some());
+        assert_eq!(
+            store.get_meta("last_prune_ms").unwrap().as_deref(),
+            Some(t1.to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn test_prune_stale_overlaps_and_approvals_preserves_active_pending_and_audit() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        let now_ms = DateTime::parse_from_rfc3339("2027-03-01T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let old_ts = "2027-01-10T00:00:00+00:00"; // > 30 days before 2027-03-01
+        let recent_ts = "2027-02-20T00:00:00+00:00"; // < 30 days before 2027-03-01
+
+        // Insert old resolved overlap (should be pruned), recent resolved overlap (kept), active overlap (kept)
+        store.conn.execute(
+            "INSERT INTO overlap_events (depot_path, primary_client, conflicting_client, conflict_type, details, detected_at, resolved_at)
+             VALUES ('//depot/Old.cpp', 'c1', 'c2', 'local_edit_overlap', 'old', ?1, ?1)",
+            params![old_ts],
+        ).unwrap();
+        store.conn.execute(
+            "INSERT INTO overlap_events (depot_path, primary_client, conflicting_client, conflict_type, details, detected_at, resolved_at)
+             VALUES ('//depot/Recent.cpp', 'c1', 'c2', 'local_edit_overlap', 'recent', ?1, ?1)",
+            params![recent_ts],
+        ).unwrap();
+        store.conn.execute(
+            "INSERT INTO overlap_events (depot_path, primary_client, conflicting_client, conflict_type, details, detected_at, resolved_at)
+             VALUES ('//depot/Active.cpp', 'c1', 'c2', 'local_edit_overlap', 'active', ?1, NULL)",
+            params![old_ts],
+        ).unwrap();
+
+        // Insert old consumed & denied approvals (pruned), recent consumed (kept), old pending & approved (kept)
+        for (id, status, ts, decided) in [
+            ("app-old-cons", "consumed", old_ts, Some(old_ts)),
+            ("app-old-deny", "denied", old_ts, Some(old_ts)),
+            ("app-rec-cons", "consumed", recent_ts, Some(recent_ts)),
+            ("app-old-pend", "pending", old_ts, None),
+            ("app-old-appr", "approved", old_ts, Some(old_ts)),
+        ] {
+            store.conn.execute(
+                "INSERT INTO policy_approvals (id, command_fingerprint, command_preview, reason, status, created_at, decided_at)
+                 VALUES (?1, ?1, 'p4 submit', 'gated', ?2, ?3, ?4)",
+                params![id, status, ts, decided],
+            ).unwrap();
+        }
+
+        // Append an audit event -> NEVER touched
+        store
+            .append_audit(Some("ws-1"), None, "agent", "p4 submit", "human_gated", "pending_approval", "test")
+            .unwrap();
+
+        let stats = store
+            .prune_recent_history_with_budget(168, 50, 32 * 1024 * 1024, now_ms)
+            .unwrap();
+
+        assert_eq!(stats.stale_overlaps_deleted, 1);
+        assert_eq!(stats.stale_approvals_deleted, 2);
+
+        let ov_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM overlap_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ov_count, 2);
+        assert_eq!(store.list_active_overlaps().unwrap().len(), 1);
+
+        let remaining_approvals = store.list_approvals(None).unwrap();
+        let ids: Vec<&str> = remaining_approvals.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains(&"app-rec-cons"));
+        assert!(ids.contains(&"app-old-pend"));
+        assert!(ids.contains(&"app-old-appr"));
+
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_migrate_legacy_v2_auto_vacuum_none_upgrades_to_incremental() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v2_none.db");
+
+        // Create a true legacy v2 DB with PRAGMA auto_vacuum = NONE (0) baked into page 1
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA auto_vacuum = NONE;
+                 PRAGMA journal_mode = WAL;
+                 CREATE TABLE workspaces (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL UNIQUE,
+                     root_path TEXT NOT NULL,
+                     p4client TEXT NOT NULL UNIQUE,
+                     p4port TEXT NOT NULL,
+                     p4user TEXT NOT NULL,
+                     stream_or_depot TEXT NOT NULL DEFAULT '',
+                     role TEXT NOT NULL DEFAULT 'worker',
+                     updated_at TEXT NOT NULL
+                 );
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+            let pre_vac: i64 = conn
+                .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+                .unwrap();
+            assert_eq!(pre_vac, 0, "legacy v2 DB must start with auto_vacuum = NONE (0)");
+        }
+
+        // Open via Store::open -> upgrades to v3 AND converts auto_vacuum to INCREMENTAL (2)
+        let upgraded = Store::open(&db_path).unwrap();
+        let ver: i64 = upgraded
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        let post_vac: i64 = upgraded
+            .conn
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            post_vac, 2,
+            "upgraded v2 -> v3 DB must have auto_vacuum = INCREMENTAL (2)"
+        );
+
+        upgraded.set_meta("last_prune_ms", "999").unwrap();
+        assert_eq!(
+            upgraded.get_meta("last_prune_ms").unwrap().as_deref(),
+            Some("999")
+        );
+    }
+
+    #[test]
+    fn test_prune_abandoned_blocked_turn_autocloses_and_becomes_prunable() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        let hour_ms: i64 = 3_600_000;
+        let day_ms: i64 = 24 * hour_ms;
+        let now_ms: i64 = 20 * day_ms;
+
+        // 1. Blocked turn older than 24h (30h start, 28h blocked) with baseline -> auto-closes preserving ended_at_ms
+        let t_blk_start = now_ms - 30 * hour_ms;
+        let t_blk_end = now_ms - 28 * hour_ms;
+        let (t_old_blk, _) = store
+            .begin_or_continue_turn("term-blk-old", "claude", Some("ws-1"), 1, t_blk_start, 0)
+            .unwrap();
+        store
+            .finish_turn("term-blk-old", "claude", Some("ws-1"), 1, "blocked", t_blk_end)
+            .unwrap();
+        let sha_blk = store.put_content_blob(&vec![b'B'; 2000]).unwrap();
+        store
+            .upsert_turn_baselines(
+                t_old_blk.id,
+                &[TurnFileBaselineRecord {
+                    turn_id: t_old_blk.id,
+                    rel_path: "src/blocked.rs".into(),
+                    depot_path: None,
+                    local_path: "/tmp/ws-1/src/blocked.rs".into(),
+                    baseline_sha: Some(sha_blk.clone()),
+                    existed: true,
+                }],
+            )
+            .unwrap();
+
+        // 2. Ancient blocked turn (8 days ago) -> auto-closes AND gets pruned by 7-day TTL in the same pass
+        let (t_ancient_blk, _) = store
+            .begin_or_continue_turn(
+                "term-blk-ancient",
+                "claude",
+                Some("ws-1"),
+                1,
+                now_ms - 8 * day_ms - hour_ms,
+                0,
+            )
+            .unwrap();
+        store
+            .finish_turn(
+                "term-blk-ancient",
+                "claude",
+                Some("ws-1"),
+                1,
+                "blocked",
+                now_ms - 8 * day_ms,
+            )
+            .unwrap();
+
+        // 3. Recent blocked turn (2h ago) -> stays 'blocked'
+        let (t_fresh_blk, _) = store
+            .begin_or_continue_turn("term-blk-fresh", "claude", Some("ws-1"), 1, now_ms - 3 * hour_ms, 0)
+            .unwrap();
+        store
+            .finish_turn("term-blk-fresh", "claude", Some("ws-1"), 1, "blocked", now_ms - 2 * hour_ms)
+            .unwrap();
+
+        // 4. Newer completed turn so budget eviction can evict t_old_blk once abandoned
+        let t_newest = store
+            .finish_turn("term-done", "claude", Some("ws-1"), 1, "done", now_ms - hour_ms)
+            .unwrap();
+        let sha_newest = store.put_content_blob(&vec![b'N'; 1000]).unwrap();
+        store
+            .upsert_turn_baselines(
+                t_newest.id,
+                &[TurnFileBaselineRecord {
+                    turn_id: t_newest.id,
+                    rel_path: "src/newest.rs".into(),
+                    depot_path: None,
+                    local_path: "/tmp/ws-1/src/newest.rs".into(),
+                    baseline_sha: Some(sha_newest.clone()),
+                    existed: true,
+                }],
+            )
+            .unwrap();
+
+        // First prune with generous budget: closes both old blocked turns, TTL-deletes ancient one
+        let stats = store
+            .prune_recent_history_with_budget(168, 50, 32 * 1024 * 1024, now_ms)
+            .unwrap();
+        assert_eq!(stats.abandoned_turns_closed, 2);
+        assert!(
+            store.get_turn_by_id(t_ancient_blk.id).unwrap().is_none(),
+            "8-day blocked turn should be auto-closed and TTL-pruned"
+        );
+        let closed_blk = store.get_turn_by_id(t_old_blk.id).unwrap().unwrap();
+        assert_eq!(closed_blk.status, "abandoned");
+        assert_eq!(closed_blk.end_state.as_deref(), Some("abandoned"));
+        assert_eq!(
+            closed_blk.ended_at_ms,
+            Some(t_blk_end),
+            "auto-closing blocked turn must preserve its original ended_at_ms"
+        );
+        assert_eq!(
+            store.get_turn_by_id(t_fresh_blk.id).unwrap().unwrap().status,
+            "blocked"
+        );
+
+        // Second prune with tight budget (1500 bytes): now-abandoned t_old_blk is eligible for Stage C eviction
+        let stats_budget = store
+            .prune_recent_history_with_budget(168, 50, 1_500, now_ms)
+            .unwrap();
+        assert!(stats_budget.remaining_blob_bytes <= 1_500);
+        assert!(
+            store.get_turn_by_id(t_old_blk.id).unwrap().is_none(),
+            "abandoned blocked turn should be evicted under tight storage budget"
+        );
+        assert!(store.get_content_blob(&sha_blk).unwrap().is_none());
+        assert!(store.get_turn_by_id(t_newest.id).unwrap().is_some());
+        assert!(store.get_turn_by_id(t_fresh_blk.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_prune_abandoned_working_turn_preserves_in_turn_edits_and_survives_zero_edit_compaction() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        let hour_ms: i64 = 3_600_000;
+        let now_ms: i64 = 100 * hour_ms;
+
+        // Crashed working turn (30h ago) with 0 baselines, but a file_revision recorded 10m after start
+        let t_start = now_ms - 30 * hour_ms;
+        let t_edit = t_start + 600_000;
+        let (t_crashed, _) = store
+            .begin_or_continue_turn("term-crash", "claude", Some("ws-1"), 1, t_start, 0)
+            .unwrap();
+        let sha_edit = store.put_content_blob(b"edit before crash").unwrap();
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: "ws-1".into(),
+                depot_path: None,
+                rel_path: "src/work.rs".into(),
+                local_path: "/tmp/ws-1/src/work.rs".into(),
+                blob_sha: Some(sha_edit),
+                existed: true,
+                is_binary: false,
+                mtime_ms: t_edit,
+                byte_len: 17,
+                observed_at_ms: t_edit,
+                terminal_id: Some("term-crash".into()),
+                turn_num: Some(1),
+                source: "hook_post".into(),
+            })
+            .unwrap();
+
+        // First prune at now_ms auto-closes the crashed working turn, preserving ended_at_ms = t_edit
+        let stats1 = store
+            .prune_recent_history_with_budget(168, 50, 32 * 1024 * 1024, now_ms)
+            .unwrap();
+        assert_eq!(stats1.abandoned_turns_closed, 1);
+
+        let closed = store
+            .get_turn_by_id(t_crashed.id)
+            .unwrap()
+            .expect("abandoned working turn with in-turn edits must not be deleted");
+        assert_eq!(closed.status, "abandoned");
+        assert_eq!(closed.end_state.as_deref(), Some("abandoned"));
+        assert_eq!(
+            closed.ended_at_ms,
+            Some(t_edit),
+            "abandoned working turn ended_at_ms must span its in-turn edits"
+        );
+
+        // Now add 4 newer zero-edit completed turns on the same (ws, terminal) and prune again >1h later.
+        // Step 3 zero-edit compaction would delete t_crashed (0 baselines, rn = 5 > 3) if ended_at_ms
+        // had been collapsed to t_start (missing the t_edit revision).
+        for i in 2..=5i64 {
+            let ts = now_ms + i * 60_000;
+            store
+                .finish_turn("term-crash", "claude", Some("ws-1"), i, "done", ts)
+                .unwrap();
+        }
+        let stats2 = store
+            .prune_recent_history_with_budget(168, 50, 32 * 1024 * 1024, now_ms + 2 * hour_ms)
+            .unwrap();
+        // Only the oldest of the 4 zero-edit turns (i=2) is compacted; t_crashed survives!
+        assert_eq!(stats2.zero_edit_turns_deleted, 1);
+        assert!(
+            store.get_turn_by_id(t_crashed.id).unwrap().is_some(),
+            "abandoned working turn with in-turn edits must survive Step 3 zero-edit compaction"
+        );
+    }
+
+    #[test]
+    fn test_maybe_prune_clock_skew_does_not_bypass_or_rewind_last_prune_ms() {
+        let store = Store::open_in_memory().unwrap();
+        let t0: i64 = 100_000_000;
+
+        let r1 = store.maybe_prune_recent_history(168, 50, 32, t0).unwrap();
+        assert!(r1.is_some());
+        assert_eq!(
+            store.get_meta("last_prune_ms").unwrap().as_deref(),
+            Some(t0.to_string().as_str())
+        );
+
+        // Out-of-order earlier timestamps (<24h behind last_prune_ms) must NOT bypass throttle or rewind last_prune_ms
+        for skew_ms in [1i64, 5_000, 3_600_000, 23 * 3_600_000] {
+            let earlier = t0 - skew_ms;
+            let r = store
+                .maybe_prune_recent_history(168, 50, 32, earlier)
+                .unwrap();
+            assert!(
+                r.is_none(),
+                "expected throttle on out-of-order timestamp (skew={skew_ms}ms)"
+            );
+            assert_eq!(
+                store.get_meta("last_prune_ms").unwrap().as_deref(),
+                Some(t0.to_string().as_str()),
+                "last_prune_ms must never rewind on earlier timestamp"
+            );
+        }
+
+        // Corrupted far-future last_prune_ms (>24h ahead of now_ms) recovers and resets last_prune_ms
+        let future_corrupt = t0 + 25 * 3_600_000;
+        store
+            .set_meta("last_prune_ms", &future_corrupt.to_string())
+            .unwrap();
+        let recovered = store.maybe_prune_recent_history(168, 50, 32, t0).unwrap();
+        assert!(
+            recovered.is_some(),
+            "corrupted >24h future last_prune_ms should recover"
+        );
+        assert_eq!(
+            store.get_meta("last_prune_ms").unwrap().as_deref(),
+            Some(t0.to_string().as_str())
+        );
     }
 }
