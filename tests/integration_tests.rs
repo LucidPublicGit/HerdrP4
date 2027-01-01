@@ -1084,3 +1084,97 @@ fn test_interactive_dashboard_html_multi_file_diffs_and_xss_escaping() {
     assert!(!html.contains("https://"));
     assert!(!html.contains("http://"));
 }
+
+#[test]
+fn test_review_command_template_expansion_handles_spaces_and_quotes() {
+    use p4_herdr_sidecar::ui::{
+        expand_review_template, expand_review_url, split_command_template, ReviewTemplateContext,
+    };
+
+    let ctx = ReviewTemplateContext {
+        cl: "48219".into(),
+        client: "dev_game_combat".into(),
+        port: "ssl:p4.studio.local:1666".into(),
+        user: "alex".into(),
+        root: "/Users/alex/My Workspaces/Game Main".into(),
+        workspace: "ws-combat".into(),
+        shelved: true,
+        diff_file: Some("/tmp/px-review-ws-combat-48219.diff".into()),
+    };
+
+    let argv = expand_review_template(
+        "review-cli from-p4 {cl} --cwd {root} --port {port} --client {client} --user {user} --title \"CL {cl} ({workspace})\" --diff {diff_file}",
+        &ctx,
+    )
+    .unwrap();
+
+    assert_eq!(
+        argv,
+        vec![
+            "review-cli",
+            "from-p4",
+            "48219",
+            "--cwd",
+            "/Users/alex/My Workspaces/Game Main",
+            "--port",
+            "ssl:p4.studio.local:1666",
+            "--client",
+            "dev_game_combat",
+            "--user",
+            "alex",
+            "--title",
+            "CL 48219 (ws-combat)",
+            "--diff",
+            "/tmp/px-review-ws-combat-48219.diff",
+        ]
+    );
+
+    // Unterminated quote must error cleanly
+    assert!(split_command_template("review-cli \"unclosed").is_err());
+
+    // Review URL only allows http/https schemes
+    assert_eq!(
+        expand_review_url("http://127.0.0.1:4318/?bundle=cl-{cl}.clarity.json", &ctx).as_deref(),
+        Some("http://127.0.0.1:4318/?bundle=cl-48219.clarity.json")
+    );
+    assert_eq!(expand_review_url("javascript:alert(1)", &ctx), None);
+}
+
+#[test]
+fn test_dashboard_html_renders_optional_review_url_links() {
+    use p4_herdr_sidecar::store::ChangelistRecord;
+    use p4_herdr_sidecar::ui::{
+        collect_dashboard_snapshot, render_dashboard_html_interactive_with_review_url,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    let ws = make_ws("ws-1", "agent-one", "/tmp/ws1", "dev_one", "worker");
+    store.upsert_workspace(&ws).unwrap();
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 5512,
+            workspace_id: "ws-1".into(),
+            session_id: None,
+            task_key: Some("dash".into()),
+            status: "pending".into(),
+            description: "Dash refactor".into(),
+            shelved: true,
+            shelved_count: 2,
+            opened_count: 2,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    let snap = collect_dashboard_snapshot(&store).unwrap();
+    let html = render_dashboard_html_interactive_with_review_url(
+        &snap,
+        &[],
+        None,
+        None,
+        None,
+        Some("http://127.0.0.1:4318/?bundle=cl-{cl}.clarity.json"),
+    );
+
+    assert!(html.contains("href='http://127.0.0.1:4318/?bundle=cl-5512.clarity.json'"));
+    assert!(html.contains("Review ↗"));
+}

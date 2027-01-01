@@ -41,6 +41,10 @@ pub struct FileDiffArgs {
 pub struct TreeReport {
     pub generated_at: String,
     pub cached: bool,
+    #[serde(default)]
+    pub review_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_url_template: Option<String>,
     pub workspaces: Vec<TreeWorkspace>,
     pub active_overlaps: Vec<OverlapEvent>,
     pub pending_approvals: Vec<PolicyApproval>,
@@ -479,6 +483,8 @@ pub fn build_tree_report(
     Ok(TreeReport {
         generated_at: Utc::now().to_rfc3339(),
         cached,
+        review_configured: false,
+        review_url_template: None,
         workspaces: tree_workspaces,
         active_overlaps,
         pending_approvals,
@@ -486,7 +492,9 @@ pub fn build_tree_report(
 }
 
 pub fn cmd_tree(ctx: &AppContext, args: TreeArgs) -> Result<i32> {
-    let report = build_tree_report(&ctx.store, ctx.runner(), args.cached)?;
+    let mut report = build_tree_report(&ctx.store, ctx.runner(), args.cached)?;
+    report.review_configured = ctx.config.settings.effective_review_command().is_some();
+    report.review_url_template = ctx.config.settings.effective_review_url_template();
 
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&report)?);

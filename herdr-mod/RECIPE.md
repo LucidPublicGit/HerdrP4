@@ -7,6 +7,7 @@ Following the exact zero-fork layout-cloning workflow pioneered by `wkruan/herdr
 - **Multi-Workspace Collapsible Tree (`Workspace -> Pending CL -> File`)**: Queries `px tree --json` across **all** registered Perforce workspaces (`worker` and `reviewer` role chips, `CL #N`, `N shelved`, `+l LOCK`, `OVERLAP`, `+added / -deleted` line stats, and pending `GATE` policy banners).
 - **Inline Unified Diff Viewer**: Clicking any file in any workspace fetches `px file-diff --workspace <id> --depot <path> --json` and renders a color-coded virtualized unified diff in the bottom half of the panel (supporting `edit`, `add`, `delete`, `move/add`, unchanged notices, and `binary+l` metadata notes).
 - **Wide Diff Pane (`{ view: "diff", space }`)**: Click the **Expand (`⤢`)** button or press `Enter` to split a full-width diff pane on the right via `pane.split`. It automatically follows `shared("perforce-sidecar.selection")` across any workspace and file you select, with dual old/new line number gutters.
+- **External Review Tool Launch**: Right-click any changelist row to copy its CL number, description, or `px review` command — and when `settings.review_command` (or `PX_REVIEW_CMD`) is configured, click **Open CL #N in review tool** directly from the context menu.
 - **Keyboard Navigation**:
   - `↑` / `↓` or `k` / `j`: move across visible files and load their diff
   - `←` / `→` or `h` / `l`: fold / unfold the active changelist or workspace

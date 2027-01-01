@@ -5,8 +5,13 @@
 [settings]
 # SQLite database path (defaults to <config_dir>/state.db)
 # db_path = "C:\\Users\\dev\\AppData\\Local\\p4-herdr\\state.db"
-# Default diff launcher: "auto" | "cli" | "p4v" | "p4merge" | "vscode" | custom command
+# Default diff launcher: "auto" | "cli" | "p4v" | "p4merge" | "vscode" | "review" | custom command
 diff_tool = "auto"
+# Optional external review tool command template launched by `px review` (or `PX_REVIEW_CMD`).
+# Supported placeholders: {cl} {client} {port} {user} {root} {workspace} {shelved} {diff_file}
+# review_command = "my-review-tool --cl {cl} --cwd {root} --port {port} --client {client} --user {user}"
+# Optional external review URL template for clickable CL links in `px snapshot-html` (or `PX_REVIEW_URL`).
+# review_url_template = "https://swarm.studio.local/changes/{cl}"
 # Throttled watcher poll interval (seconds). Never poll tightly against Helix Core.
 poll_interval_secs = 15
 # Cache TTL for read queries (seconds)

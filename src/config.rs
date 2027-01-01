@@ -29,6 +29,10 @@ pub struct Settings {
     pub db_path: Option<String>,
     #[serde(default = "default_diff_tool")]
     pub diff_tool: String,
+    #[serde(default)]
+    pub review_command: Option<String>,
+    #[serde(default)]
+    pub review_url_template: Option<String>,
     #[serde(default = "default_poll_interval")]
     pub poll_interval_secs: u64,
     #[serde(default = "default_cache_ttl")]
@@ -46,12 +50,42 @@ impl Default for Settings {
         Self {
             db_path: None,
             diff_tool: default_diff_tool(),
+            review_command: None,
+            review_url_template: None,
             poll_interval_secs: default_poll_interval(),
             cache_ttl_secs: default_cache_ttl(),
             p4_mcp_enabled: false,
             p4_mcp_server_cmd: default_p4_mcp_cmd(),
             ignore_patterns: default_ignore_patterns(),
         }
+    }
+}
+
+impl Settings {
+    /// Resolve external review command template (`PX_REVIEW_CMD` env var overrides `workspaces.toml`).
+    pub fn effective_review_command(&self) -> Option<String> {
+        env::var("PX_REVIEW_CMD")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.review_command
+                    .as_ref()
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+            })
+    }
+
+    /// Resolve external review URL template (`PX_REVIEW_URL` env var overrides `workspaces.toml`).
+    pub fn effective_review_url_template(&self) -> Option<String> {
+        env::var("PX_REVIEW_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.review_url_template
+                    .as_ref()
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+            })
     }
 }
 

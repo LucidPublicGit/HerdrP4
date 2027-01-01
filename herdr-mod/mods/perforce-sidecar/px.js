@@ -65,6 +65,22 @@ export async function fetchFileDiff(target, workspaceId, depot, limit = 1500, sh
   return JSON.parse(r.stdout);
 }
 
+// Launch the user-configured external review command for a CL (read-only toward Perforce).
+export async function launchReview(target, workspaceId, cl, shelved = false) {
+  const args = [
+    "review",
+    "--workspace", workspaceId,
+    ...(cl && cl !== "default" ? ["--cl", String(cl)] : []),
+    ...(shelved ? ["--shelved"] : []),
+    "--detach",
+  ];
+  const r = await exec("px", args, { cwd: target.cwd, on: target.on ?? null });
+  if (r.code !== 0) {
+    throw new Error(explain(r.stderr || r.stdout));
+  }
+  return r.stdout;
+}
+
 const cleanLine = (line) => {
   const s = String(line ?? "").replace(/\t/g, "    ");
   return s.length > 4000 ? s.slice(0, 4000) + "… (line truncated)" : s;

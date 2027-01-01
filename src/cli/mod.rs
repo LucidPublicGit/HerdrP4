@@ -76,6 +76,9 @@ pub enum Commands {
     /// Show unified diff (`p4 describe -du` / `p4 diff -du`) or launch P4V / P4Merge / IDE diff
     Diff(handoff::DiffArgs),
 
+    /// Launch a user-configured external review tool for a pending or shelved CL (read-only toward Perforce)
+    Review(handoff::ReviewArgs),
+
     /// Structured multi-workspace -> pending CL -> opened file hierarchy (read-only)
     Tree(inspect::TreeArgs),
 
@@ -183,6 +186,7 @@ pub fn run() -> Result<i32> {
         Commands::CheckLocks(args) => locks::cmd_check_locks(&ctx, args),
         Commands::ReconcilePreview(args) => locks::cmd_reconcile_preview(&ctx, args),
         Commands::Diff(args) => handoff::cmd_diff(&ctx, args),
+        Commands::Review(args) => handoff::cmd_review(&ctx, args),
         Commands::Tree(args) => inspect::cmd_tree(&ctx, args),
         Commands::FileDiff(args) => inspect::cmd_file_diff(&ctx, args),
         Commands::ShelveHandoff(args) => handoff::cmd_shelve_handoff(&ctx, args),

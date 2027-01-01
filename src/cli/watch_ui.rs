@@ -2,7 +2,7 @@ use crate::cli::inspect::{compute_file_diff, derive_rel_path, is_binary_filetype
 use crate::cli::{AppContext, EXIT_OK};
 use crate::ui::{
     collect_dashboard_snapshot, dashboard_diff_key, format_prompt_segment,
-    render_dashboard_html_interactive, DashboardFileDiff,
+    render_dashboard_html_interactive_with_review_url, DashboardFileDiff,
 };
 use crate::watcher::run_watch_once;
 use anyhow::Result;
@@ -276,12 +276,14 @@ pub fn cmd_snapshot_html(ctx: &AppContext, args: SnapshotHtmlArgs) -> Result<i32
             .map(|d| d.key.clone())
     });
 
-    let html = render_dashboard_html_interactive(
+    let review_url_tmpl = ctx.config.settings.effective_review_url_template();
+    let html = render_dashboard_html_interactive_with_review_url(
         &snap,
         &file_diffs,
         initial_key.as_deref(),
         None,
         None,
+        review_url_tmpl.as_deref(),
     );
     if let Some(parent) = args.out.parent() {
         if !parent.as_os_str().is_empty() {

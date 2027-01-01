@@ -31,7 +31,15 @@ export function copyMenu() {
   return v_flex().id("px-menu").w_full().p(4).gap(1).text_size(12.5).text_color(t.foreground).children(
     (menu ?? []).map((item, i) =>
       h_flex().id(`px-menu-${i}`).h(28).px(10).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { cx.write_to_clipboard(item.text); closeOverlay(overlay); })
+        .on_click((_e, cx) => {
+          if (item.action === "review" && item.target) {
+            closeOverlay(overlay);
+            PX.launchReview(item.target, item.workspaceId, item.cl, Boolean(item.shelved)).catch(() => {});
+          } else {
+            cx.write_to_clipboard(item.text ?? "");
+            closeOverlay(overlay);
+          }
+        })
         .child(div().truncate().child(item.label)))
   );
 }
@@ -356,10 +364,37 @@ export class Panel {
     }
     if (key.startsWith("cl:")) {
       const hit = this.clBy.get(key.slice(3));
-      if (hit && hit.cl.change !== "default") show([
-        { label: `Copy CL #${hit.cl.change}`, text: hit.cl.change },
-        { label: "Copy description", text: hit.cl.description || "" },
-      ]);
+      if (hit) {
+        const items = [];
+        if (this.tree?.review_configured && this.target) {
+          items.push({
+            label: hit.cl.change === "default"
+              ? "Open default CL in review tool"
+              : `Open CL #${hit.cl.change} in review tool`,
+            action: "review",
+            target: this.target,
+            workspaceId: hit.ws.workspace_id,
+            cl: hit.cl.change,
+            shelved: Boolean(hit.cl.shelved),
+          });
+        }
+        if (hit.cl.change !== "default") {
+          items.push(
+            { label: `Copy CL #${hit.cl.change}`, text: hit.cl.change },
+            { label: "Copy description", text: hit.cl.description || "" },
+            {
+              label: "Copy px review command",
+              text: `px review --workspace ${hit.ws.workspace_id} --cl ${hit.cl.change}${hit.cl.shelved ? " --shelved" : ""}`,
+            },
+          );
+        } else {
+          items.push({
+            label: "Copy px review command",
+            text: `px review --workspace ${hit.ws.workspace_id}`,
+          });
+        }
+        if (items.length) show(items);
+      }
       return;
     }
     if (key.startsWith("f:")) {

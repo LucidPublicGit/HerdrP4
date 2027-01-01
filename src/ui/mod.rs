@@ -63,6 +63,194 @@ pub fn collect_dashboard_snapshot(store: &Store) -> Result<DashboardSnapshot> {
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewTemplateContext {
+    pub cl: String,
+    pub client: String,
+    pub port: String,
+    pub user: String,
+    pub root: String,
+    pub workspace: String,
+    pub shelved: bool,
+    pub diff_file: Option<String>,
+}
+
+/// Tokenize a command template into argv entries respecting single and double quotes.
+/// Never invokes a shell, preventing command-injection when substituting Perforce metadata.
+pub fn split_command_template(template: &str) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+    let mut chars = template.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if next == '"' || next == '\\' {
+                        current.push(chars.next().unwrap());
+                    } else {
+                        current.push(ch);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            c if c.is_whitespace() => {
+                if has_token {
+                    args.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                has_token = true;
+            }
+        }
+    }
+
+    if in_single || in_double {
+        return Err(anyhow!("unterminated quote in review_command template"));
+    }
+    if has_token {
+        args.push(current);
+    }
+    if args.is_empty() {
+        return Err(anyhow!("review_command template is empty"));
+    }
+    Ok(args)
+}
+
+/// Expand `{cl}`, `{client}`, `{port}`, `{user}`, `{root}`, `{workspace}`, `{shelved}`,
+/// and `{diff_file}` placeholders safely per argument.
+pub fn expand_review_template(template: &str, ctx: &ReviewTemplateContext) -> Result<Vec<String>> {
+    let raw = split_command_template(template)?;
+    let shelved_flag = if ctx.shelved { "1" } else { "0" };
+    let diff_file = ctx.diff_file.as_deref().unwrap_or("");
+    let expanded = raw
+        .into_iter()
+        .map(|tok| {
+            tok.replace("{cl}", &ctx.cl)
+                .replace("{client}", &ctx.client)
+                .replace("{port}", &ctx.port)
+                .replace("{user}", &ctx.user)
+                .replace("{root}", &ctx.root)
+                .replace("{workspace}", &ctx.workspace)
+                .replace("{shelved}", shelved_flag)
+                .replace("{diff_file}", diff_file)
+        })
+        .collect();
+    Ok(expanded)
+}
+
+/// Expand an external review URL template (`http://` or `https://` only).
+pub fn expand_review_url(template: &str, ctx: &ReviewTemplateContext) -> Option<String> {
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = trimmed
+        .replace("{cl}", &ctx.cl)
+        .replace("{client}", &ctx.client)
+        .replace("{port}", &ctx.port)
+        .replace("{user}", &ctx.user)
+        .replace("{workspace}", &ctx.workspace)
+        .replace("{shelved}", if ctx.shelved { "1" } else { "0" });
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+/// Format an argv list for display in CLI output / logs.
+pub fn format_argv_preview(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| {
+            if a.is_empty() || a.chars().any(|c| c.is_whitespace() || c == '"') {
+                format!("\"{}\"", a.replace('"', "\\\""))
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Execute an external review tool command without a shell.
+/// When `detach` is true, spawns in background; otherwise waits and surfaces stdout/stderr errors.
+pub fn launch_review_command(
+    argv: &[String],
+    cwd: Option<&str>,
+    detach: bool,
+) -> Result<String> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| anyhow!("review command has no executable"))?;
+
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        if !dir.is_empty() && std::path::Path::new(dir).is_dir() {
+            cmd.current_dir(dir);
+        }
+    }
+
+    if detach {
+        cmd.spawn()
+            .map_err(|e| anyhow!("failed launching review command `{program}`: {e}"))?;
+        return Ok(format!("Launched `{}`", format_argv_preview(argv)));
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|e| anyhow!("failed running review command `{program}`: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if !output.status.success() {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exit status {}", output.status)
+        };
+        return Err(anyhow!("review command `{program}` failed: {detail}"));
+    }
+
+    if !stdout.is_empty() {
+        Ok(stdout)
+    } else {
+        Ok(format!("Completed `{}`", format_argv_preview(argv)))
+    }
+}
+
 /// Launch P4V, P4Merge, VS Code, or custom diff command for a workspace / CL.
 pub fn launch_external_diff(
     tool: &str,
@@ -241,6 +429,25 @@ pub fn render_dashboard_html_interactive(
     fallback_diff_title: Option<&str>,
     fallback_diff_text: Option<&str>,
 ) -> String {
+    render_dashboard_html_interactive_with_review_url(
+        snap,
+        file_diffs,
+        initial_key,
+        fallback_diff_title,
+        fallback_diff_text,
+        None,
+    )
+}
+
+/// Render an interactive HTML dashboard with optional external review links on each CL header.
+pub fn render_dashboard_html_interactive_with_review_url(
+    snap: &DashboardSnapshot,
+    file_diffs: &[DashboardFileDiff],
+    initial_key: Option<&str>,
+    fallback_diff_title: Option<&str>,
+    fallback_diff_text: Option<&str>,
+    review_url_template: Option<&str>,
+) -> String {
     let total_ws = snap.workspaces.len();
     let total_cls = snap.changelists.len();
     let total_files = snap.opened_files.len();
@@ -400,12 +607,36 @@ pub fn render_dashboard_html_interactive(
             }
 
             let first_line = cl.description.lines().next().unwrap_or("(no description)");
+            let review_link = review_url_template
+                .and_then(|tmpl| {
+                    expand_review_url(
+                        tmpl,
+                        &ReviewTemplateContext {
+                            cl: cl.cl_number.to_string(),
+                            client: ws.p4client.clone(),
+                            port: ws.p4port.clone(),
+                            user: ws.p4user.clone(),
+                            root: ws.root_path.clone(),
+                            workspace: ws.id.clone(),
+                            shelved: cl.shelved,
+                            diff_file: None,
+                        },
+                    )
+                })
+                .map(|url| {
+                    format!(
+                        "<a class='review-link' href='{}' target='_blank' rel='noopener noreferrer'>Review ↗</a>",
+                        escape_html(&url)
+                    )
+                })
+                .unwrap_or_default();
             cl_blocks.push_str(&format!(
-                "<div class='cl-group'><div class='cl-hdr'><strong>CL #{}</strong> <span class='cl-desc'>{}</span> {} {} <span class='count-pill'>{}</span></div>{}</div>",
+                "<div class='cl-group'><div class='cl-hdr'><strong>CL #{}</strong> <span class='cl-desc'>{}</span> {} {} {} <span class='count-pill'>{}</span></div>{}</div>",
                 cl.cl_number,
                 escape_html(first_line),
                 task_badge,
                 shelve_badge,
+                review_link,
                 cl_files.len(),
                 file_lis
             ));
@@ -826,6 +1057,8 @@ pub fn render_dashboard_html_interactive(
   .cl-hdr {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; background: rgba(127,127,127,0.07); font-size: 12px; }}
   .cl-desc {{ color: var(--mut); flex: 1; min-width: 120px; }}
   .count-pill {{ font-size: 10.5px; border: 1px solid var(--brd); border-radius: 99px; padding: 1px 6px; color: var(--mut); }}
+  .review-link {{ font-size: 10.5px; font-weight: 600; color: var(--acc); text-decoration: none; padding: 1px 6px; border-radius: 4px; border: 1px solid rgba(88,166,255,0.35); background: rgba(88,166,255,0.12); white-space: nowrap; }}
+  .review-link:hover {{ background: rgba(88,166,255,0.24); }}
   .file-row {{ display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-top: 1px solid rgba(127,127,127,0.12); font-size: 11.5px; }}
   .file-row.clickable {{ cursor: pointer; transition: background 0.12s ease; }}
   .file-row.clickable:hover {{ background: rgba(88,166,255,0.10); }}
