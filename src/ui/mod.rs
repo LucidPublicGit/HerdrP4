@@ -139,7 +139,7 @@ pub fn render_dashboard_html(
         let ws_session = snap.sessions.iter().find(|s| s.workspace_id == ws.id);
         let herdr_badge = ws_session
             .and_then(|s| s.herdr_ref.as_deref())
-            .map(|r| format!("<span class='chip chip-info'>herdr:{r}</span>"))
+            .map(|r| format!("<span class='chip chip-info'>herdr:{}</span>", escape_html(r)))
             .unwrap_or_else(|| "<span class='chip chip-muted'>unattached</span>".to_string());
         let active_cl_badge = ws_session
             .and_then(|s| s.active_cl)
@@ -170,7 +170,7 @@ pub fn render_dashboard_html(
             let task_badge = cl
                 .task_key
                 .as_deref()
-                .map(|t| format!("<span class='chip chip-muted'>task:{t}</span>"))
+                .map(|t| format!("<span class='chip chip-muted'>task:{}</span>", escape_html(t)))
                 .unwrap_or_default();
 
             let mut file_lis = String::new();

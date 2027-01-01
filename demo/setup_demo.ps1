@@ -16,7 +16,8 @@ $PxBin    = if ($env:PX_BIN) {
 $Runtime  = Join-Path $RepoRoot ".demo-runtime"
 $Port     = if ($env:PX_DEMO_PORT) { $env:PX_DEMO_PORT } else { "127.0.0.1:16667" }
 $DbPath   = Join-Path $Runtime "px-state.db"
-$DemoPass = "DemoPass#2026!"
+# Ephemeral localhost-only (127.0.0.1) demo credential; override via PX_DEMO_PASS if desired
+$DemoPass = if ($env:PX_DEMO_PASS) { $env:PX_DEMO_PASS } else { "LocalDemo#2026!" }
 
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 

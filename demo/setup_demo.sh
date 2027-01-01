@@ -43,7 +43,8 @@ export P4PORT="$PORT"
 export P4TICKETS="$RUNTIME/p4tickets"
 export PX_P4_BIN="$P4_BIN"
 export PX_DB="$DB_PATH"
-DEMO_PASS="DemoPass#2026!"
+# Ephemeral localhost-only (127.0.0.1) demo credential; override via PX_DEMO_PASS if desired
+DEMO_PASS="${PX_DEMO_PASS:-LocalDemo#2026!}"
 
 echo "==> Bootstrapping Helix 2026.2 superuser (alex) and collaborator (maya)"
 printf '%s\n%s\n' "$DEMO_PASS" "$DEMO_PASS" | "$P4_BIN" -p "$PORT" -u alex passwd >/dev/null

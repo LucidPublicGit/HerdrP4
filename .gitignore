@@ -6,3 +6,15 @@
 *.db-wal
 *.db-shm
 .DS_Store
+
+# Prevent accidental commits of real Perforce credentials, tickets, or local configs
+.p4config
+.p4tickets
+p4tickets
+.p4trust
+p4trust
+.env
+.env.*
+config/workspaces.toml
+config/policy.toml
+config/p4mcp-gateway.json

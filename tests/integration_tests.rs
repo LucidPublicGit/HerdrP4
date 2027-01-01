@@ -387,3 +387,47 @@ fn test_helpers_command_classification_and_cl_parse() {
     let items = records_to_reconcile_items(&recs);
     assert_eq!(items.len(), 5);
 }
+
+#[test]
+fn test_dashboard_html_escapes_untrusted_herdr_and_task_fields() {
+    use p4_herdr_sidecar::store::{ChangelistRecord, SessionRecord};
+    use p4_herdr_sidecar::ui::{collect_dashboard_snapshot, render_dashboard_html};
+
+    let store = Store::open_in_memory().unwrap();
+    let ws = make_ws("ws-xss", "xss-test", "/tmp/ws-xss", "dev_xss", "worker");
+    store.upsert_workspace(&ws).unwrap();
+    store
+        .upsert_session(&SessionRecord {
+            session_id: "sess-1".into(),
+            herdr_ref: Some("<script>alert(1)</script>".into()),
+            workspace_id: "ws-xss".into(),
+            agent_name: "agent".into(),
+            task_key: Some("<img src=x onerror=alert(2)>".into()),
+            state: "active".into(),
+            active_cl: Some(99),
+            started_at: "2026-12-31T00:00:00Z".into(),
+            last_seen_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 99,
+            workspace_id: "ws-xss".into(),
+            session_id: Some("sess-1".into()),
+            task_key: Some("<img src=x onerror=alert(2)>".into()),
+            status: "pending".into(),
+            description: "<b>desc</b>".into(),
+            shelved: false,
+            shelved_count: 0,
+            opened_count: 0,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    let snap = collect_dashboard_snapshot(&store).unwrap();
+    let html = render_dashboard_html(&snap, None, None);
+    assert!(!html.contains("<script>alert(1)</script>"));
+    assert!(!html.contains("<img src=x onerror=alert(2)>"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(html.contains("&lt;img src=x onerror=alert(2)&gt;"));
+}
