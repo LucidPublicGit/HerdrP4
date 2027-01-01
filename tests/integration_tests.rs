@@ -1178,3 +1178,497 @@ fn test_dashboard_html_renders_optional_review_url_links() {
     assert!(html.contains("href='http://127.0.0.1:4318/?bundle=cl-5512.clarity.json'"));
     assert!(html.contains("Review ↗"));
 }
+
+#[test]
+fn test_dashboard_workbench_aria_tree_controls_filters_and_guardrails_drawer() {
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use p4_herdr_sidecar::store::{ChangelistRecord, SessionRecord};
+    use p4_herdr_sidecar::ui::{
+        collect_dashboard_snapshot, dashboard_diff_key, render_dashboard_html_interactive,
+        DashboardFileDiff,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    let ws_worker = make_ws("ws-combat", "agent-combat", "/tmp/combat", "dev_combat", "worker");
+    let ws_review = make_ws("ws-review", "review-lead", "/tmp/review", "dev_review", "reviewer");
+    store.upsert_workspace(&ws_worker).unwrap();
+    store.upsert_workspace(&ws_review).unwrap();
+
+    store
+        .upsert_session(&SessionRecord {
+            session_id: "sess-combat".into(),
+            herdr_ref: Some("pane-1".into()),
+            workspace_id: "ws-combat".into(),
+            agent_name: "claude-code".into(),
+            task_key: Some("feat-dash".into()),
+            state: "active".into(),
+            active_cl: Some(301),
+            started_at: "2026-12-31T00:00:00Z".into(),
+            last_seen_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 301,
+            workspace_id: "ws-combat".into(),
+            session_id: Some("sess-combat".into()),
+            task_key: Some("feat-dash".into()),
+            status: "pending".into(),
+            description: "Dash burst tuning".into(),
+            shelved: true,
+            shelved_count: 1,
+            opened_count: 2,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    store
+        .replace_opened_files_for_client(
+            "dev_combat",
+            &[
+                OpenedFile {
+                    depot_file: "//depot/Game/Source/Player/Dash.cpp".into(),
+                    client_file: None,
+                    local_path: None,
+                    rev: Some(3),
+                    have_rev: Some(3),
+                    head_rev: Some(4),
+                    action: "edit".into(),
+                    change: "301".into(),
+                    file_type: "text".into(),
+                    user: "alex".into(),
+                    client: "dev_combat".into(),
+                    our_lock: false,
+                    other_lock: false,
+                    exclusive: false,
+                    unresolved: false,
+                    other_opens: vec![],
+                },
+                OpenedFile {
+                    depot_file: "//depot/Game/Source/Player/Dash.h".into(),
+                    client_file: None,
+                    local_path: None,
+                    rev: Some(1),
+                    have_rev: Some(1),
+                    head_rev: Some(1),
+                    action: "edit".into(),
+                    change: "301".into(),
+                    file_type: "text".into(),
+                    user: "alex".into(),
+                    client: "dev_combat".into(),
+                    our_lock: false,
+                    other_lock: false,
+                    exclusive: false,
+                    unresolved: false,
+                    other_opens: vec![],
+                },
+            ],
+        )
+        .unwrap();
+
+    store
+        .record_overlap_event(
+            "//depot/Game/Source/Player/Dash.cpp",
+            "dev_combat",
+            "dev_weapons",
+            "local_edit_overlap",
+            "Both workspaces editing Dash.cpp",
+        )
+        .unwrap();
+
+    store
+        .create_approval_request(
+            "fp-submit-301",
+            "p4 submit -c 301",
+            Some("ws-combat"),
+            Some("sess-combat"),
+            Some("claude-code"),
+            "Submit requires human confirmation",
+        )
+        .unwrap();
+
+    let snap = collect_dashboard_snapshot(&store).unwrap();
+    let k1 = dashboard_diff_key("ws-combat", "//depot/Game/Source/Player/Dash.cpp");
+    let k2 = dashboard_diff_key("ws-combat", "//depot/Game/Source/Player/Dash.h");
+
+    let diffs = vec![
+        DashboardFileDiff {
+            key: k1.clone(),
+            workspace_id: "ws-combat".into(),
+            workspace_name: "agent-combat".into(),
+            p4client: "dev_combat".into(),
+            role: "worker".into(),
+            cl: "301".into(),
+            cl_description: "Dash burst tuning".into(),
+            depot_path: "//depot/Game/Source/Player/Dash.cpp".into(),
+            rel_path: "Game/Source/Player/Dash.cpp".into(),
+            action: "edit".into(),
+            file_type: "text".into(),
+            have_rev: Some(3),
+            head_rev: Some(4),
+            exclusive: false,
+            our_lock: false,
+            other_lock: false,
+            overlaps: vec!["dev_weapons".into()],
+            is_binary: false,
+            added: 2,
+            deleted: 1,
+            truncated: false,
+            note: None,
+            lines: vec![
+                "@@ -10,3 +10,4 @@ void UDash::Start()".into(),
+                " float Speed = 600.f;".into(),
+                "-float Cost = 25.f;".into(),
+                "+float Cost = 18.f;".into(),
+                "+bool bBurst = true;".into(),
+                "@@ -42,2 +43,2 @@ void UDash::Stop()".into(),
+                " bActive = false;".into(),
+            ],
+        },
+        DashboardFileDiff {
+            key: k2.clone(),
+            workspace_id: "ws-combat".into(),
+            workspace_name: "agent-combat".into(),
+            p4client: "dev_combat".into(),
+            role: "worker".into(),
+            cl: "301".into(),
+            cl_description: "Dash burst tuning".into(),
+            depot_path: "//depot/Game/Source/Player/Dash.h".into(),
+            rel_path: "Game/Source/Player/Dash.h".into(),
+            action: "edit".into(),
+            file_type: "text".into(),
+            have_rev: Some(1),
+            head_rev: Some(1),
+            exclusive: false,
+            our_lock: false,
+            other_lock: false,
+            overlaps: vec![],
+            is_binary: false,
+            added: 1,
+            deleted: 0,
+            truncated: false,
+            note: None,
+            lines: vec!["@@ -1,1 +1,2 @@".into(), "+bool bBurst;".into()],
+        },
+    ];
+
+    let html = render_dashboard_html_interactive(&snap, &diffs, Some(&k1), None, None);
+
+    // WAI-ARIA tree roles and attributes
+    assert!(html.contains("role=\"tree\""));
+    assert!(html.contains("role='treeitem'"));
+    assert!(html.contains("role='group'"));
+    assert!(html.contains("aria-expanded='true'"));
+    assert!(html.contains("aria-selected='true'"));
+    assert!(html.contains("aria-selected='false'"));
+
+    // Search input & filter pills (All, Alerts, Workers, Reviewers)
+    assert!(html.contains("id=\"px-search\""));
+    assert!(html.contains("type=\"search\""));
+    assert!(html.contains("data-filter=\"all\" aria-pressed=\"true\">All</button>"));
+    assert!(html.contains("data-filter=\"alerts\" aria-pressed=\"false\">Alerts</button>"));
+    assert!(html.contains("data-filter=\"worker\" aria-pressed=\"false\">Workers</button>"));
+    assert!(html.contains("data-filter=\"reviewer\" aria-pressed=\"false\">Reviewers</button>"));
+
+    // Unified/Split diff toggle + Word/Syntax/Wrap display controls
+    assert!(html.contains("id=\"px-mode-unified\" data-diff-mode=\"unified\""));
+    assert!(html.contains("id=\"px-mode-split\" data-diff-mode=\"split\""));
+    assert!(html.contains("id=\"px-opt-word\""));
+    assert!(html.contains("id=\"px-opt-syntax\""));
+    assert!(html.contains("id=\"px-opt-wrap\""));
+
+    // CVD-safe & Light/Dark theme toggles
+    assert!(html.contains("id=\"px-btn-cvd\""));
+    assert!(html.contains("id=\"px-btn-theme\""));
+    assert!(html.contains("html[data-cvd=\"true\"]"));
+    assert!(html.contains("html[data-theme=\"light\"]"));
+
+    // Hunk navigation controls & multi-hunk count
+    assert!(html.contains("id=\"px-hunk-prev\""));
+    assert!(html.contains("id=\"px-hunk-next\""));
+    assert!(html.contains("id=\"px-hunk-pos\">Hunk 1 / 2</span>"));
+    assert!(html.contains("void UDash::Start()"));
+    assert!(html.contains("void UDash::Stop()"));
+
+    // Copy-path action
+    assert!(html.contains("id=\"px-copy-path\""));
+    assert!(html.contains("aria-label=\"Copy depot path\""));
+
+    // Guardrails/Gates drawer with overlaps and pending approval rows
+    assert!(html.contains("id=\"px-guardrails\""));
+    assert!(html.contains("id=\"px-gr-toggle\""));
+    assert!(html.contains("id=\"px-tab-overlaps\""));
+    assert!(html.contains("id=\"px-tab-gates\""));
+    assert!(html.contains("id=\"px-panel-overlaps\""));
+    assert!(html.contains("id=\"px-panel-gates\""));
+    assert!(html.contains("Both workspaces editing Dash.cpp"));
+    assert!(html.contains("p4 submit -c 301"));
+    assert!(html.contains("Submit requires human confirmation"));
+}
+
+#[test]
+fn test_dashboard_workbench_binary_lock_card_and_outdated_revision_metadata() {
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use p4_herdr_sidecar::ui::{
+        collect_dashboard_snapshot, dashboard_diff_key, render_dashboard_html_interactive,
+        DashboardFileDiff,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    let ws = make_ws("ws-art", "agent-art", "/tmp/art", "dev_art", "worker");
+    store.upsert_workspace(&ws).unwrap();
+    store
+        .replace_opened_files_for_client(
+            "dev_art",
+            &[
+                OpenedFile {
+                    depot_file: "//depot/Game/Content/Maps/Arena.umap".into(),
+                    client_file: None,
+                    local_path: None,
+                    rev: Some(2),
+                    have_rev: Some(2),
+                    head_rev: Some(5),
+                    action: "edit".into(),
+                    change: "default".into(),
+                    file_type: "binary+l".into(),
+                    user: "alex".into(),
+                    client: "dev_art".into(),
+                    our_lock: true,
+                    other_lock: false,
+                    exclusive: true,
+                    unresolved: false,
+                    other_opens: vec![],
+                },
+                OpenedFile {
+                    depot_file: "//depot/Game/Content/Audio/Theme.uasset".into(),
+                    client_file: None,
+                    local_path: None,
+                    rev: Some(4),
+                    have_rev: Some(4),
+                    head_rev: Some(4),
+                    action: "edit".into(),
+                    change: "default".into(),
+                    file_type: "binary+l".into(),
+                    user: "alex".into(),
+                    client: "dev_art".into(),
+                    our_lock: false,
+                    other_lock: true,
+                    exclusive: true,
+                    unresolved: false,
+                    other_opens: vec![],
+                },
+            ],
+        )
+        .unwrap();
+
+    let snap = collect_dashboard_snapshot(&store).unwrap();
+    let k_ours = dashboard_diff_key("ws-art", "//depot/Game/Content/Maps/Arena.umap");
+    let k_other = dashboard_diff_key("ws-art", "//depot/Game/Content/Audio/Theme.uasset");
+
+    let diff_ours = DashboardFileDiff {
+        key: k_ours.clone(),
+        workspace_id: "ws-art".into(),
+        workspace_name: "agent-art".into(),
+        p4client: "dev_art".into(),
+        role: "worker".into(),
+        cl: "default".into(),
+        cl_description: String::new(),
+        depot_path: "//depot/Game/Content/Maps/Arena.umap".into(),
+        rel_path: "Game/Content/Maps/Arena.umap".into(),
+        action: "edit".into(),
+        file_type: "binary+l".into(),
+        have_rev: Some(2),
+        head_rev: Some(5),
+        exclusive: true,
+        our_lock: true,
+        other_lock: false,
+        overlaps: vec![],
+        is_binary: true,
+        added: 0,
+        deleted: 0,
+        truncated: false,
+        note: Some("Binary file (binary+l) locked exclusively by you".into()),
+        lines: vec![],
+    };
+
+    let diff_other = DashboardFileDiff {
+        key: k_other.clone(),
+        workspace_id: "ws-art".into(),
+        workspace_name: "agent-art".into(),
+        p4client: "dev_art".into(),
+        role: "worker".into(),
+        cl: "default".into(),
+        cl_description: String::new(),
+        depot_path: "//depot/Game/Content/Audio/Theme.uasset".into(),
+        rel_path: "Game/Content/Audio/Theme.uasset".into(),
+        action: "edit".into(),
+        file_type: "binary+l".into(),
+        have_rev: Some(4),
+        head_rev: Some(4),
+        exclusive: true,
+        our_lock: false,
+        other_lock: true,
+        overlaps: vec![],
+        is_binary: true,
+        added: 0,
+        deleted: 0,
+        truncated: false,
+        note: Some("Locked by another client".into()),
+        lines: vec![],
+    };
+
+    let html_ours = render_dashboard_html_interactive(
+        &snap,
+        &[diff_ours.clone(), diff_other.clone()],
+        Some(&k_ours),
+        None,
+        None,
+    );
+    assert!(html_ours.contains("Binary Asset — No Textual Diff"));
+    assert!(html_ours.contains("diff-meta-card"));
+    assert!(html_ours.contains("diff-meta-grid"));
+    assert!(html_ours.contains("Exclusive lock (+l) held by you"));
+    assert!(html_ours.contains("have #2 · head #5"));
+    assert!(html_ours.contains("class=\"diff-revs rev-outdated\""));
+    assert!(html_ours.contains("title='Outdated: have #2 < head #5'"));
+
+    let html_other = render_dashboard_html_interactive(
+        &snap,
+        &[diff_ours, diff_other],
+        Some(&k_other),
+        None,
+        None,
+    );
+    assert!(html_other.contains("Locked by another client"));
+    assert!(html_other.contains("LOCKED(other)"));
+}
+
+#[test]
+fn test_dashboard_workbench_strict_xss_safety_and_zero_external_urls() {
+    use p4_herdr_sidecar::p4::models::OpenedFile;
+    use p4_herdr_sidecar::store::ChangelistRecord;
+    use p4_herdr_sidecar::ui::{
+        collect_dashboard_snapshot, dashboard_diff_key, render_dashboard_html_interactive,
+        DashboardFileDiff,
+    };
+
+    let xss_script = "</script><script>alert('ws')</script>";
+    let xss_img = "<img src=x onerror=alert('cl')>";
+    let xss_svg = "\"><svg onload=alert('path')>";
+    let xss_diff = "<script>alert('diff')</script><img src=x onerror=alert(9)>";
+    let xss_ovl = "<script>alert('ovl')</script>";
+
+    let store = Store::open_in_memory().unwrap();
+    let ws = make_ws(
+        "ws-xss",
+        xss_script,
+        "/tmp/ws-xss",
+        "dev_xss_client",
+        "worker",
+    );
+    store.upsert_workspace(&ws).unwrap();
+
+    store
+        .upsert_changelist(&ChangelistRecord {
+            cl_number: 777,
+            workspace_id: "ws-xss".into(),
+            session_id: None,
+            task_key: Some(xss_img.into()),
+            status: "pending".into(),
+            description: format!("Fix {xss_img} {xss_script}"),
+            shelved: false,
+            shelved_count: 0,
+            opened_count: 1,
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    let evil_depot = format!("//depot/Game/Source/{xss_svg}.cpp");
+    store
+        .replace_opened_files_for_client(
+            "dev_xss_client",
+            &[OpenedFile {
+                depot_file: evil_depot.clone(),
+                client_file: None,
+                local_path: None,
+                rev: Some(1),
+                have_rev: Some(1),
+                head_rev: Some(1),
+                action: "edit".into(),
+                change: "777".into(),
+                file_type: "text".into(),
+                user: "alex".into(),
+                client: "dev_xss_client".into(),
+                our_lock: false,
+                other_lock: false,
+                exclusive: false,
+                unresolved: false,
+                other_opens: vec![],
+            }],
+        )
+        .unwrap();
+
+    store
+        .record_overlap_event(
+            &evil_depot,
+            "dev_xss_client",
+            "dev_other",
+            "local_edit_overlap",
+            xss_ovl,
+        )
+        .unwrap();
+
+    let snap = collect_dashboard_snapshot(&store).unwrap();
+    let key = dashboard_diff_key("ws-xss", &evil_depot);
+    let diffs = vec![DashboardFileDiff {
+        key: key.clone(),
+        workspace_id: "ws-xss".into(),
+        workspace_name: xss_script.into(),
+        p4client: "dev_xss_client".into(),
+        role: "worker".into(),
+        cl: "777".into(),
+        cl_description: format!("Fix {xss_img} {xss_script}"),
+        depot_path: evil_depot.clone(),
+        rel_path: format!("Game/Source/{xss_svg}.cpp"),
+        action: "edit".into(),
+        file_type: "text".into(),
+        have_rev: Some(1),
+        head_rev: Some(1),
+        exclusive: false,
+        our_lock: false,
+        other_lock: false,
+        overlaps: vec![xss_ovl.into()],
+        is_binary: false,
+        added: 1,
+        deleted: 0,
+        truncated: false,
+        note: Some(xss_diff.into()),
+        lines: vec![
+            format!("@@ -1,1 +1,2 @@ {xss_svg}"),
+            format!("+const char* p = \"{xss_diff}\";"),
+        ],
+    }];
+
+    let html = render_dashboard_html_interactive(&snap, &diffs, Some(&key), None, None);
+
+    // Zero raw injected HTML/script payloads anywhere in SSR markup or embedded JSON
+    assert!(!html.contains("<script>alert("));
+    assert!(!html.contains("</script><script>"));
+    assert!(!html.contains("<img src=x onerror="));
+    assert!(!html.contains("<svg onload="));
+
+    // Escaped versions are present in SSR HTML and JSON script blocks
+    assert!(html.contains("&lt;script&gt;alert(&#39;ovl&#39;)&lt;/script&gt;"));
+    assert!(html.contains("\\u003c/script\\u003e"));
+
+    // Zero unsafe DOM HTML injection APIs in generated JS
+    assert!(!html.contains("innerHTML"));
+    assert!(!html.contains("outerHTML"));
+    assert!(!html.contains("insertAdjacentHTML"));
+    assert!(!html.contains("document.write"));
+
+    // Strictly self-contained: zero external URLs when review_url_template is None
+    assert!(!html.contains("http://"));
+    assert!(!html.contains("https://"));
+}

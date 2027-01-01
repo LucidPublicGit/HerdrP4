@@ -1,13 +1,30 @@
 // Read-only `px` helpers and GPUI diff rendering shared by the perforce-sidecar panel and wide diff pane.
-// Strictly read-only: invokes only `px tree --json` and `px file-diff --json`. Never mutates Perforce state.
+// Strictly read-only: invokes only `px tree --json`, `px file-diff --json`, and `px review`. Never mutates Perforce state.
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { exec, panes, focused } from "herdr";
+import {
+  buildUnifiedRows,
+  buildSplitRows,
+  diffWidth,
+  splitDiffWidth,
+  palette,
+  statRatio,
+} from "./diff-engine.js";
+
+export {
+  buildUnifiedRows,
+  buildSplitRows,
+  diffWidth,
+  splitDiffWidth,
+  palette,
+};
 
 export const MOD = "perforce-sidecar";
 export const SELECTION = "perforce-sidecar.selection";
+export const icon = (name) => `mods/${MOD}/${name}.svg`;
 
-export const BINARY = /binary|apple|resource/i;
+const BINARY = /binary|apple|resource/i;
 export const isBinary = (type) => BINARY.test(type || "");
 
 export function explain(text) {
@@ -81,67 +98,119 @@ export async function launchReview(target, workspaceId, cl, shelved = false) {
   return r.stdout;
 }
 
-const cleanLine = (line) => {
-  const s = String(line ?? "").replace(/\t/g, "    ");
-  return s.length > 4000 ? s.slice(0, 4000) + "… (line truncated)" : s;
+const TOKEN_COLOR = {
+  kw: "synKw",
+  type: "synType",
+  str: "synStr",
+  num: "synNum",
+  cmt: "synCmt",
+  fn: "synFn",
+  pre: "synPre",
 };
 
-// Number each unified diff line once so virtual list rendering stays O(visible rows).
-export function diffRows(lines) {
-  let old = 0, next = 0;
-  return (lines ?? []).map((raw) => {
-    const line = cleanLine(raw);
-    const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
-    if (m) {
-      old = +m[1];
-      next = +m[2];
-      return { kind: "@", text: line };
-    }
-    const kind = line[0];
-    const text = line.slice(1) || " ";
-    if (kind === "-") return { kind, old: old++, text };
-    if (kind === "+") return { kind, next: next++, text };
-    if (kind === " ") return { kind, old: old++, next: next++, text };
-    return { kind: "", text: line };
-  });
+function segmentColor(token, t, c) {
+  const key = TOKEN_COLOR[token];
+  return (key && c?.[key]) || t.foreground;
 }
 
-export const diffWidth = (rows, gutter) => Math.max(300, ...rows.map((r) => r.text.length * 7 + gutter));
+function renderCodeSegments(segments, fallbackText, wordBg, t, c) {
+  if (Array.isArray(segments) && segments.length > 0) {
+    return h_flex().flex_1().min_w(0).items_center().children(
+      segments.map((seg) =>
+        div().flex_none().whitespace_nowrap()
+          .text_color(segmentColor(seg.token, t, c))
+          .when(Boolean(seg.changed && wordBg), (e) => e.bg(wordBg).rounded(2))
+          .child(seg.text)
+      )
+    );
+  }
+  return div().flex_1().min_w(0).whitespace_nowrap().text_color(t.foreground).child(fallbackText || " ");
+}
 
-// Solid GitHub-like diff palette readable on both dark and light themes.
-export function palette(dark) {
-  return dark
-    ? { addBg: "#2d4236", delBg: "#51292b", add: "#68b78d", del: "#ea7f81" }
-    : { addBg: "#e6ffec", delBg: "#ffebe9", add: "#1a7f37", del: "#cf222e" };
+function renderHunkRow(row, t, c) {
+  const hunkFg = c.hunkFg ?? t.dim;
+  const label = row.hunk?.label ?? row.text;
+  const context = row.hunk?.context ?? "";
+  const hasCounter = Boolean(row.hunkIndex && row.hunkTotal);
+  return h_flex().w_full().h(24).flex_none().px(10).gap(8).items_center()
+    .bg(c.hunkBg ?? t.raised)
+    .border_b(1).border_color(c.hunkBorder ?? t.border)
+    .child(div().flex_none().px(6).py(1).rounded(4).bg(hunkFg + "1a").text_size(10.5).font_semibold().text_color(hunkFg).child(label))
+    .when(Boolean(context), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(context)))
+    .when(!context, (e) => e.child(div().flex_1()))
+    .when(hasCounter, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(`Hunk ${row.hunkIndex}/${row.hunkTotal}`)));
 }
 
 export function diffRow(row, t, wide, c) {
-  if (row.kind === "@") {
-    return div().w_full().pl(14).h(20).flex_none().truncate().bg(t.raised).text_color(t.dim).child(row.text);
-  }
+  if (row.kind === "@") return renderHunkRow(row, t, c);
   const plus = row.kind === "+";
   const minus = row.kind === "-";
   const color = plus ? c.add : minus ? c.del : null;
-  const num = (n) => div().w(wide ? 40 : 32).flex_none().text_right().text_color(color ?? t.dim).child(n === undefined ? "" : String(n));
-  return h_flex().w_full().h(20).flex_none()
-    .when(plus, (e) => e.bg(c.addBg))
-    .when(minus, (e) => e.bg(c.delBg))
+  const rowBg = plus ? c.addBg : minus ? c.delBg : null;
+  const gutterBg = plus ? (c.addGutterBg ?? c.addBg) : minus ? (c.delGutterBg ?? c.delBg) : null;
+  const wordBg = plus ? c.addWordBg : minus ? c.delWordBg : null;
+  const num = (n) => div().w(wide ? 38 : 32).flex_none().text_right().text_color(color ?? t.dim).child(n === undefined ? "" : String(n));
+
+  return h_flex().w_full().h(21).flex_none().items_center()
+    .when(Boolean(rowBg), (e) => e.bg(rowBg))
     .child(div().w(3).h_full().flex_none().when(Boolean(color), (e) => e.bg(color)))
-    .child(h_flex().h_full().flex_none().gap(6).pr(8).border_r(1).border_color(color ? color + "40" : t.border)
+    .child(h_flex().h_full().flex_none().items_center().gap(6).pl(4).pr(8)
+      .border_r(1).border_color(color ? color + "40" : t.border)
+      .when(Boolean(gutterBg), (e) => e.bg(gutterBg))
       .when(wide, (e) => e.child(num(row.old)).child(num(row.next)))
       .when(!wide, (e) => e.child(num(minus ? row.old : row.next))))
-    .child(div().w(18).flex_none().text_center().text_color(color ?? t.dim).child(plus || minus ? row.kind : ""))
-    .child(div().flex_1().min_w(0).whitespace_nowrap().text_color(t.foreground).child(row.text));
+    .child(div().w(18).flex_none().text_center().font_semibold().text_color(color ?? t.dim).child(plus || minus ? row.kind : ""))
+    .child(renderCodeSegments(row.segments, row.text, wordBg, t, c));
+}
+
+function renderSplitCell(cell, t, c, withDivider) {
+  const base = h_flex().flex_1().min_w(0).h_full().items_center().overflow_hidden()
+    .when(withDivider, (e) => e.border_r(1).border_color(t.border));
+  if (!cell) {
+    return base.bg(c.emptyBg ?? t.raised);
+  }
+  const plus = cell.kind === "+";
+  const minus = cell.kind === "-";
+  const color = plus ? c.add : minus ? c.del : null;
+  const cellBg = plus ? c.addBg : minus ? c.delBg : null;
+  const gutterBg = plus ? (c.addGutterBg ?? c.addBg) : minus ? (c.delGutterBg ?? c.delBg) : null;
+  const wordBg = plus ? c.addWordBg : minus ? c.delWordBg : null;
+
+  return base
+    .when(Boolean(cellBg), (e) => e.bg(cellBg))
+    .child(div().w(3).h_full().flex_none().when(Boolean(color), (e) => e.bg(color)))
+    .child(h_flex().h_full().flex_none().items_center().pl(4).pr(6)
+      .border_r(1).border_color(color ? color + "40" : t.border)
+      .when(Boolean(gutterBg), (e) => e.bg(gutterBg))
+      .child(div().w(36).flex_none().text_right().text_color(color ?? t.dim).child(cell.lineNo === undefined ? "" : String(cell.lineNo))))
+    .child(div().w(16).flex_none().text_center().font_semibold().text_color(color ?? t.dim).child(plus || minus ? cell.kind : ""))
+    .child(renderCodeSegments(cell.segments, cell.text, wordBg, t, c));
+}
+
+export function splitDiffRow(row, t, c) {
+  if (row.kind === "@") return renderHunkRow(row, t, c);
+  return h_flex().w_full().h(21).flex_none().items_center()
+    .child(renderSplitCell(row.left, t, c, true))
+    .child(renderSplitCell(row.right, t, c, false));
+}
+
+export function diffStatBar(added, deleted, t, c) {
+  const { addBlocks, delBlocks, neutralBlocks } = statRatio(added, deleted, 5);
+  const pips = [];
+  for (let i = 0; i < addBlocks; i++) pips.push(div().w(4).h(6).rounded(1).bg(c.add));
+  for (let i = 0; i < delBlocks; i++) pips.push(div().w(4).h(6).rounded(1).bg(c.del));
+  for (let i = 0; i < neutralBlocks; i++) pips.push(div().w(4).h(6).rounded(1).bg(t.border));
+  return h_flex().flex_none().gap(1.5).items_center().children(pips);
 }
 
 export function statChips(added, deleted, t, c) {
   const out = [];
-  if (added > 0) out.push(div().flex_none().text_size(10.5).text_color(c.add).child(`+${added}`));
-  if (deleted > 0) out.push(div().flex_none().text_size(10.5).text_color(c.del).child(`−${deleted}`));
+  if (added > 0) out.push(div().flex_none().text_size(10.5).font_semibold().text_color(c.add).child(`+${added}`));
+  if (deleted > 0) out.push(div().flex_none().text_size(10.5).font_semibold().text_color(c.del).child(`−${deleted}`));
   return out;
 }
 
-export const ACTIONS = {
+const ACTIONS = {
   edit: ["M", "ansi4"],
   add: ["A", "ansi2"],
   delete: ["D", "ansi1"],
@@ -155,6 +224,9 @@ export const ACTIONS = {
 };
 
 export function actionBadge(action, t) {
-  const [letter, color] = ACTIONS[action] ?? ["?", "dim"];
-  return div().w(14).flex_none().text_size(11).font_semibold().text_color(t[color] ?? t.dim).child(letter);
+  const [letter, colorKey] = ACTIONS[action] ?? ["?", "dim"];
+  const color = t[colorKey] ?? t.dim;
+  return div().size(18).flex_none().flex().items_center().justify_center()
+    .rounded(4).bg(color + "22").text_size(10.5).font_semibold().text_color(color)
+    .child(letter);
 }

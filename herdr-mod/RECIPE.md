@@ -4,19 +4,42 @@ Following the exact zero-fork layout-cloning workflow pioneered by `wkruan/herdr
 
 ## Capabilities (Strictly Read-Only)
 
-- **Multi-Workspace Collapsible Tree (`Workspace -> Pending CL -> File`)**: Queries `px tree --json` across **all** registered Perforce workspaces (`worker` and `reviewer` role chips, `CL #N`, `N shelved`, `+l LOCK`, `OVERLAP`, `+added / -deleted` line stats, and pending `GATE` policy banners).
-- **Inline Unified Diff Viewer**: Clicking any file in any workspace fetches `px file-diff --workspace <id> --depot <path> --json` and renders a color-coded virtualized unified diff in the bottom half of the panel (supporting `edit`, `add`, `delete`, `move/add`, unchanged notices, and `binary+l` metadata notes).
-- **Wide Diff Pane (`{ view: "diff", space }`)**: Click the **Expand (`⤢`)** button or press `Enter` to split a full-width diff pane on the right via `pane.split`. It automatically follows `shared("perforce-sidecar.selection")` across any workspace and file you select, with dual old/new line number gutters.
+- **Multi-Workspace Collapsible Tree (`Workspace -> Pending CL -> File`)**: Queries `px tree --json` across **all** registered Perforce workspaces (`worker` and `reviewer` role badges, `CL #N`, shelved file counts, `+l` lock/overlap/outdated/unresolved badges, and 5-pip `+added / −deleted` diffstat bars).
+- **Quick Filters & Collapsible Alert Strip**: Compact filter pills (`All`, `Alerts`, `Workers`, `Reviewers`) plus a collapsible consolidated alert strip that surfaces active cross-workspace overlaps and pending `px approvals` policy gates without crowding the tree.
+- **Paired Intra-Line Word Diffs & Syntax Highlighting**: `diff-engine.js` pairs consecutive `-`/`+` edits using bounded LCS to highlight exact changed tokens (while suppressing noisy low-similarity speckling) layered over a lightweight single-pass syntax highlighter (C++/Unreal, Rust, JS/TS, Python, JSON, INI/TOML/YAML, Shell).
+- **Inline Diff Viewer & Wide Diff Pane (`{ view: "diff", space }`)**: Click any file to inspect its virtualized unified diff inline with hunk jump navigation (`Hunk i/N`) and a tall-split toggle, or press `Enter` / click **Expand** to open a full-width right pane following `shared("perforce-sidecar.selection")`. The wide pane adds a persisted **Unified / Split** side-by-side view toggle, dual line-number gutters, and rich metadata cards for binary/locked/unchanged files.
+- **Synced Colorblind-Safe (CVD) Palette & Lucide SVG Icons**: Toggle the Blue/Amber CVD-safe palette from either the sidecar header or the wide diff toolbar — the setting syncs live across both views via `shared("perforce-sidecar.prefs")` and `localStorage`, paired with crisp Lucide SVG icons throughout.
 - **External Review Tool Launch**: Right-click any changelist row to copy its CL number, description, or `px review` command — and when `settings.review_command` (or `PX_REVIEW_CMD`) is configured, click **Open CL #N in review tool** directly from the context menu.
-- **Keyboard Navigation**:
-  - `↑` / `↓` or `k` / `j`: move across visible files and load their diff
-  - `←` / `→` or `h` / `l`: fold / unfold the active changelist or workspace
-  - `Enter`: open or focus the wide diff pane
-  - `r`: manually refresh all registered workspaces
+
+## Keyboard Shortcuts
+
+### Sidecar Panel (`panel.js`)
+
+| Key | Action |
+| --- | --- |
+| `↑` / `↓` or `k` / `j` | Move across visible files and load their inline diff |
+| `Home` / `End` | Jump to the first or last visible file |
+| `←` / `→` or `h` / `l` | Fold / unfold the active changelist or workspace |
+| `[` / `]` or `p` / `n` | Jump to previous / next diff hunk |
+| `f` | Cycle quick filter (`All` → `Alerts` → `Workers` → `Reviewers`) |
+| `c` | Toggle colorblind-safe (CVD Blue/Amber) diff palette |
+| `Enter` | Open or focus the wide diff pane |
+| `Esc` | Close the inline diff viewer (or reset active filter to `All`) |
+| `r` | Manually refresh all registered workspaces |
+
+### Wide Diff Pane (`diff.js`)
+
+| Key | Action |
+| --- | --- |
+| `[` / `]` or `p` / `n` | Jump to previous / next diff hunk |
+| `u` | Switch to Unified diff view |
+| `s` | Switch to Side-by-side Split diff view |
+| `c` | Toggle colorblind-safe (CVD Blue/Amber) diff palette |
+| `r` | Refresh the active file diff |
 
 ## Install / Hot-Reload
 
-1. Copy the entire `herdr-mod/mods/perforce-sidecar` directory (`main.js`, `panel.js`, `diff.js`, `px.js`, `mod.json`) into:
+1. Copy the entire `herdr-mod/mods/perforce-sidecar` directory — including `main.js`, `panel.js`, `diff.js`, `px.js`, `diff-engine.js`, `mod.json`, and all `*.svg` icons — into:
    - macOS/Linux: `~/.config/herdr-app/mods/perforce-sidecar`
    - Windows: `%APPDATA%\herdr-app\mods\perforce-sidecar`
    > Note: Herdr's hot reload does not follow symlinks or Windows junctions; copy the directory directly. Ensure the rebuilt `px` binary (with `px tree` and `px file-diff`) is on `PATH`.
@@ -34,6 +57,16 @@ Following the exact zero-fork layout-cloning workflow pioneered by `wkruan/herdr
    herdr-app check ~/.config/herdr-app/mods/perforce-sidecar
    herdr-app do layout.switch '{"name":"main-p4-sidecar"}'
    ```
+
+## Local Verification
+
+Run the syntax check, zero-dependency JS diff/audit suite, and Rust test suite from the repository root:
+
+```sh
+for f in herdr-mod/mods/perforce-sidecar/*.js; do node --check "$f"; done
+node --test tests/sidecar_js_tests.mjs
+cargo test
+```
 
 ## Pairing with `wkruan/herdr-app-perforce`
 

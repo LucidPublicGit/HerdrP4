@@ -1,6 +1,6 @@
 // Multi-workspace collapsible Perforce tree (Workspace -> Pending CL -> File) with inline unified diff.
 // Strictly read-only: queries `px tree --json` and `px file-diff --json`.
-import { div } from "gpui-kit";
+import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import {
   spaces, panes, focused, layout, window, theme, settings,
@@ -11,9 +11,14 @@ import * as PX from "./px.js";
 const POLL_MS = 6000;
 const HUNG_MS = 45000;
 const BIG_CL = 200;
-const WS_ROW = 32;
+const WS_ROW = 34;
 const CL_ROW = 28;
-const FILE_ROW = 25;
+const FILE_ROW = 26;
+const PREFS = "perforce-sidecar.prefs";
+const ACTION_ERROR = "perforce-sidecar.action-error";
+const CVD_KEY = "px-sidecar-cvd";
+const DEFAULT_ALERT_LIMIT = 3;
+const FILTERS = ["all", "alerts", "workers", "reviewers"];
 const { MOD, SELECTION } = PX;
 
 function visibleMod(node, mod) {
@@ -26,27 +31,149 @@ function visibleMod(node, mod) {
 
 const fileKey = (wsId, depot) => `${wsId}\0${depot}`;
 
+const isOutdated = (f) => f.have_rev != null && f.head_rev != null && f.have_rev < f.head_rev;
+
+function isAlertFile(f) {
+  return Boolean(
+    (f.overlaps?.length ?? 0) > 0 ||
+    f.exclusive ||
+    f.our_lock ||
+    f.other_lock ||
+    isOutdated(f) ||
+    f.unresolved
+  );
+}
+
+function storageGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function storageSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage failures in restricted contexts.
+  }
+}
+
+function loadJsonStorage(key, fallback) {
+  try {
+    const raw = storageGet(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function emptyDiff(loading = false) {
+  return {
+    rows: [],
+    sizes: [],
+    hunkIndices: [],
+    hunkCursor: -1,
+    note: null,
+    added: 0,
+    deleted: 0,
+    isBinary: false,
+    meta: null,
+    width: 300,
+    loading,
+  };
+}
+
+function selectionPayload(entry, target) {
+  const { ws, cl, f } = entry;
+  return {
+    workspaceId: ws.workspace_id,
+    workspaceName: ws.name,
+    client: ws.p4client,
+    role: ws.role,
+    cl: cl.change,
+    clDesc: cl.description ?? "",
+    depot: f.depot_path,
+    rel: f.rel_path,
+    action: f.action,
+    fileType: f.file_type,
+    haveRev: f.have_rev,
+    headRev: f.head_rev,
+    exclusive: Boolean(f.exclusive),
+    ourLock: Boolean(f.our_lock),
+    otherLock: Boolean(f.other_lock),
+    unresolved: Boolean(f.unresolved),
+    overlaps: f.overlaps ?? [],
+    cwd: target.cwd,
+    on: target.on ?? null,
+  };
+}
+
+function openWideDiff(spaceId = null) {
+  const allSpaces = spaces();
+  const space = (spaceId ? allSpaces.find((s) => s.id === spaceId) : null) ?? allSpaces.find((s) => s.active);
+  const tab = space?.tabs?.find((x) => x.active);
+  if (!tab) return;
+  const inTab = panes().filter((p) => p.tab === tab.id);
+  const open = inTab.find((p) => p.mod === MOD);
+  if (open) return run("pane.focus", { pane: open.pane });
+  const f = focused();
+  const base = inTab.find((p) => p.pane === f?.pane && !p.mod) ?? inTab.find((p) => !p.mod) ?? inTab[0];
+  run("pane.split", {
+    direction: "right",
+    ...(base ? { pane: base.pane } : {}),
+    mod: MOD,
+    props: { view: "diff", space: space.id },
+  });
+}
+
 export function copyMenu() {
   const t = theme(), { menu, overlay } = props();
-  return v_flex().id("px-menu").w_full().p(4).gap(1).text_size(12.5).text_color(t.foreground).children(
+  return v_flex().id("px-menu").w_full().p(4).gap(1).text_size(12).text_color(t.foreground).children(
     (menu ?? []).map((item, i) =>
-      h_flex().id(`px-menu-${i}`).h(28).px(10).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+      h_flex().id(`px-menu-${i}`).h(28).px(10).gap(8).items_center().rounded(6).cursor_pointer()
+        .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => {
-          if (item.action === "review" && item.target) {
+          if (item.action === "open-diff") {
+            if (item.space && item.selection) {
+              const all = { ...(shared(SELECTION) ?? {}) };
+              all[item.space] = item.selection;
+              setShared(SELECTION, all);
+            }
             closeOverlay(overlay);
-            PX.launchReview(item.target, item.workspaceId, item.cl, Boolean(item.shelved)).catch(() => {});
+            openWideDiff(item.space);
+          } else if (item.action === "review" && item.target) {
+            closeOverlay(overlay);
+            setShared(ACTION_ERROR, null);
+            PX.launchReview(item.target, item.workspaceId, item.cl, Boolean(item.shelved)).catch((e) => {
+              setShared(ACTION_ERROR, {
+                message: `Review launch failed: ${PX.explain(e?.message ?? e)}`,
+                at: Date.now(),
+              });
+            });
           } else {
             cx.write_to_clipboard(item.text ?? "");
             closeOverlay(overlay);
           }
         })
-        .child(div().truncate().child(item.label)))
+        .when(Boolean(item.icon), (e) => e.child(svg(PX.icon(item.icon)).size(12).flex_none().text_color(t.dim)))
+        .child(div().flex_1().min_w(0).truncate().child(item.label)))
   );
 }
 
 export class Panel {
   init(cx) {
-    this.collapsed = JSON.parse(localStorage.getItem("px-sidecar-collapsed") ?? "{}");
+    this.collapsed = loadJsonStorage("px-sidecar-collapsed", {});
+    const storedCvd = storageGet(CVD_KEY);
+    const sharedPrefs = shared(PREFS) ?? {};
+    this.cvd = storedCvd !== null
+      ? (storedCvd === "1" || storedCvd === "true")
+      : Boolean(sharedPrefs.cvd || sharedPrefs.palette === "cvd");
+    this.lastSharedCvd = this.cvd;
+    this.lastActionErrorAt = 0;
+    this.syncPrefs();
+
     this.size = { width: 380, height: 640 };
     this.lastPoll = 0;
     this.visible = false;
@@ -57,11 +184,42 @@ export class Panel {
     this.again = false;
     this.space = null;
     this.target = null;
+    this.tallDiff = false;
     this.reset();
     this.handle = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new();
+    this.diffScroll = VirtualListScrollHandle.new();
     cx.timer.every(1200, (cx) => this.tick(cx, false));
     cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); this.command(c, cx); } });
+  }
+
+  syncPrefs() {
+    const prev = shared(PREFS) ?? {};
+    const mode = this.cvd ? "cvd" : "default";
+    if (Boolean(prev.cvd) !== this.cvd || prev.palette !== mode) {
+      setShared(PREFS, { ...prev, cvd: this.cvd, palette: mode });
+    }
+  }
+
+  pullSharedPrefs() {
+    const sp = shared(PREFS);
+    if (!sp) return;
+    const remote = typeof sp.cvd === "boolean"
+      ? sp.cvd
+      : (sp.palette === "cvd" ? true : sp.palette === "default" ? false : null);
+    if (remote !== null && remote !== this.lastSharedCvd) {
+      this.cvd = remote;
+      this.lastSharedCvd = remote;
+      storageSet(CVD_KEY, remote ? "1" : "0");
+    }
+  }
+
+  toggleCvd(cx) {
+    this.cvd = !this.cvd;
+    this.lastSharedCvd = this.cvd;
+    storageSet(CVD_KEY, this.cvd ? "1" : "0");
+    this.syncPrefs();
+    cx.notify();
   }
 
   reset() {
@@ -72,11 +230,16 @@ export class Panel {
     this.wsBy = new Map();
     this.clBy = new Map();
     this.fileBy = new Map();
+    this.visibleFileKeys = new Set();
+    this.alertFileCount = 0;
+    this.filter = "all";
+    this.alertsOpen = false;
+    this.alertsShowAll = false;
     this.error = null;
     this.loaded = false;
     this.selKey = null;
     this.picked = false;
-    this.diff = { rows: [], note: null, added: 0, deleted: 0, isBinary: false, width: 300, loading: false };
+    this.diff = emptyDiff(false);
   }
 
   isShown() { return visibleMod(layout(), MOD); }
@@ -85,6 +248,12 @@ export class Panel {
   tick(cx, force = false) {
     try {
       if (!this.isShown()) { this.visible = false; return; }
+      const actionErr = shared(ACTION_ERROR);
+      const actionErrAt = actionErr?.at ?? 0;
+      if (actionErrAt !== this.lastActionErrorAt) {
+        this.lastActionErrorAt = actionErrAt;
+        cx.notify();
+      }
       const space = spaces().find((s) => s.active);
       if (!space) return;
       const now = Date.now();
@@ -185,7 +354,46 @@ export class Panel {
   }
 
   saveFold() {
-    localStorage.setItem("px-sidecar-collapsed", JSON.stringify(this.collapsed));
+    storageSet("px-sidecar-collapsed", JSON.stringify(this.collapsed));
+  }
+
+  allCollapsed() {
+    const workspaces = this.tree?.workspaces ?? [];
+    if (!workspaces.length) return false;
+    return workspaces.every((ws) => this.isWsCollapsed(ws.workspace_id));
+  }
+
+  toggleAllFold(cx) {
+    const workspaces = this.tree?.workspaces ?? [];
+    if (!workspaces.length) return;
+    const expandAll = this.allCollapsed();
+    for (const ws of workspaces) {
+      this.collapsed[this.wsFoldKey(ws.workspace_id)] = !expandAll;
+      if (expandAll) {
+        for (const cl of ws.changelists ?? []) {
+          this.collapsed[this.clFoldKey(ws.workspace_id, cl.change)] = false;
+        }
+      }
+    }
+    this.saveFold();
+    this.rebuild();
+    cx.notify();
+  }
+
+  setFilter(next, cx) {
+    if (this.filter === next) return;
+    this.filter = next;
+    this.rebuild();
+    if (this.selKey && !this.visibleFileKeys.has(this.selKey)) {
+      const first = this.firstFileEntry();
+      if (first) {
+        this.select(first);
+        this.loadDiff(cx);
+      } else {
+        this.select(null);
+      }
+    }
+    cx.notify();
   }
 
   rebuild() {
@@ -193,25 +401,62 @@ export class Panel {
     this.wsBy = new Map();
     this.clBy = new Map();
     this.fileBy = new Map();
+    this.visibleFileKeys = new Set();
+    let alertCount = 0;
+
     const workspaces = this.tree?.workspaces ?? [];
     for (const ws of workspaces) {
       this.wsBy.set(ws.workspace_id, ws);
-      const wsCollapsed = this.isWsCollapsed(ws.workspace_id);
-      rows.push({ kind: "ws", ws, collapsed: wsCollapsed });
-      if (wsCollapsed) continue;
       for (const cl of ws.changelists ?? []) {
         const ck = `${ws.workspace_id}\0${cl.change}`;
         this.clBy.set(ck, { ws, cl });
-        const clCollapsed = this.isClCollapsed(ws.workspace_id, cl);
-        rows.push({ kind: "cl", ws, cl, collapsed: clCollapsed });
-        if (clCollapsed) continue;
         for (const f of cl.files ?? []) {
           const fk = fileKey(ws.workspace_id, f.depot_path);
-          this.fileBy.set(fk, { ws, cl, f });
+          this.fileBy.set(fk, { ws, cl, f, fk });
+          if (isAlertFile(f)) alertCount++;
+        }
+      }
+    }
+    this.alertFileCount = alertCount;
+
+    for (const ws of workspaces) {
+      const role = String(ws.role || "").toLowerCase();
+      if (this.filter === "workers" && role === "reviewer") continue;
+      if (this.filter === "reviewers" && role !== "reviewer") continue;
+
+      const matchedCls = [];
+      let wsFileCount = 0;
+      for (const cl of ws.changelists ?? []) {
+        const files = this.filter === "alerts"
+          ? (cl.files ?? []).filter(isAlertFile)
+          : (cl.files ?? []);
+        if (this.filter === "alerts" && !files.length) continue;
+        wsFileCount += files.length;
+        matchedCls.push({ cl, files });
+      }
+      if (this.filter === "alerts" && !matchedCls.length) continue;
+
+      const wsCollapsed = this.isWsCollapsed(ws.workspace_id);
+      rows.push({
+        kind: "ws",
+        ws,
+        collapsed: wsCollapsed,
+        fileCount: this.filter === "alerts" ? wsFileCount : (ws.opened_total ?? wsFileCount),
+      });
+      if (wsCollapsed) continue;
+
+      for (const { cl, files } of matchedCls) {
+        const clCollapsed = this.isClCollapsed(ws.workspace_id, cl);
+        rows.push({ kind: "cl", ws, cl, collapsed: clCollapsed, fileCount: files.length });
+        if (clCollapsed) continue;
+        for (const f of files) {
+          const fk = fileKey(ws.workspace_id, f.depot_path);
+          this.visibleFileKeys.add(fk);
           rows.push({ kind: "file", ws, cl, f, fk });
         }
       }
     }
+
     this.rows = rows;
     this.sizes = rows.map((r) => (r.kind === "ws" ? WS_ROW : r.kind === "cl" ? CL_ROW : FILE_ROW));
   }
@@ -221,49 +466,44 @@ export class Panel {
     return row ? { ws: row.ws, cl: row.cl, f: row.f, fk: row.fk } : null;
   }
 
+  scrollToRowKey(kind, key) {
+    const idx = this.rows.findIndex((r) => {
+      if (kind === "file") return r.kind === "file" && r.fk === key;
+      if (kind === "cl") return r.kind === "cl" && `${r.ws.workspace_id}\0${r.cl.change}` === key;
+      if (kind === "ws") return r.kind === "ws" && r.ws.workspace_id === key;
+      return false;
+    });
+    if (idx >= 0) this.scroll.scroll_to_item(idx, "center");
+  }
+
   toggleWs(wsId, cx) {
-    this.collapsed[this.wsFoldKey(wsId)] = !this.isWsCollapsed(wsId);
+    const collapsing = !this.isWsCollapsed(wsId);
+    this.collapsed[this.wsFoldKey(wsId)] = collapsing;
     this.saveFold();
     this.rebuild();
+    if (!collapsing && this.selKey && this.visibleFileKeys.has(this.selKey)) {
+      this.scrollToRowKey("file", this.selKey);
+    }
     cx.notify();
   }
 
   toggleCl(wsId, cl, cx) {
-    this.collapsed[this.clFoldKey(wsId, cl.change)] = !this.isClCollapsed(wsId, cl);
+    const collapsing = !this.isClCollapsed(wsId, cl);
+    this.collapsed[this.clFoldKey(wsId, cl.change)] = collapsing;
     this.saveFold();
     this.rebuild();
+    if (!collapsing && this.selKey && this.visibleFileKeys.has(this.selKey)) {
+      this.scrollToRowKey("file", this.selKey);
+    }
     cx.notify();
   }
 
   select(entry) {
     this.selKey = entry ? entry.fk : null;
-    this.diff = {
-      rows: [], note: null, added: 0, deleted: 0, isBinary: false, width: 300,
-      loading: Boolean(entry),
-    };
+    this.diff = emptyDiff(Boolean(entry));
     const all = { ...(shared(SELECTION) ?? {}) };
     if (entry && this.target) {
-      const { ws, cl, f } = entry;
-      all[this.space] = {
-        workspaceId: ws.workspace_id,
-        workspaceName: ws.name,
-        client: ws.p4client,
-        role: ws.role,
-        cl: cl.change,
-        clDesc: cl.description ?? "",
-        depot: f.depot_path,
-        rel: f.rel_path,
-        action: f.action,
-        fileType: f.file_type,
-        haveRev: f.have_rev,
-        headRev: f.head_rev,
-        exclusive: f.exclusive,
-        ourLock: f.our_lock,
-        otherLock: f.other_lock,
-        overlaps: f.overlaps ?? [],
-        cwd: this.target.cwd,
-        on: this.target.on ?? null,
-      };
+      all[this.space] = selectionPayload(entry, this.target);
     } else if (this.space) {
       delete all[this.space];
     }
@@ -292,25 +532,26 @@ export class Panel {
       let diff;
       try {
         const res = await PX.fetchFileDiff(target, entry.ws.workspace_id, entry.f.depot_path, 1500);
-        const rows = PX.diffRows(res.lines);
+        const filePath = entry.f.rel_path || entry.f.depot_path;
+        const built = PX.buildUnifiedRows(res.lines, filePath);
+        const sizes = built.rows.map((r) => (r.kind === "@" ? 24 : 21));
         diff = {
-          rows,
+          rows: built.rows,
+          sizes,
+          hunkIndices: built.hunkIndices,
+          hunkCursor: built.hunkIndices.length > 0 ? 0 : -1,
           note: res.note ?? null,
-          added: res.added ?? 0,
-          deleted: res.deleted ?? 0,
+          added: res.added ?? built.added ?? 0,
+          deleted: res.deleted ?? built.deleted ?? 0,
           isBinary: Boolean(res.is_binary),
-          width: PX.diffWidth(rows, 75),
+          meta: res,
+          width: PX.diffWidth(built.rows, 78),
           loading: false,
         };
       } catch (e) {
         diff = {
-          rows: [],
+          ...emptyDiff(false),
           note: `Cannot load diff: ${PX.explain(e?.message ?? e)}`,
-          added: 0,
-          deleted: 0,
-          isBinary: false,
-          width: 300,
-          loading: false,
         };
       }
       if (this.token !== token || this.selKey !== fk) return;
@@ -319,21 +560,20 @@ export class Panel {
     });
   }
 
+  jumpHunk(delta, cx) {
+    const indices = this.diff.hunkIndices;
+    if (!indices || !indices.length) return;
+    const n = indices.length;
+    const next = this.diff.hunkCursor < 0
+      ? (delta >= 0 ? 0 : n - 1)
+      : (this.diff.hunkCursor + delta + n) % n;
+    this.diff.hunkCursor = next;
+    this.diffScroll.scroll_to_item(indices[next], "center");
+    cx.notify();
+  }
+
   expand() {
-    const space = spaces().find((s) => s.active);
-    const tab = space?.tabs?.find((x) => x.active);
-    if (!tab) return;
-    const inTab = panes().filter((p) => p.tab === tab.id);
-    const open = inTab.find((p) => p.mod === MOD);
-    if (open) return run("pane.focus", { pane: open.pane });
-    const f = focused();
-    const base = inTab.find((p) => p.pane === f?.pane && !p.mod) ?? inTab.find((p) => !p.mod) ?? inTab[0];
-    run("pane.split", {
-      direction: "right",
-      ...(base ? { pane: base.pane } : {}),
-      mod: MOD,
-      props: { view: "diff", space: space.id },
-    });
+    openWideDiff(this.space);
   }
 
   itemClick(key, cx) {
@@ -346,13 +586,13 @@ export class Panel {
     } else if (key.startsWith("f:")) {
       const fk = key.slice(2);
       const hit = this.fileBy.get(fk);
-      if (hit) this.pick({ ...hit, fk }, cx);
+      if (hit) this.pick(hit, cx);
     }
   }
 
   itemMenu(key) {
     const show = (items) => openOverlay({
-      mod: MOD, kind: "popup", width: 240, height: items.length * 29 + 10, props: { menu: items },
+      mod: MOD, kind: "popup", width: 260, height: items.length * 29 + 10, props: { menu: items },
     });
     if (key.startsWith("ws:")) {
       const ws = this.wsBy.get(key.slice(3));
@@ -372,6 +612,7 @@ export class Panel {
               ? "Open default CL in review tool"
               : `Open CL #${hit.cl.change} in review tool`,
             action: "review",
+            icon: "expand",
             target: this.target,
             workspaceId: hit.ws.workspace_id,
             cl: hit.cl.change,
@@ -399,24 +640,45 @@ export class Panel {
     }
     if (key.startsWith("f:")) {
       const hit = this.fileBy.get(key.slice(2));
-      if (hit) show([
-        { label: "Copy depot path", text: hit.f.depot_path },
-        ...(hit.f.local_path ? [{ label: "Copy local path", text: hit.f.local_path }] : []),
-        { label: `Copy client (${hit.ws.p4client})`, text: hit.ws.p4client },
-      ]);
+      if (hit) {
+        const items = [];
+        if (this.target && this.space) {
+          items.push({
+            label: "Open wide diff pane",
+            action: "open-diff",
+            icon: "expand",
+            space: this.space,
+            selection: selectionPayload(hit, this.target),
+          });
+        }
+        items.push(
+          { label: "Copy depot path", text: hit.f.depot_path },
+          ...(hit.f.local_path ? [{ label: "Copy local path", text: hit.f.local_path }] : []),
+          { label: `Copy client (${hit.ws.p4client})`, text: hit.ws.p4client },
+        );
+        show(items);
+      }
     }
   }
 
-  // Keyboard: ↑/↓ (k/j) across files, ←/→ (h/l) fold/unfold CL or workspace, Enter wide diff, r refresh.
+  // Keyboard: ↑/↓ (k/j) across files, Home/End first/last, ←/→ (h/l) fold/unfold,
+  // [/] (p/n) prev/next diff hunk, f cycle filter, c toggle CVD, Esc close diff or clear filter, Enter wide diff, r refresh.
   key(e, cx) {
     if (e.modifiers?.control || e.modifiers?.alt || e.modifiers?.platform) return;
     const map = {
       down: "next", j: "next",
       up: "prev", k: "prev",
+      home: "first",
+      end: "last",
       enter: "expand",
+      escape: "escape",
       r: "refresh",
       left: "fold", h: "fold",
       right: "unfold", l: "unfold",
+      "[": "prev_hunk", p: "prev_hunk",
+      "]": "next_hunk", n: "next_hunk",
+      f: "cycle_filter",
+      c: "toggle_cvd",
     };
     const c = map[e.key];
     if (!c) return;
@@ -431,17 +693,49 @@ export class Panel {
       cx.notify();
       return;
     }
+    if (c === "toggle_cvd") {
+      this.toggleCvd(cx);
+      return;
+    }
     if (c === "expand") {
       if (this.selKey) this.expand();
       return;
     }
+    if (c === "escape") {
+      if (this.selKey) {
+        this.picked = true;
+        this.select(null);
+        cx.notify();
+      } else if (this.filter !== "all") {
+        this.setFilter("all", cx);
+      }
+      return;
+    }
+    if (c === "prev_hunk") {
+      if (this.selKey) this.jumpHunk(-1, cx);
+      return;
+    }
+    if (c === "next_hunk") {
+      if (this.selKey) this.jumpHunk(1, cx);
+      return;
+    }
+    if (c === "cycle_filter") {
+      const workspaces = this.tree?.workspaces ?? [];
+      if (workspaces.length <= 1 && this.alertFileCount === 0 && this.filter === "all") return;
+      const idx = FILTERS.indexOf(this.filter);
+      this.setFilter(FILTERS[(idx + 1) % FILTERS.length], cx);
+      return;
+    }
+
     const files = this.rows.map((r, i) => [r, i]).filter(([r]) => r.kind === "file");
-    if (c === "next" || c === "prev") {
+    if (c === "next" || c === "prev" || c === "first" || c === "last") {
       if (!files.length) return;
       const at = files.findIndex(([r]) => r.fk === this.selKey);
-      const to = at < 0
-        ? (c === "next" ? 0 : files.length - 1)
-        : Math.max(0, Math.min(files.length - 1, at + (c === "next" ? 1 : -1)));
+      let to;
+      if (c === "first") to = 0;
+      else if (c === "last") to = files.length - 1;
+      else if (at < 0) to = c === "next" ? 0 : files.length - 1;
+      else to = Math.max(0, Math.min(files.length - 1, at + (c === "next" ? 1 : -1)));
       if (to === at) return;
       const [row, idx] = files[to];
       this.picked = true;
@@ -451,6 +745,7 @@ export class Panel {
       cx.notify();
       return;
     }
+
     if (c === "fold" || c === "unfold") {
       const entry = this.selKey ? this.fileBy.get(this.selKey) : null;
       if (entry) {
@@ -476,74 +771,299 @@ export class Panel {
     }
   }
 
+  iconButton(id, iconName, tip, onClick, t, opts = {}) {
+    const size = opts.size ?? 24;
+    const iconSize = opts.iconSize ?? 13;
+    const active = Boolean(opts.active);
+    const activeColor = opts.activeColor ?? t.ansi4;
+    const glyph = opts.spin
+      ? svg(PX.icon(iconName)).size(iconSize).spin(opts.spin)
+      : svg(PX.icon(iconName)).size(iconSize);
+    return div().id(id).size(size).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
+      .when(active, (e) => e.bg(t.selected).text_color(activeColor))
+      .when(!active, (e) => e.text_color(t.dim))
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(tip)
+      .on_click(onClick)
+      .child(glyph);
+  }
+
   wsRow(row, t) {
-    const { ws, collapsed } = row;
-    const isReviewer = ws.role === "reviewer";
+    const { ws, collapsed, fileCount } = row;
+    const isReviewer = String(ws.role || "").toLowerCase() === "reviewer";
     const roleColor = isReviewer ? t.ansi5 : t.ansi2;
-    const ovCount = (this.tree?.active_overlaps ?? []).filter(
-      (o) => o.primary_client === ws.p4client || o.conflicting_client === ws.p4client
-    ).length;
-    return h_flex().w_full().overflow_hidden().h(WS_ROW).flex_none().px(6).gap(6).items_center().rounded(6).cursor_pointer()
+    const clientLower = String(ws.p4client || "").toLowerCase();
+    const ovCount = clientLower
+      ? (this.tree?.active_overlaps ?? []).filter(
+          (o) =>
+            String(o.primary_client || "").toLowerCase() === clientLower ||
+            String(o.conflicting_client || "").toLowerCase() === clientLower
+        ).length
+      : 0;
+    const tip = [
+      `${ws.name} (${ws.role})`,
+      `client: ${ws.p4client}`,
+      `root: ${ws.root_path}`,
+      ...(ws.error ? [`error: ${ws.error}`] : []),
+    ].join("\n");
+
+    return h_flex().w_full().overflow_hidden().h(WS_ROW).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
       .bg(t.raised).hover((s) => s.bg(t.hover))
-      .tooltip(`${ws.name} (${ws.role})\nclient: ${ws.p4client}\nroot: ${ws.root_path}`)
-      .child(div().w(12).flex_none().text_size(11).text_color(t.dim).child(collapsed ? "▸" : "▾"))
+      .tooltip(tip)
+      .child(svg(PX.icon(collapsed ? "chevron-right" : "chevron-down")).size(12).flex_none().text_color(t.dim))
       .child(div().flex_none().font_semibold().text_size(12).text_color(t.foreground).child(ws.name))
-      .child(div().flex_none().px(5).py(0.5).rounded(4).bg(roleColor + "24").text_size(9.5).font_semibold().text_color(roleColor).child(ws.role))
-      .when(Boolean(ws.active_cl), (e) => e.child(div().flex_none().px(5).py(0.5).rounded(4).bg(t.ansi4 + "24").text_size(9.5).text_color(t.ansi4).child(`CL #${ws.active_cl}`)))
+      .child(div().flex_none().px(5).py(0.5).rounded(4).bg(roleColor + "22").text_size(9.5).font_semibold().text_color(roleColor).child(ws.role))
+      .when(Boolean(ws.active_cl), (e) => e.child(div().flex_none().px(5).py(0.5).rounded(4).bg(t.ansi4 + "20").text_size(9.5).text_color(t.ansi4).child(`CL #${ws.active_cl}`)))
       .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(ws.p4client))
-      .when(ovCount > 0, (e) => e.child(div().flex_none().px(4).rounded(4).bg(t.ansi1 + "28").text_size(9.5).font_semibold().text_color(t.ansi1).child(`OVERLAP`)))
-      .child(div().flex_none().px(5).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(`${ws.opened_total}f`));
+      .when(Boolean(ws.error), (e) => e.child(div().flex_none().tooltip(ws.error).child(svg(PX.icon("alert")).size(11).text_color(t.ansi3))))
+      .when(ovCount > 0, (e) => e.child(
+        h_flex().flex_none().gap(2).items_center().text_size(10).font_semibold().text_color(t.ansi1)
+          .tooltip(`${ovCount} overlap alert${ovCount === 1 ? "" : "s"} in ${ws.p4client}`)
+          .child(svg(PX.icon("users")).size(11))
+          .child(String(ovCount))
+      ))
+      .child(div().flex_none().text_size(10.5).text_color(t.muted).child(`${fileCount}f`));
   }
 
   clRow(row, t) {
-    const { cl, collapsed } = row;
+    const { cl, collapsed, fileCount } = row;
     const title = cl.change === "default" ? "default" : `CL #${cl.change}`;
     const first = (cl.description || "").split("\n")[0];
-    return h_flex().w_full().overflow_hidden().h(CL_ROW).flex_none().pl(16).pr(6).gap(6).items_center().rounded(6).cursor_pointer()
+    const shelvedCount = Math.max(1, cl.shelved_count ?? 1);
+
+    return h_flex().w_full().overflow_hidden().h(CL_ROW).flex_none().pl(13).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .tooltip(cl.change === "default" ? "Default changelist" : `CL #${cl.change}\n${cl.description || "(no description)"}`)
-      .child(div().w(12).flex_none().text_size(10.5).text_color(t.dim).child(collapsed ? "▸" : "▾"))
+      .child(div().w(1).h_full().flex_none().bg(t.border))
+      .child(svg(PX.icon(collapsed ? "chevron-right" : "chevron-down")).size(12).flex_none().text_color(t.dim))
       .child(div().flex_none().font_semibold().text_size(11.5).text_color(t.foreground).child(title))
-      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(cl.change === "default" ? "" : (first || "(no description)")))
-      .when(cl.shelved, (e) => e.child(div().flex_none().px(5).rounded(4).bg(t.ansi5 + "26").text_size(10).text_color(t.ansi5).child(`${Math.max(1, cl.shelved_count)} shelved`)))
-      .child(div().flex_none().px(4).rounded(4).border_1().border_color(t.border).text_size(9.5).text_color(t.muted).child(String(cl.files?.length ?? 0)));
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(cl.change === "default" ? "" : (first || "(no description)")))
+      .when(Boolean(cl.shelved), (e) => e.child(
+        h_flex().flex_none().gap(3).px(5).py(0.5).rounded(4).items_center().bg(t.ansi5 + "22").text_size(10).text_color(t.ansi5)
+          .tooltip(`${shelvedCount} shelved file${shelvedCount === 1 ? "" : "s"}`)
+          .child(svg(PX.icon("shelf")).size(11))
+          .child(String(shelvedCount))
+      ))
+      .child(div().flex_none().text_size(10).text_color(t.dim).child(String(fileCount)));
   }
 
   fileRow(row, t, c) {
     const { f, fk } = row;
+    const selected = this.selKey === fk;
     const parts = (f.rel_path || f.depot_path).split("/");
     const name = parts.pop();
     const dir = parts.length ? parts.join("/") + "/" : "";
     const binary = PX.isBinary(f.file_type);
-    const hasOverlap = (f.overlaps?.length ?? 0) > 0;
-    const hasLock = f.exclusive || f.our_lock || f.other_lock;
+    const outdated = isOutdated(f);
+    const unresolved = Boolean(f.unresolved);
+    const hasLock = Boolean(f.exclusive || f.our_lock || f.other_lock);
+    const overlapCount = f.overlaps?.length ?? 0;
+    const added = f.added ?? 0;
+    const deleted = f.deleted ?? 0;
+    const hasStats = added + deleted > 0;
+
+    const lockTip = f.other_lock
+      ? "Locked by another user"
+      : f.our_lock
+        ? "Locked by you"
+        : `Exclusive checkout (+l · ${f.file_type || "file"})`;
+
     const tip = [
       f.depot_path,
       `${f.action} · ${f.file_type || "?"} · have #${f.have_rev ?? "–"} · head #${f.head_rev ?? "–"}`,
+      ...(outdated ? [`Out of date: have #${f.have_rev}, head #${f.head_rev}`] : []),
+      ...(unresolved ? ["Needs resolve"] : []),
       ...(f.exclusive ? ["Exclusive checkout (+l)"] : []),
       ...(f.our_lock ? ["Locked by you"] : []),
       ...(f.other_lock ? ["Locked by another user"] : []),
-      ...(hasOverlap ? [`Overlap with: ${f.overlaps.join(", ")}`] : []),
+      ...(overlapCount > 0 ? [`Overlap with: ${f.overlaps.join(", ")}`] : []),
     ].join("\n");
 
-    return h_flex().w_full().overflow_hidden().h(FILE_ROW).flex_none().pl(30).pr(8).gap(5).items_center().rounded(5).cursor_pointer()
-      .when(this.selKey === fk, (e) => e.bg(t.selected))
+    const mark = (name, color, markTip) => div().flex_none().tooltip(markTip).child(svg(PX.icon(name)).size(12).text_color(color));
+
+    return h_flex().w_full().overflow_hidden().h(FILE_ROW).flex_none().pr(8).items_center().rounded(5).cursor_pointer()
+      .when(selected, (e) => e.bg(t.selected))
       .hover((s) => s.bg(t.hover))
       .tooltip(tip)
-      .child(PX.actionBadge(f.action, t))
-      .child(h_flex().flex_1().min_w(0)
-        .child(div().min_w(0).flex_shrink(1).truncate().text_ellipsis_start().text_size(11.5).text_color(t.dim).child(dir))
-        .child(div().flex_shrink(0).min_w(0).max_w(190).truncate().text_size(11.5).text_color(f.action.includes("delete") ? t.muted : t.foreground).child(name)))
-      .when(hasLock, (e) => e.child(div().flex_none().px(4).rounded(3).bg((f.other_lock ? t.ansi1 : t.ansi3) + "28")
-        .text_size(9.5).font_semibold().text_color(f.other_lock ? t.ansi1 : t.ansi3)
-        .child(f.exclusive ? "+l LOCK" : "LOCK")))
-      .when(hasOverlap, (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.ansi1 + "28")
-        .text_size(9.5).font_semibold().text_color(t.ansi1).child("OVERLAP")))
-      .when(binary, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child("bin")))
-      .children(PX.statChips(f.added ?? 0, f.deleted ?? 0, t, c));
+      .child(div().w(3).h_full().flex_none().when(selected, (e) => e.bg(t.ansi4)))
+      .child(div().w(10).flex_none())
+      .child(div().w(1).h_full().flex_none().bg(t.border))
+      .child(div().w(11).flex_none())
+      .child(div().w(1).h_full().flex_none().bg(t.border))
+      .child(div().w(6).flex_none())
+      .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+        .child(PX.actionBadge(f.action, t))
+        .child(h_flex().flex_1().min_w(0).overflow_hidden().items_center()
+          .when(Boolean(dir), (e) => e.child(
+            div().min_w(0).flex_shrink(1).truncate().text_ellipsis_start().text_size(11.5).text_color(t.dim).child(dir)
+          ))
+          .child(div().min_w(0)
+            .when(Boolean(dir), (e) => e.flex_shrink(0).max_w(180))
+            .when(!dir, (e) => e.flex_1())
+            .truncate().text_size(11.5).text_color(String(f.action || "").includes("delete") ? t.muted : t.foreground).child(name)))
+        .when(outdated, (e) => e.child(mark("outdated", t.ansi3, `Out of date: have #${f.have_rev}, head #${f.head_rev}`)))
+        .when(unresolved, (e) => e.child(mark("alert", t.ansi1, "Needs resolve")))
+        .when(hasLock, (e) => e.child(mark("lock", f.other_lock ? t.ansi1 : t.ansi3, lockTip)))
+        .when(overlapCount > 0, (e) => e.child(
+          h_flex().flex_none().gap(2).items_center().text_size(10).font_semibold().text_color(t.ansi1)
+            .tooltip(`Overlap with: ${f.overlaps.join(", ")}`)
+            .child(svg(PX.icon("users")).size(12))
+            .child(String(overlapCount))
+        ))
+        .when(binary, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child("bin")))
+        .children(PX.statChips(added, deleted, t, c))
+        .when(hasStats, (e) => e.child(PX.diffStatBar(added, deleted, t, c))));
+  }
+
+  renderAlerts(overlaps, approvals, t) {
+    const hasOverlaps = overlaps.length > 0;
+    const hasApprovals = approvals.length > 0;
+    if (!hasOverlaps && !hasApprovals) return null;
+
+    const accent = hasOverlaps ? t.ansi1 : t.ansi3;
+    const parts = [];
+    if (hasOverlaps) parts.push(`${overlaps.length} overlap${overlaps.length === 1 ? "" : "s"}`);
+    if (hasApprovals) parts.push(`${approvals.length} gate${approvals.length === 1 ? "" : "s"}`);
+
+    const showAll = Boolean(this.alertsShowAll);
+    const shownOverlaps = showAll ? overlaps : overlaps.slice(0, DEFAULT_ALERT_LIMIT);
+    const shownApprovals = showAll ? approvals : approvals.slice(0, DEFAULT_ALERT_LIMIT);
+    const hasMore = overlaps.length > DEFAULT_ALERT_LIMIT || approvals.length > DEFAULT_ALERT_LIMIT;
+    const totalCount = overlaps.length + approvals.length;
+    const hiddenCount = (overlaps.length - shownOverlaps.length) + (approvals.length - shownApprovals.length);
+
+    const alertItems = [];
+    for (const ov of shownOverlaps) alertItems.push({ kind: "ov", ov });
+    for (const ap of shownApprovals) alertItems.push({ kind: "ap", ap });
+
+    const renderAlertItem = (item) => {
+      if (item.kind === "ov") {
+        const ov = item.ov;
+        const file = String(ov.depot_path || "").split("/").pop() || ov.depot_path;
+        return h_flex().w_full().h(22).px(10).gap(6).items_center().text_size(10.5)
+          .tooltip(`${ov.depot_path}\n${ov.primary_client} ↔ ${ov.conflicting_client}\n${ov.conflict_type}${ov.details ? ` · ${ov.details}` : ""}`)
+          .child(svg(PX.icon("users")).size(11).flex_none().text_color(t.ansi1))
+          .child(div().flex_none().font_semibold().text_color(t.foreground).child(file))
+          .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(`${ov.primary_client} ↔ ${ov.conflicting_client}`))
+          .child(div().flex_none().text_size(10).text_color(t.ansi1).child(ov.conflict_type || "overlap"));
+      }
+      const ap = item.ap;
+      return h_flex().w_full().h(22).px(10).gap(6).items_center().text_size(10.5)
+        .tooltip(`${ap.command_preview}\nReason: ${ap.reason}\nRun: px approvals`)
+        .child(svg(PX.icon("lock")).size(11).flex_none().text_color(t.ansi3))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(ap.command_preview || "Policy approval pending"))
+        .child(div().flex_none().text_size(10).text_color(t.ansi3).child("px approvals"));
+    };
+
+    const listViewportH = Math.min(132, Math.max(22, alertItems.length * 22 + 4));
+    const footerH = hasMore ? 24 : 0;
+    const height = this.alertsOpen ? 26 + listViewportH + footerH : 26;
+
+    const el = v_flex().flex_none().border_b(1).border_color(t.border)
+      .child(h_flex().id("px-alerts-toggle").h(26).px(10).gap(6).items_center().cursor_pointer()
+        .bg(accent + "1a").hover((s) => s.bg(accent + "28"))
+        .tooltip("Click to inspect overlap alerts and pending policy gates")
+        .on_click((_e, cx) => {
+          this.alertsOpen = !this.alertsOpen;
+          if (!this.alertsOpen) this.alertsShowAll = false;
+          cx.notify();
+        })
+        .child(svg(PX.icon("alert")).size(12).flex_none().text_color(accent))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).font_semibold().text_color(accent).child(parts.join(" · ")))
+        .child(svg(PX.icon(this.alertsOpen ? "chevron-down" : "chevron-right")).size(11).flex_none().text_color(accent)))
+      .when(this.alertsOpen, (e) => e.child(
+        v_flex().w_full().bg(t.raised)
+          .child(div().relative().w_full().h(listViewportH).overflow_hidden()
+            .child(v_virtual_list(
+              "px-alerts-list",
+              alertItems.length,
+              22,
+              (i) => `al:${i}`,
+              (range) => alertItems.slice(range.start, range.end).map(renderAlertItem)
+            ).size_full())
+            .child(Scrollbar.vertical("px-alerts-list").absolute().inset_0()))
+          .when(hasMore, (el2) => el2.child(
+            h_flex().w_full().h(24).px(10).gap(6).items_center()
+              .child(
+                h_flex().id("px-alerts-show-all").h(20).px(6).rounded(4).items_center().cursor_pointer()
+                  .text_size(10).font_semibold().text_color(t.ansi4)
+                  .hover((s) => s.bg(t.hover))
+                  .tooltip(showAll ? "Collapse back to summary view" : "Inspect all overlap alerts and pending policy gates")
+                  .on_click((_e, cx) => { this.alertsShowAll = !this.alertsShowAll; cx.notify(); })
+                  .child(showAll ? "Show fewer" : `Show all ${totalCount}`)
+              )
+              .when(!showAll && hiddenCount > 0, (el3) => el3.child(
+                div().text_size(10).text_color(t.dim).child(`+${hiddenCount} more`)
+              ))
+          ))
+      ));
+
+    return { el, height };
+  }
+
+  renderTreeEmpty(t) {
+    if (!this.loaded) {
+      return div().p(12).text_size(11.5).text_color(t.dim).child("Loading workspaces…");
+    }
+    if (this.filter !== "all") {
+      return v_flex().p(12).gap(8)
+        .child(div().text_size(11.5).text_color(t.muted).child(`No files match "${this.filter}" filter`))
+        .child(h_flex().gap(8).items_center()
+          .child(h_flex().id("px-empty-show-all").h(22).px(8).rounded(5).items_center().cursor_pointer()
+            .bg(t.raised).border_1().border_color(t.border)
+            .text_size(10.5).font_semibold().text_color(t.foreground)
+            .hover((s) => s.bg(t.hover))
+            .tooltip("Reset filter to All (Esc)")
+            .on_click((_e, cx) => this.setFilter("all", cx))
+            .child("Show All"))
+          .child(div().text_size(10.5).text_color(t.dim).child("or press Esc")));
+    }
+    return div().p(12).text_size(11.5).text_color(t.dim)
+      .child("No workspaces registered in px yet. Run `px init` inside a P4 client root.");
+  }
+
+  renderDiffEmpty(sel, t) {
+    if (this.diff.loading) {
+      return v_flex().p(14).gap(6)
+        .child(h_flex().gap(8).items_center()
+          .child(svg(PX.icon("spinner")).size(13).spin(900).text_color(t.ansi4))
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Loading diff…")))
+        .child(div().text_size(10.5).text_color(t.dim).truncate().child(sel.f.depot_path));
+    }
+
+    const f = sel.f;
+    const outdated = isOutdated(f);
+    const flags = [];
+    if (f.exclusive) flags.push("Exclusive (+l)");
+    if (f.our_lock) flags.push("Locked by you");
+    if (f.other_lock) flags.push("Locked by another user");
+    if (outdated) flags.push(`Outdated (have #${f.have_rev} < head #${f.head_rev})`);
+    if (f.unresolved) flags.push("Needs resolve");
+    if ((f.overlaps?.length ?? 0) > 0) flags.push(`Overlaps: ${f.overlaps.join(", ")}`);
+
+    const headline = this.diff.isBinary
+      ? "Binary file — text diff unavailable"
+      : (this.diff.note || "No content changes against have revision");
+    const statusIcon = this.diff.isBinary ? "lock" : (this.diff.note?.startsWith("Cannot load") ? "alert" : "perforce");
+    const statusColor = this.diff.note?.startsWith("Cannot load") ? t.ansi1 : t.dim;
+
+    return v_flex().p(12).gap(8)
+      .child(h_flex().gap(6).items_center()
+        .child(svg(PX.icon(statusIcon)).size(13).flex_none().text_color(statusColor))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.foreground).child(headline)))
+      .child(v_flex().px(10).py(8).gap(4).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(10.5)
+        .child(h_flex().gap(8).items_center()
+          .child(div().text_color(t.muted).child(`Action: ${f.action}`))
+          .child(div().text_color(t.dim).child("·"))
+          .child(div().text_color(t.muted).child(`Type: ${f.file_type || "unknown"}`))
+          .child(div().text_color(t.dim).child("·"))
+          .child(div().text_color(t.muted).child(`have #${f.have_rev ?? "–"} / head #${f.head_rev ?? "–"}`)))
+        .when(flags.length > 0, (e) => e.child(div().text_color(t.ansi3).truncate().child(flags.join(" · "))))
+        .child(div().text_color(t.dim).truncate().tooltip(f.depot_path).child(f.depot_path)));
   }
 
   render(cx) {
+    this.pullSharedPrefs();
     const active = spaces().find((s) => s.active)?.id ?? null;
     const idle = !this.busy && Date.now() - this.lastPoll;
     if (this.isShown() && (!this.visible || active !== this.space || (!this.loaded && idle > 2000) || (this.isActive() && idle > POLL_MS))) {
@@ -551,42 +1071,122 @@ export class Panel {
     }
 
     const t = theme();
-    const c = PX.palette(settings().dark !== false);
+    const c = PX.palette(settings().dark !== false, this.cvd ? "cvd" : "default");
     const workspaces = this.tree?.workspaces ?? [];
     const overlaps = this.tree?.active_overlaps ?? [];
     const approvals = this.tree?.pending_approvals ?? [];
     const totalFiles = workspaces.reduce((acc, w) => acc + (w.opened_total ?? 0), 0);
     const sel = this.selKey ? this.fileBy.get(this.selKey) : null;
+    const showFilters = this.loaded && (workspaces.length > 1 || this.alertFileCount > 0 || this.filter !== "all");
+    const actionErr = shared(ACTION_ERROR);
+    const actionErrorMsg = actionErr?.message ? String(actionErr.message) : null;
+    if ((actionErr?.at ?? 0) !== this.lastActionErrorAt) {
+      this.lastActionErrorAt = actionErr?.at ?? 0;
+    }
+    const alerts = this.renderAlerts(overlaps, approvals, t);
+    const alertOverhead = alerts ? alerts.height : 0;
+    const diffHeaderOverhead = sel ? 32 : 0;
+    const diffNoteOverhead = sel && this.diff.note && this.diff.rows.length > 0 ? 24 : 0;
 
+    const overhead = 40
+      + (showFilters ? 28 : 0)
+      + (this.error ? 28 : 0)
+      + (actionErrorMsg ? 28 : 0)
+      + alertOverhead
+      + diffHeaderOverhead
+      + diffNoteOverhead;
+    const avail = Math.max(200, this.size.height - overhead);
     const listContent = this.sizes.reduce((a, b) => a + b, 0) + 8;
-    const listH = sel ? Math.max(110, Math.min(listContent, Math.max(150, (this.size.height - 42) * 0.48))) : null;
+    const splitRatio = this.tallDiff ? 0.26 : 0.45;
+    const minList = this.tallDiff ? 84 : 110;
+    const listH = sel ? Math.max(minList, Math.min(listContent, Math.max(minList + 12, Math.round(avail * splitRatio)))) : null;
 
     const selAdded = this.diff.added || sel?.f?.added || 0;
     const selDeleted = this.diff.deleted || sel?.f?.deleted || 0;
     const selName = sel ? (sel.f.rel_path || sel.f.depot_path).split("/").pop() : "";
+    const hunkCount = this.diff.hunkIndices.length;
+    const hunkPos = hunkCount > 0 ? Math.max(1, this.diff.hunkCursor + 1) : 0;
+    const allFolded = this.allCollapsed();
+    const spinning = this.manual || (this.busy && !this.loaded);
+
+    const filterPill = (id, label, badge = 0) => {
+      const on = this.filter === id;
+      return h_flex().id(`px-filter-${id}`).h(20).px(7).gap(4).items_center().rounded(5).cursor_pointer().text_size(10.5)
+        .when(on, (e) => e.bg(t.selected).font_semibold().text_color(t.foreground))
+        .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .tooltip(`Show ${label.toLowerCase()} (f to cycle)`)
+        .on_click((_e, cx) => this.setFilter(id, cx))
+        .child(label)
+        .when(badge > 0, (e) => e.child(div().px(4).rounded(4).bg(t.ansi1 + "28").text_size(9.5).font_semibold().text_color(t.ansi1).child(String(badge))));
+    };
 
     return v_flex().id("perforce-sidecar").size_full().min_h(0).rounded(10).overflow_hidden()
       .bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(12.5)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
-      // Header
-      .child(h_flex().h(40).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
-        .child(div().font_semibold().child("P4 Sidecar"))
-        .when(this.loaded, (e) => e.child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted)
+      // Header (40px)
+      .child(h_flex().h(40).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
+        .child(svg(PX.icon("perforce")).size(14).flex_none().text_color(t.ansi4))
+        .child(div().flex_none().font_semibold().text_size(12.5).child("P4 Sidecar"))
+        .when(this.loaded, (e) => e.child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted)
           .child(`${workspaces.length} ws · ${totalFiles}f`)))
         .child(div().flex_1())
-        .child(div().id("px-refresh").px(6).py(2).rounded(5).cursor_pointer().text_size(11).text_color(t.dim)
-          .hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip("Refresh all workspaces (r)")
-          .on_click((_e, cx) => { this.manual = true; this.tick(cx, true); cx.notify(); })
-          .child(this.busy ? "…" : "↻ Refresh")))
-      // Alert & GATE banners
-      .when(Boolean(this.error), (e) => e.child(div().flex_none().px(12).py(5).bg(t.ansi1 + "18").text_color(t.ansi1).text_size(11).child(this.error)))
-      .when(overlaps.length > 0, (e) => e.child(div().flex_none().px(12).py(5).bg(t.ansi1 + "22").text_color(t.ansi1).text_size(11).font_semibold()
-        .child(`! ${overlaps.length} cross-workspace overlap / lock alert${overlaps.length === 1 ? "" : "s"}`)))
-      .when(approvals.length > 0, (e) => e.child(div().flex_none().px(12).py(5).bg(t.ansi3 + "22").text_color(t.ansi3).text_size(11).font_semibold()
-        .child(`GATE · ${approvals.length} policy approval${approvals.length === 1 ? "" : "s"} waiting (run px approvals)`)))
+        .when(workspaces.length > 0, (e) => e.child(
+          this.iconButton(
+            "px-fold-all",
+            allFolded ? "unfold" : "fold",
+            allFolded ? "Expand all workspaces and changelists" : "Collapse all workspaces",
+            (_e, cx) => this.toggleAllFold(cx),
+            t,
+          )
+        ))
+        .child(this.iconButton(
+          "px-cvd-toggle",
+          "eye",
+          this.cvd ? "Colorblind-safe diff palette (Blue/Amber) — click for default" : "Switch to colorblind-safe diff palette (Blue/Amber)",
+          (_e, cx) => this.toggleCvd(cx),
+          t,
+          { active: this.cvd, activeColor: t.ansi4 },
+        ))
+        .child(this.iconButton(
+          "px-refresh",
+          spinning ? "spinner" : "refresh",
+          "Refresh all workspaces (r)",
+          (_e, cx) => { this.manual = true; this.tick(cx, true); cx.notify(); },
+          t,
+          { spin: spinning ? 900 : 0 },
+        )))
+      // Quick Filter Strip (28px, compact)
+      .when(showFilters, (e) => e.child(
+        h_flex().h(28).flex_none().px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.raised)
+          .child(filterPill("all", "All"))
+          .child(filterPill("alerts", "Alerts", this.alertFileCount))
+          .child(filterPill("workers", "Workers"))
+          .child(filterPill("reviewers", "Reviewers"))
+      ))
+      // Error banner
+      .when(Boolean(this.error), (e) => e.child(
+        h_flex().flex_none().px(10).py(5).gap(6).items_center().border_b(1).border_color(t.border).bg(t.ansi1 + "18").text_color(t.ansi1).text_size(11)
+          .child(svg(PX.icon("alert")).size(12).flex_none())
+          .child(div().flex_1().min_w(0).truncate().tooltip(this.error).child(this.error))
+      ))
+      // Action error banner (e.g. external review tool launch failure)
+      .when(Boolean(actionErrorMsg), (e) => e.child(
+        h_flex().flex_none().px(10).py(5).gap(6).items_center().border_b(1).border_color(t.border).bg(t.ansi1 + "18").text_color(t.ansi1).text_size(11)
+          .child(svg(PX.icon("alert")).size(12).flex_none())
+          .child(div().flex_1().min_w(0).truncate().tooltip(actionErrorMsg).child(actionErrorMsg))
+          .child(this.iconButton(
+            "px-dismiss-action-error",
+            "x",
+            "Dismiss error",
+            (_e, cx) => { setShared(ACTION_ERROR, null); this.lastActionErrorAt = 0; cx.notify(); },
+            t,
+            { size: 18, iconSize: 11 },
+          ))
+      ))
+      // Consolidated collapsible alert strip (overlaps + policy gates)
+      .when(Boolean(alerts), (e) => e.child(alerts.el))
       // Collapsible Workspace -> CL -> File tree
       .child(div().relative().min_h(0).border_b(sel ? 1 : 0).border_color(t.border)
         .when(listH !== null, (e) => e.h(listH).flex_none())
@@ -613,37 +1213,52 @@ export class Panel {
             .on_item_secondary_click((key) => this.itemMenu(key))
             .size_full())
           .child(Scrollbar.vertical("px-tree").absolute().inset_0()))
-        .when(!this.rows.length && !this.error, (e) => e.child(div().p(12).text_color(t.dim)
-          .child(this.loaded ? "No workspaces registered in px yet. Run `px init` inside a P4 client root." : "Loading workspaces…"))))
+        .when(!this.rows.length && !this.error, (e) => e.child(this.renderTreeEmpty(t))))
       // Inline unified diff viewer (bottom half)
       .when(Boolean(sel), (e) => e
-        .child(h_flex().h(32).flex_none().pl(10).pr(6).gap(6).items_center().border_b(1).border_color(t.border).bg(t.raised)
+        .child(h_flex().h(32).flex_none().pl(10).pr(6).gap(5).items_center().border_b(1).border_color(t.border).bg(t.raised)
           .child(PX.actionBadge(sel.f.action, t))
-          .child(div().flex_none().px(5).py(0.5).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(sel.ws.name))
+          .child(div().flex_none().px(5).py(0.5).rounded(4).bg(t.background).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(sel.ws.name))
           .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().tooltip(`${sel.ws.p4client}\n${sel.f.depot_path}`).child(selName))
           .children(PX.statChips(selAdded, selDeleted, t, c))
-          .child(div().id("px-expand").px(5).py(2).flex_none().rounded(5).cursor_pointer().text_size(11).text_color(t.dim)
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("Open wide diff pane (Enter)")
-            .on_click(() => this.expand())
-            .child("⤢"))
-          .child(div().id("px-close-diff").px(5).py(2).flex_none().rounded(5).cursor_pointer().text_size(11).text_color(t.dim)
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("Close inline diff")
-            .on_click((_e, cx) => { this.picked = true; this.select(null); cx.notify(); })
-            .child("×")))
+          .when(hunkCount > 0, (h) => h
+            .child(this.iconButton("px-prev-hunk", "chevron-up", "Previous hunk ([ or p)", (_e, cx) => this.jumpHunk(-1, cx), t, { size: 22, iconSize: 12 }))
+            .child(div().flex_none().text_size(10).text_color(t.dim).child(`${hunkPos}/${hunkCount}`))
+            .child(this.iconButton("px-next-hunk", "chevron-down", "Next hunk (] or n)", (_e, cx) => this.jumpHunk(1, cx), t, { size: 22, iconSize: 12 })))
+          .child(this.iconButton(
+            "px-diff-height",
+            this.tallDiff ? "fold" : "unfold",
+            this.tallDiff ? "Restore normal diff split" : "Expand inline diff height",
+            (_e, cx) => { this.tallDiff = !this.tallDiff; cx.notify(); },
+            t,
+            { active: this.tallDiff, activeColor: t.foreground },
+          ))
+          .child(this.iconButton("px-expand", "expand", "Open wide diff pane (Enter)", () => this.expand(), t))
+          .child(this.iconButton("px-close-diff", "x", "Close inline diff (Esc)", (_e, cx) => { this.picked = true; this.select(null); cx.notify(); }, t)))
         .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(11)
-          .child(div().id("px-diff-x").size_full().overflow_x_scrollbar()
-            .child(div().w_full().min_w(this.diff.width).h_full().child(
-              v_virtual_list("px-diff", this.diff.rows.length, 20, (i) => String(i),
-                (range) => this.diff.rows.slice(range.start, range.end).map((row) => PX.diffRow(row, t, false, c))
-              ).size_full()
-            )))
-          .child(Scrollbar.vertical("px-diff").viewport_from_layout().absolute().inset_0())
-          .when(this.diff.loading || (Boolean(this.diff.note) && !this.diff.rows.length), (el) =>
-            el.child(div().absolute().top(8).left(0).right(0).px(12).text_size(11.5).text_color(t.dim)
-              .child(this.diff.loading ? "Loading diff…" : this.diff.note)))
-          .when(Boolean(this.diff.note) && this.diff.rows.length > 0, (el) =>
-            el.child(div().absolute().bottom(0).left(0).right(0).px(12).py(3).bg(t.raised).text_color(t.dim).child(this.diff.note)))));
+          .when(this.diff.rows.length > 0, (d) => d
+            .child(div().id("px-diff-x").size_full().overflow_x_scrollbar()
+              .child(div().w_full().min_w(this.diff.width).h_full().child(
+                v_virtual_list(
+                  "px-diff",
+                  this.diff.rows.length,
+                  this.diff.sizes,
+                  (i) => String(i),
+                  (range) => this.diff.rows.slice(range.start, range.end).map((row) => PX.diffRow(row, t, false, c))
+                )
+                  .track_scroll(this.diffScroll)
+                  .size_full()
+              )))
+            .child(Scrollbar.vertical("px-diff").viewport_from_layout().absolute().inset_0()))
+          .when(this.diff.rows.length === 0, (d) => d.child(this.renderDiffEmpty(sel, t))))
+        .when(Boolean(this.diff.note) && this.diff.rows.length > 0, (d) => {
+          const truncated = Boolean(this.diff.meta?.truncated);
+          return d
+            .child(div().w_full().h(1).flex_none().bg(truncated ? t.ansi3 + "55" : t.border))
+            .child(h_flex().w_full().flex_none().px(10).py(4).gap(6).items_center().bg(t.raised).text_size(10.5)
+              .text_color(truncated ? t.ansi3 : t.dim)
+              .when(truncated, (n) => n.child(svg(PX.icon("alert")).size(11).flex_none().text_color(t.ansi3)))
+              .child(div().flex_1().min_w(0).truncate().tooltip(this.diff.note).child(this.diff.note)));
+        }));
   }
 }
