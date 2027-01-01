@@ -31,6 +31,18 @@ On Windows, `cargo build --release` produces a single self-contained `target\rel
 
 ## Live Local Perforce Demo
 Requires `p4` and `p4d` in `.tools/perforce/` (or `PX_P4_BIN` / `PX_P4D_BIN`):
+
+### Windows (PowerShell)
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\setup_demo.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\run_demo.ps1
+# Open the live HTML dashboard:
+Start-Process .\.demo-runtime\dashboard.html
+# Clean up when finished:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\cleanup_demo.ps1
+```
+
+### macOS / Linux (Bash)
 ```sh
 ./demo/setup_demo.sh
 ./demo/run_demo.sh
