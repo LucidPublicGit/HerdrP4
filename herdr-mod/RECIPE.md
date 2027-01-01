@@ -47,7 +47,7 @@ Following the exact zero-fork layout-cloning workflow pioneered by `wkruan/herdr
 
 1. Copy the entire `herdr-mod/mods/perforce-sidecar` directory — including `main.js`, `panel.js`, `diff.js`, `px.js`, `diff-engine.js`, `mod.json`, and all `*.svg` icons — into:
    - macOS/Linux: `~/.config/herdr-app/mods/perforce-sidecar`
-   - Windows: `%APPDATA%\herdr-app\mods\perforce-sidecar`
+   - Windows: `%USERPROFILE%\.config\herdr-app\mods\perforce-sidecar`
    > Note: Herdr's hot reload does not follow symlinks or Windows junctions; copy the directory directly. Ensure the rebuilt `px` binary (with `px tree` and `px file-diff`) is on `PATH`.
 2. Clone your layout and tab bar (or extend your existing `main-perforce` clone):
    ```sh

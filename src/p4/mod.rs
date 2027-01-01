@@ -382,7 +382,7 @@ impl<'a> P4Client<'a> {
     }
 
     pub fn describe_diff(&self, cl_number: i64, shelved: bool) -> Result<String> {
-        let mut args = vec!["describe".to_string(), "-du".to_string()];
+        let mut args = vec!["describe".to_string(), "-du".to_string(), "-dl".to_string()];
         if shelved {
             args.push("-S".to_string());
         }
@@ -397,7 +397,7 @@ impl<'a> P4Client<'a> {
     }
 
     pub fn diff_files(&self, paths: &[String]) -> Result<String> {
-        let mut args = vec!["diff".to_string(), "-du".to_string()];
+        let mut args = vec!["diff".to_string(), "-du".to_string(), "-dl".to_string()];
         args.extend(paths.iter().cloned());
         let out = self
             .runner
@@ -434,7 +434,7 @@ impl<'a> P4Client<'a> {
             if chunk.is_empty() {
                 continue;
             }
-            let mut args = vec!["diff".to_string(), "-ds".to_string()];
+            let mut args = vec!["diff".to_string(), "-ds".to_string(), "-dl".to_string()];
             args.extend(chunk.iter().cloned());
             let out = self
                 .runner

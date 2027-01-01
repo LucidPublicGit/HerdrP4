@@ -9,7 +9,10 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $ModSrc   = Join-Path $RepoRoot "herdr-mod\mods\perforce-sidecar"
-$ModDest  = Join-Path $env:APPDATA "herdr-app\mods\perforce-sidecar"
+# Herdr App reads from %USERPROFILE%\.config\herdr-app on Windows (also mirror to %APPDATA%\herdr-app if it exists)
+$PrimaryConfigDir = Join-Path $env:USERPROFILE ".config\herdr-app"
+$RoamingConfigDir = Join-Path $env:APPDATA "herdr-app"
+$ModDest  = Join-Path $PrimaryConfigDir "mods\perforce-sidecar"
 $BinDir   = Join-Path $env:LOCALAPPDATA "px\bin"
 $PxBuilt  = Join-Path $RepoRoot "target\release\px.exe"
 $PxDest   = Join-Path $BinDir "px.exe"
@@ -59,29 +62,51 @@ if (Test-Path $PxBuilt) {
     }
 }
 
-Write-Host "==> Installing Herdr GPUI mod (real files, no symlinks) -> $ModDest"
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ModDest) | Out-Null
-if (Test-Path $ModDest) {
-    Remove-Item -Recurse -Force $ModDest
+function Sync-ModFiles {
+    param([string]$TargetDir)
+    New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+    # Preserve existing IDE helpers like gpui-kit.d.ts / jsconfig.json while refreshing all mod assets
+    Get-ChildItem -Path $TargetDir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -in @(".js", ".svg") -or $_.Name -eq "mod.json" } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -Path $ModSrc -File | Copy-Item -Destination $TargetDir -Force
 }
-Copy-Item -Recurse -Force $ModSrc $ModDest
+
+Write-Host "==> Installing Herdr GPUI mod (real files, no symlinks) -> $ModDest"
+Sync-ModFiles -TargetDir $ModDest
+
+if ((Test-Path $RoamingConfigDir) -and ($RoamingConfigDir -ine $PrimaryConfigDir)) {
+    $roamingModDest = Join-Path $RoamingConfigDir "mods\perforce-sidecar"
+    if (Test-Path $roamingModDest) {
+        Sync-ModFiles -TargetDir $roamingModDest
+        Write-Host "    Also synced secondary folder -> $roamingModDest"
+    }
+}
 
 $jsCount  = (Get-ChildItem -Path $ModDest -Filter "*.js").Count
 $svgCount = (Get-ChildItem -Path $ModDest -Filter "*.svg").Count
 Write-Host "    Copied $jsCount JS module(s), $svgCount SVG icon(s), and mod.json"
 
-$herdrCli = Get-Command "herdr-app" -ErrorAction SilentlyContinue
-if ($herdrCli) {
-    Write-Host "==> Validating mod with herdr-app check..."
-    & $herdrCli.Source check $ModDest
+$herdrExe = $null
+$herdrCmd = Get-Command "herdr-app" -ErrorAction SilentlyContinue
+if ($herdrCmd) {
+    $herdrExe = $herdrCmd.Source
+} else {
+    $defaultHerdrExe = Join-Path $env:LOCALAPPDATA "Programs\herdr-app\herdr-app.exe"
+    if (Test-Path $defaultHerdrExe) { $herdrExe = $defaultHerdrExe }
+}
+
+if ($herdrExe) {
+    Write-Host "==> Validating mod with $herdrExe check..."
+    & $herdrExe check $ModDest
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "herdr-app check returned exit $LASTEXITCODE"
     }
 } else {
-    Write-Host "    (herdr-app CLI not on PATH; skipped herdr-app check)"
+    Write-Host "    (herdr-app CLI not found on PATH or %LOCALAPPDATA%\Programs\herdr-app; skipped check)"
 }
 
-$layoutFile = Join-Path $env:APPDATA "herdr-app\layouts\main-p4-sidecar.json"
+$layoutFile = Join-Path $PrimaryConfigDir "layouts\main-p4-sidecar.json"
 if (Test-Path $layoutFile) {
     Write-Host "==> Layout 'main-p4-sidecar' detected — Herdr hot-reloads the updated mod automatically!"
 } else {

@@ -41,6 +41,41 @@ function Append-Utf8NoBom {
     [System.IO.File]::AppendAllText($Path, $Content, $Utf8NoBom)
 }
 
+# Write native Windows CRLF text matching Perforce `LineEnd: local` so diffs show clean inline hunks.
+function Write-WorkspaceText {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Content
+    )
+    $crlf = ($Content -replace "`r`n", "`n" -replace "`n", "`r`n")
+    if (-not $crlf.EndsWith("`r`n")) { $crlf += "`r`n" }
+    Write-Utf8NoBom -Path $Path -Content $crlf
+}
+
+function Append-WorkspaceText {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Content
+    )
+    $crlf = ($Content -replace "`r`n", "`n" -replace "`n", "`r`n")
+    if (-not $crlf.EndsWith("`r`n")) { $crlf += "`r`n" }
+    Append-Utf8NoBom -Path $Path -Content $crlf
+}
+
+function Clear-DirGracefully {
+    param([Parameter(Mandatory = $true)][string]$DirPath)
+    if (-not (Test-Path $DirPath)) { return }
+    Get-ChildItem -Path $DirPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop
+        } catch {
+            if ($_.PSIsContainer) {
+                Clear-DirGracefully -DirPath $_.FullName
+            }
+        }
+    }
+}
+
 function Invoke-P4 {
     param(
         [Parameter(Mandatory = $true)][string[]]$Arguments,
@@ -166,14 +201,19 @@ if (Test-Path $PidFile) {
 }
 
 if (Test-Path $Runtime) {
-    for ($attempt = 0; $attempt -lt 10; $attempt++) {
+    $removed = $false
+    for ($attempt = 0; $attempt -lt 4; $attempt++) {
         try {
             Remove-Item -Recurse -Force $Runtime -ErrorAction Stop
+            $removed = $true
             break
         } catch {
-            if ($attempt -eq 9) { throw }
-            Start-Sleep -Milliseconds 300
+            Start-Sleep -Milliseconds 250
         }
+    }
+    if (-not $removed) {
+        Write-Host "==> Cleaning .demo-runtime in-place (keeping open terminal directories intact)..."
+        Clear-DirGracefully -DirPath $Runtime
     }
 }
 
@@ -284,7 +324,7 @@ foreach ($sub in @(
     New-Item -ItemType Directory -Force -Path (Join-Path $WsCombat $sub) | Out-Null
 }
 
-Write-Utf8NoBom -Path (Join-Path $WsCombat "Game\Source\Player\PlayerCharacter.h") -Content ((@"
+Write-WorkspaceText -Path (Join-Path $WsCombat "Game\Source\Player\PlayerCharacter.h") -Content @"
 #pragma once
 class APlayerCharacter {
 public:
@@ -297,9 +337,9 @@ public:
     float MaxHealth = 100.f;
     float Health = 100.f;
 };
-"@ -replace "`r`n", "`n") + "`n")
+"@
 
-Write-Utf8NoBom -Path (Join-Path $WsCombat "Game\Source\Player\PlayerCharacter.cpp") -Content ((@"
+Write-WorkspaceText -Path (Join-Path $WsCombat "Game\Source\Player\PlayerCharacter.cpp") -Content @"
 #include "PlayerCharacter.h"
 
 void APlayerCharacter::SetupPlayerInputComponent() {
@@ -307,9 +347,9 @@ void APlayerCharacter::SetupPlayerInputComponent() {
 }
 void APlayerCharacter::StartSprint() { WalkSpeed = SprintSpeed; }
 void APlayerCharacter::StopSprint()  { WalkSpeed = 600.f; }
-"@ -replace "`r`n", "`n") + "`n")
+"@
 
-Write-Utf8NoBom -Path (Join-Path $WsCombat "Game\Source\Weapons\Weapon.cpp") -Content ((@"
+Write-WorkspaceText -Path (Join-Path $WsCombat "Game\Source\Weapons\Weapon.cpp") -Content @"
 #include <algorithm>
 
 struct FWeaponState {
@@ -324,13 +364,13 @@ struct FWeaponState {
         ReserveAmmo -= Taken;
     }
 };
-"@ -replace "`r`n", "`n") + "`n")
+"@
 
-Write-Utf8NoBom -Path (Join-Path $WsCombat "Game\Config\DefaultGame.ini") -Content ((@"
+Write-WorkspaceText -Path (Join-Path $WsCombat "Game\Config\DefaultGame.ini") -Content @"
 [/Script/Game.MovementSettings]
 BaseWalkSpeed=600.0
 SprintMultiplier=1.58
-"@ -replace "`r`n", "`n") + "`n")
+"@
 
 $arenaV1 = [byte[]]@(0x89) + $Utf8NoBom.GetBytes("UMAP") + [byte[]]@(0x00, 0x01) + $Utf8NoBom.GetBytes("ARENA_BASE_LIGHTING_V1`n")
 [System.IO.File]::WriteAllBytes((Join-Path $WsCombat "Game\Content\Maps\Arena.umap"), $arenaV1)
@@ -389,7 +429,7 @@ Write-Host "   Claimed CLs: combat=#$ClCombat, weapons=#$ClWeapons, lighting=#$C
     "Game/Source/Weapons/Weapon.cpp"
 ))
 
-Write-Utf8NoBom -Path (Join-Path $WsCombat "Game\Source\Player\PlayerCharacter.h") -Content ((@"
+Write-WorkspaceText -Path (Join-Path $WsCombat "Game\Source\Player\PlayerCharacter.h") -Content @"
 #pragma once
 class APlayerCharacter {
 public:
@@ -406,15 +446,15 @@ public:
     float Health = 100.f;
     float LastDashTime = -10.f;
 };
-"@ -replace "`r`n", "`n") + "`n")
+"@
 
-Write-Utf8NoBom -Path (Join-Path $WsCombat "Game\Source\Player\Abilities\DashAbility.cpp") -Content ((@"
+Write-WorkspaceText -Path (Join-Path $WsCombat "Game\Source\Player\Abilities\DashAbility.cpp") -Content @"
 #include "../PlayerCharacter.h"
 void APlayerCharacter::Dash() {
     // Impulse burst with cooldown guard
     LastDashTime = 0.f;
 }
-"@ -replace "`r`n", "`n") + "`n")
+"@
 
 [void](Invoke-P4 -WorkingDirectory $WsCombat -Arguments @(
     "-p", $Port, "-u", "alex", "-c", "dev_game_agent_combat", "add", "-c", "$ClCombat",
@@ -428,10 +468,10 @@ void APlayerCharacter::Dash() {
 ))
 
 # Untracked source + generated build artifacts for reconcile-preview demo
-Write-Utf8NoBom -Path (Join-Path $WsCombat "Game\Source\Player\DashTuning.h") -Content ((@"
+Write-WorkspaceText -Path (Join-Path $WsCombat "Game\Source\Player\DashTuning.h") -Content @"
 #pragma once
 constexpr float kDashStaminaCost = 25.f;
-"@ -replace "`r`n", "`n") + "`n")
+"@
 
 Write-Utf8NoBom -Path (Join-Path $WsCombat "Game\Intermediate\Build\Win64\Game.obj") -Content "obj-bytes`n"
 Write-Utf8NoBom -Path (Join-Path $WsCombat "Game\Binaries\Win64\GameEditor.pdb")     -Content "pdb-bytes`n"
@@ -444,13 +484,13 @@ Write-Utf8NoBom -Path (Join-Path $WsCombat "Game\Saved\Logs\Game.log")          
     "Game/Config/DefaultGame.ini"
 ))
 
-Append-Utf8NoBom -Path (Join-Path $WsWeapons "Game\Source\Weapons\Weapon.cpp") -Content ((@"
+Append-WorkspaceText -Path (Join-Path $WsWeapons "Game\Source\Weapons\Weapon.cpp") -Content @"
 
 // Prevent wasting partial magazine when cancelling reload early
 static constexpr bool kPreservePartialMag = true;
-"@ -replace "`r`n", "`n") + "`n")
+"@
 
-Append-Utf8NoBom -Path (Join-Path $WsWeapons "Game\Config\DefaultGame.ini") -Content "PreservePartialMagazine=true`n"
+Append-WorkspaceText -Path (Join-Path $WsWeapons "Game\Config\DefaultGame.ini") -Content "PreservePartialMagazine=true"
 
 # 3) lighting checks out Arena.umap (+l EXCLUSIVE LOCK!) and shelves it
 [void](Invoke-P4 -WorkingDirectory $WsLight -Arguments @(

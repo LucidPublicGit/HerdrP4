@@ -793,11 +793,11 @@ fn test_file_diff_edit_no_changes_add_delete_binary_and_shelved() {
 
     let runner = MockP4Runner::default()
         .with_response(
-            "diff -du //depot/Game/Source/Player/PlayerCharacter.h",
+            "diff -du -dl //depot/Game/Source/Player/PlayerCharacter.h",
             "--- //depot/Game/Source/Player/PlayerCharacter.h\n+++ /ws/PlayerCharacter.h\n@@ -1,3 +1,5 @@\n class A {\n-    int oldVal;\n+    int newVal;\n+    void Dash();\n };\n",
         )
         .with_response(
-            "diff -du //depot/Game/Source/Player/PlayerCharacter.cpp",
+            "diff -du -dl //depot/Game/Source/Player/PlayerCharacter.cpp",
             "--- //depot/Game/Source/Player/PlayerCharacter.cpp\n+++ /ws/PlayerCharacter.cpp\n",
         )
         .with_response(
@@ -805,7 +805,7 @@ fn test_file_diff_edit_no_changes_add_delete_binary_and_shelved() {
             "int legacy_a = 1;\nint legacy_b = 2;\n",
         )
         .with_response(
-            "describe -du -S 42",
+            "describe -du -dl -S 42",
             "Change 42 by alex@dev_combat *pending*\n\nDifferences ...\n\n==== //depot/Game/Source/Player/PlayerCharacter.h#1 (text) ====\n\n@@ -1,2 +1,3 @@\n class A {\n+    void ShelvedDash();\n };\n\n==== //depot/Game/Content/Maps/Arena.umap#1 (binary+l) ====\n",
         );
 
