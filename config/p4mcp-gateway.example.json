@@ -1,0 +1,25 @@
+{
+  "$comment": "Optional Perforce Agentic Gateway / P4 MCP Server (Helix 2026.1+) integration template for parallel Herdr agent panes",
+  "gateway": {
+    "mode": "local-proxy",
+    "reference": "https://github.com/perforce/perforce-agentic-gateway",
+    "read_only_default": true,
+    "per_pane_env_isolation": true
+  },
+  "mcpServers": {
+    "perforce-p4": {
+      "command": "p4-mcp-server",
+      "args": ["--readonly"],
+      "env": {
+        "P4PORT": "${P4PORT}",
+        "P4USER": "${P4USER}",
+        "P4CLIENT": "${P4CLIENT}"
+      },
+      "px_policy": {
+        "allowed_toolsets": ["server", "files", "workspaces", "changelists", "shelves", "reviews"],
+        "write_toolsets_require_px_cl": true,
+        "blocked_tools": ["p4_submit_changelist", "p4_delete_workspace"]
+      }
+    }
+  }
+}

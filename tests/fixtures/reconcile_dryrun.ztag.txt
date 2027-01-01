@@ -1,0 +1,24 @@
+... depotFile //Game/main/Source/Player/DashAbility.cpp
+... clientFile //dev_game_agent_combat/Source/Player/DashAbility.cpp
+... action add
+... type text
+
+... depotFile //Game/main/Intermediate/Build/Win64/Game.obj
+... clientFile //dev_game_agent_combat/Intermediate/Build/Win64/Game.obj
+... action add
+... type binary
+
+... depotFile //Game/main/Binaries/Win64/GameEditor.pdb
+... clientFile //dev_game_agent_combat/Binaries/Win64/GameEditor.pdb
+... action add
+... type binary
+
+... depotFile //Game/main/Saved/Logs/Game.log
+... clientFile //dev_game_agent_combat/Saved/Logs/Game.log
+... action add
+... type text
+
+... depotFile //Game/main/Source/Player/PlayerCharacter.h
+... clientFile //dev_game_agent_combat/Source/Player/PlayerCharacter.h
+... action edit
+... type text

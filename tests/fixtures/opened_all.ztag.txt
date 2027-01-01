@@ -1,0 +1,30 @@
+... depotFile //Game/main/Source/Player/PlayerCharacter.cpp
+... clientFile //dev_game_agent_combat/Source/Player/PlayerCharacter.cpp
+... rev 4
+... haveRev 4
+... action edit
+... change 101
+... type text
+... user alex
+... client dev_game_agent_combat
+
+... depotFile //Game/main/Source/Weapons/Weapon.cpp
+... clientFile //dev_game_agent_weapons/Source/Weapons/Weapon.cpp
+... rev 7
+... haveRev 7
+... action edit
+... change 102
+... type text
+... user alex
+... client dev_game_agent_weapons
+
+... depotFile //Game/main/Content/Maps/Arena.umap
+... clientFile //dev_game_lighting/Content/Maps/Arena.umap
+... rev 2
+... haveRev 2
+... action edit
+... change 103
+... type binary+l
+... user maya
+... client dev_game_lighting
+... ourLock

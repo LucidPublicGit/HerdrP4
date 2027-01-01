@@ -1,0 +1,63 @@
+# Example multi-workspace configuration for p4-herdr-sidecar (`px`)
+# Copy to ~/.config/p4-herdr/workspaces.toml (or %APPDATA%\p4-herdr\workspaces.toml on Windows)
+# or set PX_CONFIG=/path/to/workspaces.toml.
+
+[settings]
+# SQLite database path (defaults to <config_dir>/state.db)
+# db_path = "C:\\Users\\dev\\AppData\\Local\\p4-herdr\\state.db"
+# Default diff launcher: "auto" | "cli" | "p4v" | "p4merge" | "vscode" | custom command
+diff_tool = "auto"
+# Throttled watcher poll interval (seconds). Never poll tightly against Helix Core.
+poll_interval_secs = 15
+# Cache TTL for read queries (seconds)
+cache_ttl_secs = 10
+# Optional: enable P4 MCP Server (Helix 2026.1+) metadata bridge
+p4_mcp_enabled = false
+p4_mcp_server_cmd = "p4-mcp-server"
+
+# Paths ignored during `px reconcile-preview` (generated artifacts, build outputs, IDE files)
+ignore_patterns = [
+  "**/Intermediate/**",
+  "**/Binaries/**",
+  "**/Saved/**",
+  "**/DerivedDataCache/**",
+  "**/target/**",
+  "**/node_modules/**",
+  "**/.vs/**",
+  "**/*.obj",
+  "**/*.pdb",
+  "**/*.pch",
+  "**/*.tmp",
+  "**/*.log",
+  "**/.DS_Store",
+]
+
+[[workspaces]]
+id = "ws-agent-combat"
+name = "agent-combat"
+root_path = "C:\\Workspaces\\Game\\agent-combat"
+p4client = "dev_game_agent_combat"
+p4port = "ssl:perforce.studio.local:1666"
+p4user = "alex"
+stream_or_depot = "//Game/main"
+role = "worker"
+
+[[workspaces]]
+id = "ws-agent-weapons"
+name = "agent-weapons"
+root_path = "C:\\Workspaces\\Game\\agent-weapons"
+p4client = "dev_game_agent_weapons"
+p4port = "ssl:perforce.studio.local:1666"
+p4user = "alex"
+stream_or_depot = "//Game/main"
+role = "worker"
+
+[[workspaces]]
+id = "ws-review-lead"
+name = "review-lead"
+root_path = "C:\\Workspaces\\Game\\review-lead"
+p4client = "dev_game_review_lead"
+p4port = "ssl:perforce.studio.local:1666"
+p4user = "alex"
+stream_or_depot = "//Game/main"
+role = "reviewer"

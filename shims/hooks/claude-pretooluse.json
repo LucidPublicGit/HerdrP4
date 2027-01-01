@@ -1,0 +1,16 @@
+{
+  "$comment": "Claude Code / coding-agent PreToolUse hook template gating raw `p4` shell calls via `px guard`",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "pwsh -NoProfile -File shims/hooks/pretooluse-guard.ps1"
+          }
+        ]
+      }
+    ]
+  }
+}

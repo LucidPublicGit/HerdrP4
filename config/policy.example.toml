@@ -1,0 +1,20 @@
+# Policy configuration for `px guard` / PATH shims (inspired by agent-sidecar & p4mcp-server)
+# Tiers:
+#   read        -> allowed immediately (info, fstat, opened, changes, describe, diff, print, where, have)
+#   dry_run     -> allowed immediately (reconcile -n, sync -n, clean -n, revert -n)
+#   write       -> allowed with client pinning & audit log (edit, add, delete, reopen, shelve, revert -a)
+#   human_gated -> blocked until human approves via `px approve <id>` (submit, unguarded sync, bulk reconcile, obliterate)
+
+[policy]
+# Always refuse p4 submit from agents unless explicitly approved with a one-shot token
+block_submit = true
+# Require human approval for unguarded `p4 sync` (allow `p4 sync -n` preview)
+gate_sync = true
+# Require human approval for `p4 reconcile` without `-n` when targeting broad wildcards (`...`)
+gate_bulk_reconcile = true
+# Always hard-block destructive admin commands
+hard_block_subcommands = ["obliterate", "admin", "protect", "triggers", "typemap", "user-delete"]
+# Require `-c <client>` or verified cwd inside registered workspace root
+require_client_pinning = true
+# Warn if modifying files in `default` changelist instead of a claimed numbered CL
+warn_default_cl = true

@@ -1,0 +1,17 @@
+... change 103
+... user maya
+... client dev_game_lighting
+... time 1767226800
+... desc Arena lighting pass (shelved for review)
+
+... status pending
+... changeType public
+... shelved 
+... depotFile0 //Game/main/Content/Maps/Arena.umap
+... action0 edit
+... type0 binary+l
+... rev0 2
+... depotFile1 //Game/main/Config/DefaultLighting.ini
+... action1 edit
+... type1 text
+... rev1 5

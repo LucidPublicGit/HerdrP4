@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# POSIX PATH shim for `p4` (macOS/Linux; place ahead of real `p4` in agent pane PATH)
+# Ensure PX_P4_BIN points to the real `p4` binary so `px guard --exec` does not recurse.
+set -euo pipefail
+
+if [[ -z "${PX_P4_BIN:-}" ]]; then
+  SHIM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  # Locate first `p4` outside this shim directory
+  IFS=':' read -ra DIRS <<< "${PATH:-}"
+  for d in "${DIRS[@]}"; do
+    if [[ "$d" != "$SHIM_DIR" && -x "$d/p4" ]]; then
+      export PX_P4_BIN="$d/p4"
+      break
+    fi
+  done
+fi
+
+exec px guard --exec -- "$@"

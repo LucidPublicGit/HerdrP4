@@ -1,0 +1,18 @@
+... change 101
+... time 1767225600
+... user alex
+... client dev_game_agent_combat
+... status pending
+... changeType public
+... path //Game/main/Source/Player/...
+... desc [px:feat-dash] Add dash ability to player character
+Includes stamina drain tuning and input binding.
+
+... change 102
+... time 1767226200
+... user alex
+... client dev_game_agent_weapons
+... status pending
+... changeType public
+... path //Game/main/Source/Weapons/...
+... desc [px:fix-reload] Fix partial magazine reload bug
