@@ -11,6 +11,7 @@ import * as PX from "./px.js";
 import * as Recent from "./recent.js";
 
 const POLL_MS = 6000;
+const TREE_POLL_RECENT_MS = 30000;
 const RECENT_POLL_WORKING_MS = 3000;
 const RECENT_POLL_IDLE_MS = 6000;
 const RECENT_POLL_ALL_MS = 15000;
@@ -972,13 +973,21 @@ export class Panel {
       const fresh = !this.visible || hostChanged || !this.loaded;
       this.visible = true;
       if (!force && !fresh && !this.isActive()) return;
-      if (force || fresh || now - this.lastPoll >= POLL_MS) {
+      // Avoid hammering live Perforce RPCs across all workspaces every 6s while inspecting recent/past turns
+      const treePollInterval = this.recentMode !== "all" ? TREE_POLL_RECENT_MS : POLL_MS;
+      if (force || fresh || now - this.lastPoll >= treePollInterval) {
         this.refresh(space, cx, force, nextTarget, nextHost);
       }
 
       const needRecentForAgent = this.agentChangedNeedsRecent;
       if (needRecentForAgent) this.agentChangedNeedsRecent = false;
       const canPollRecent = this.recentMode !== "all" || Boolean(this.activeAgent || this.activeWsId);
+      const viewingFrozenHistorical =
+        this.recentMode === "last-turn" &&
+        this.recentTurnId !== null &&
+        Boolean(this.recentData?.turn) &&
+        !this.recentData.turn.is_live &&
+        this.recentData.turn.id === this.recentTurnId;
       if (
         !hostChanged &&
         canPollRecent &&
@@ -987,7 +996,7 @@ export class Panel {
           force ||
           needRecentForAgent ||
           (this.recentMode !== "all" && !this.recentData && !this.recentBusy) ||
-          now - this.lastRecentPoll >= this.recentPollInterval()
+          (!viewingFrozenHistorical && now - this.lastRecentPoll >= this.recentPollInterval())
         )
       ) {
         this.refreshRecent(cx, force || needRecentForAgent);
@@ -1571,8 +1580,10 @@ export class Panel {
     if (nextIdx < 0 || nextIdx >= turns.length) return;
     this.userClosedDiffInRecent = false;
     this.recentTurnId = nextIdx === 0 ? null : turns[nextIdx].id;
-    this.applyCachedTurnIfAvailable(this.recentTurnId, cx);
-    this.refreshRecent(cx, true);
+    const hitFrozenCache = this.applyCachedTurnIfAvailable(this.recentTurnId, cx);
+    if (!hitFrozenCache) {
+      this.refreshRecent(cx, true);
+    }
     this.syncNavState();
     cx.notify();
   }
@@ -1594,16 +1605,18 @@ export class Panel {
     this.recentMode = "last-turn";
     this.saveRecentMode();
     this.recentTurnId = (turnId == null || isNewest) ? null : turnId;
-    this.applyCachedTurnIfAvailable(this.recentTurnId, cx);
-    this.refreshRecent(cx, true);
+    const hitFrozenCache = this.applyCachedTurnIfAvailable(this.recentTurnId, cx);
+    if (!hitFrozenCache) {
+      this.refreshRecent(cx, true);
+    }
     this.syncNavState();
     cx.notify();
   }
 
   applyCachedTurnIfAvailable(turnId, cx) {
-    if (turnId == null || !this.turnCache?.has(turnId)) return;
+    if (turnId == null || !this.turnCache?.has(turnId)) return false;
     const cached = this.turnCache.get(turnId);
-    if (!cached || typeof cached !== "object") return;
+    if (!cached || typeof cached !== "object") return false;
     this.recentData = cached;
     this.rebuildRecent();
     this.seedInlineDiffCache();
@@ -1614,6 +1627,8 @@ export class Panel {
         this.autoSelectEntry(pick, cx);
       }
     }
+    // Materialized historical turns are frozen snapshots: no subprocess round-trip needed on revisit!
+    return Boolean(cached.turn && cached.turn.materialized_at_ms != null && !cached.turn.is_live);
   }
 
   seedInlineDiffCache() {
@@ -3379,6 +3394,12 @@ export class Panel {
           .tooltip(hasNewer ? "Newer turn (.)" : "At latest turn")
           .child(svg(PX.icon("chevron-right")).size(11.5))))
       .child(labelEl)
+      .when(Boolean(turn?.cl_number), (e) => e.child(
+        div().id("px-turn-cl").h(18).px(5).flex_none().flex().items_center().rounded(4)
+          .bg(t.ansi4 + "1c").text_size(9.5).font_semibold().text_color(t.ansi4)
+          .tooltip(turn.cl_number === "default" ? "Turn primary changelist: default" : `Turn primary changelist: CL #${turn.cl_number}`)
+          .child(turn.cl_number === "default" ? "default" : `CL #${turn.cl_number}`)
+      ))
       .when(isHistorical, (e) => e
         .child(h_flex().id("px-turn-historical").h(18).px(5).gap(3).flex_none().items_center().rounded(4)
           .bg(t.ansi5 + "22").text_size(9.5).font_semibold().text_color(t.ansi5)
@@ -4014,9 +4035,10 @@ export class Panel {
     const sel = this.getEntry(this.selKey);
     const inRecentView = this.recentMode !== "all";
     const activeFilters = this.hasActiveFilters();
+    const showModeStrip = this.loaded || Boolean(this.recentData) || inRecentView;
     const showWsStrip = this.loaded && !inRecentView && workspaces.length > 1;
     const showFacetStrip = this.loaded && !inRecentView && (totalFiles > 0 || activeFilters);
-    const showTurnBar = this.loaded && inRecentView;
+    const showTurnBar = showModeStrip && inRecentView;
     const actionErr = shared(ACTION_ERROR);
     const actionErrorMsg = actionErr?.message ? String(actionErr.message) : null;
     if ((actionErr?.at ?? 0) !== this.lastActionErrorAt) this.lastActionErrorAt = actionErr?.at ?? 0;
@@ -4028,7 +4050,7 @@ export class Panel {
     const showingRecentBasis = Boolean(selBasis) && this.diffBasisMode !== "p4_have";
 
     const overhead = 40
-      + (this.loaded ? 28 : 0) + (showWsStrip ? 28 : 0) + (showFacetStrip ? 28 : 0) + (showTurnBar ? 26 : 0)
+      + (showModeStrip ? 28 : 0) + (showWsStrip ? 28 : 0) + (showFacetStrip ? 28 : 0) + (showTurnBar ? 26 : 0)
       + (this.error ? 28 : 0) + (actionErrorMsg ? 28 : 0) + (alerts ? alerts.height : 0)
       + (sel ? 32 : 0) + (sel && selBasis ? 24 : 0) + (sel && this.diff.note && this.diff.rows.length > 0 ? 24 : 0);
     const avail = Math.max(200, this.size.height - overhead);
@@ -4043,7 +4065,7 @@ export class Panel {
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
       .child(this.renderHeader(t, workspaces, totalFiles, inRecentView))
-      .when(this.loaded, (e) => e.child(this.renderModeStrip(t)))
+      .when(showModeStrip, (e) => e.child(this.renderModeStrip(t)))
       .when(showTurnBar, (e) => e.child(this.renderTurnBar(t, c)))
       .when(showWsStrip, (e) => e.child(this.renderWsStrip(t, workspaces, this.filterCounts, nonWsFilterActive)))
       .when(showFacetStrip, (e) => e.child(this.renderFacetStrip(t, this.filterCounts, activeFilters)))

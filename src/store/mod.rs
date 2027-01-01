@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 const INIT_SQL: &str = include_str!("../../migrations/001_init.sql");
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub const PRUNE_INTERVAL_MS: i64 = 15 * 60 * 1000;
 pub const MAX_REVISIONS_PER_FILE: usize = 30;
@@ -218,6 +218,16 @@ pub struct AgentTurnRecord {
     pub end_state: Option<String>,
     pub started_at_ms: i64,
     pub ended_at_ms: Option<i64>,
+    #[serde(default)]
+    pub cl_number: String,
+    #[serde(default)]
+    pub file_count: Option<i64>,
+    #[serde(default)]
+    pub added_total: i64,
+    #[serde(default)]
+    pub deleted_total: i64,
+    #[serde(default)]
+    pub materialized_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +238,31 @@ pub struct TurnFileBaselineRecord {
     pub local_path: String,
     pub baseline_sha: Option<String>,
     pub existed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnFileChangeRecord {
+    pub turn_id: i64,
+    pub workspace_id: String,
+    pub cl_number: String,
+    pub rel_path: String,
+    pub depot_path: Option<String>,
+    pub local_path: String,
+    pub action: String,
+    pub file_type: String,
+    pub is_opened: bool,
+    pub is_binary: bool,
+    pub existed_before: bool,
+    pub existed_after: bool,
+    pub added: usize,
+    pub deleted: usize,
+    pub modified_at_ms: Option<i64>,
+    pub baseline_sha: Option<String>,
+    pub current_sha: Option<String>,
+    pub baseline_source: String,
+    pub diff_lines_json: Option<String>,
+    pub diff_truncated: bool,
+    pub diff_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -323,6 +358,48 @@ impl Store {
                     [],
                 )?;
             }
+            // Safe forward migration for existing DBs created before v4 turn CL/materialization columns
+            let mut turn_stmt = self.conn.prepare("PRAGMA table_info(agent_turns)")?;
+            let turn_cols: Vec<String> = turn_stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !turn_cols.iter().any(|c| c == "cl_number") {
+                self.conn.execute(
+                    "ALTER TABLE agent_turns ADD COLUMN cl_number TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            if !turn_cols.iter().any(|c| c == "file_count") {
+                self.conn.execute(
+                    "ALTER TABLE agent_turns ADD COLUMN file_count INTEGER",
+                    [],
+                )?;
+            }
+            if !turn_cols.iter().any(|c| c == "added_total") {
+                self.conn.execute(
+                    "ALTER TABLE agent_turns ADD COLUMN added_total INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            if !turn_cols.iter().any(|c| c == "deleted_total") {
+                self.conn.execute(
+                    "ALTER TABLE agent_turns ADD COLUMN deleted_total INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            if !turn_cols.iter().any(|c| c == "materialized_at_ms") {
+                self.conn.execute(
+                    "ALTER TABLE agent_turns ADD COLUMN materialized_at_ms INTEGER",
+                    [],
+                )?;
+            }
+            self.conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_agent_turns_ws_cl_time
+                     ON agent_turns(workspace_id, cl_number, started_at_ms DESC, id DESC);
+                 CREATE INDEX IF NOT EXISTS idx_agent_turns_ws_status_time
+                     ON agent_turns(workspace_id, status, started_at_ms DESC, id DESC);",
+            )?;
             // Pre-v3 databases (both version == 0 pre-versioned DBs and version == 2 DBs)
             // were created with auto_vacuum = NONE (0). Setting PRAGMA auto_vacuum = INCREMENTAL
             // only takes effect after VACUUM (run outside any transaction). Brand-new DBs
@@ -1479,7 +1556,8 @@ impl Store {
         let latest: Option<AgentTurnRecord> = tx
             .query_row(
                 "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
-                        logical_turn, status, end_state, started_at_ms, ended_at_ms
+                        logical_turn, status, end_state, started_at_ms, ended_at_ms,
+                        cl_number, file_count, added_total, deleted_total, materialized_at_ms
                  FROM agent_turns
                  WHERE terminal_id = ?1
                  ORDER BY id DESC
@@ -1572,6 +1650,11 @@ impl Store {
                     end_state: None,
                     started_at_ms: now_ms,
                     ended_at_ms: None,
+                    cl_number: String::new(),
+                    file_count: None,
+                    added_total: 0,
+                    deleted_total: 0,
+                    materialized_at_ms: None,
                 },
                 true,
             ));
@@ -1599,6 +1682,11 @@ impl Store {
                 end_state: None,
                 started_at_ms: now_ms,
                 ended_at_ms: None,
+                cl_number: String::new(),
+                file_count: None,
+                added_total: 0,
+                deleted_total: 0,
+                materialized_at_ms: None,
             },
             true,
         ))
@@ -1617,7 +1705,8 @@ impl Store {
         let latest: Option<AgentTurnRecord> = tx
             .query_row(
                 "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
-                        logical_turn, status, end_state, started_at_ms, ended_at_ms
+                        logical_turn, status, end_state, started_at_ms, ended_at_ms,
+                        cl_number, file_count, added_total, deleted_total, materialized_at_ms
                  FROM agent_turns
                  WHERE terminal_id = ?1
                  ORDER BY id DESC
@@ -1706,6 +1795,11 @@ impl Store {
                 end_state: Some(end_state.to_string()),
                 started_at_ms: now_ms,
                 ended_at_ms: Some(now_ms),
+                cl_number: String::new(),
+                file_count: None,
+                added_total: 0,
+                deleted_total: 0,
+                materialized_at_ms: None,
             });
         }
 
@@ -1737,6 +1831,11 @@ impl Store {
             end_state: Some(end_state.to_string()),
             started_at_ms: now_ms,
             ended_at_ms: Some(now_ms),
+            cl_number: String::new(),
+            file_count: None,
+            added_total: 0,
+            deleted_total: 0,
+            materialized_at_ms: None,
         })
     }
 
@@ -1745,7 +1844,8 @@ impl Store {
             .conn
             .query_row(
                 "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
-                        logical_turn, status, end_state, started_at_ms, ended_at_ms
+                        logical_turn, status, end_state, started_at_ms, ended_at_ms,
+                        cl_number, file_count, added_total, deleted_total, materialized_at_ms
                  FROM agent_turns
                  WHERE id = ?1",
                 params![turn_id],
@@ -1761,13 +1861,75 @@ impl Store {
         workspace_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<AgentTurnRecord>> {
+        self.list_turns_filtered(terminal_id, workspace_id, None, limit)
+    }
+
+    pub fn list_turns_filtered(
+        &self,
+        terminal_id: Option<&str>,
+        workspace_id: Option<&str>,
+        cl_number: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AgentTurnRecord>> {
         let mut out = Vec::new();
         let limit_i64 = limit as i64;
+        if let Some(cl) = cl_number.filter(|s| !s.trim().is_empty()) {
+            let mut sql = String::from(
+                "SELECT t.id, t.terminal_id, t.agent_name, t.workspace_id, t.raw_turn_start, t.raw_turn_end,
+                        t.logical_turn, t.status, t.end_state, t.started_at_ms, t.ended_at_ms,
+                        t.cl_number, t.file_count, t.added_total, t.deleted_total, t.materialized_at_ms
+                 FROM agent_turns t
+                 WHERE (
+                     t.cl_number = ?1
+                     OR EXISTS (
+                         SELECT 1 FROM turn_file_changes fc
+                         WHERE fc.turn_id = t.id AND fc.cl_number = ?1
+                     )
+                 )",
+            );
+            match (terminal_id, workspace_id) {
+                (Some(tid), Some(wid)) => {
+                    sql.push_str(" AND t.terminal_id = ?2 AND t.workspace_id = ?3 ORDER BY t.started_at_ms DESC, t.id DESC LIMIT ?4");
+                    let mut stmt = self.conn.prepare(&sql)?;
+                    let rows = stmt.query_map(params![cl, tid, wid, limit_i64], row_to_agent_turn)?;
+                    for row in rows {
+                        out.push(row?);
+                    }
+                }
+                (Some(tid), None) => {
+                    sql.push_str(" AND t.terminal_id = ?2 ORDER BY t.started_at_ms DESC, t.id DESC LIMIT ?3");
+                    let mut stmt = self.conn.prepare(&sql)?;
+                    let rows = stmt.query_map(params![cl, tid, limit_i64], row_to_agent_turn)?;
+                    for row in rows {
+                        out.push(row?);
+                    }
+                }
+                (None, Some(wid)) => {
+                    sql.push_str(" AND t.workspace_id = ?2 ORDER BY t.started_at_ms DESC, t.id DESC LIMIT ?3");
+                    let mut stmt = self.conn.prepare(&sql)?;
+                    let rows = stmt.query_map(params![cl, wid, limit_i64], row_to_agent_turn)?;
+                    for row in rows {
+                        out.push(row?);
+                    }
+                }
+                (None, None) => {
+                    sql.push_str(" ORDER BY t.started_at_ms DESC, t.id DESC LIMIT ?2");
+                    let mut stmt = self.conn.prepare(&sql)?;
+                    let rows = stmt.query_map(params![cl, limit_i64], row_to_agent_turn)?;
+                    for row in rows {
+                        out.push(row?);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
         match (terminal_id, workspace_id) {
             (Some(tid), Some(wid)) => {
                 let mut stmt = self.conn.prepare(
                     "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
-                            logical_turn, status, end_state, started_at_ms, ended_at_ms
+                            logical_turn, status, end_state, started_at_ms, ended_at_ms,
+                            cl_number, file_count, added_total, deleted_total, materialized_at_ms
                      FROM agent_turns
                      WHERE terminal_id = ?1 AND workspace_id = ?2
                      ORDER BY started_at_ms DESC, id DESC
@@ -1781,7 +1943,8 @@ impl Store {
             (Some(tid), None) => {
                 let mut stmt = self.conn.prepare(
                     "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
-                            logical_turn, status, end_state, started_at_ms, ended_at_ms
+                            logical_turn, status, end_state, started_at_ms, ended_at_ms,
+                            cl_number, file_count, added_total, deleted_total, materialized_at_ms
                      FROM agent_turns
                      WHERE terminal_id = ?1
                      ORDER BY started_at_ms DESC, id DESC
@@ -1795,7 +1958,8 @@ impl Store {
             (None, Some(wid)) => {
                 let mut stmt = self.conn.prepare(
                     "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
-                            logical_turn, status, end_state, started_at_ms, ended_at_ms
+                            logical_turn, status, end_state, started_at_ms, ended_at_ms,
+                            cl_number, file_count, added_total, deleted_total, materialized_at_ms
                      FROM agent_turns
                      WHERE workspace_id = ?1
                      ORDER BY started_at_ms DESC, id DESC
@@ -1809,7 +1973,8 @@ impl Store {
             (None, None) => {
                 let mut stmt = self.conn.prepare(
                     "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
-                            logical_turn, status, end_state, started_at_ms, ended_at_ms
+                            logical_turn, status, end_state, started_at_ms, ended_at_ms,
+                            cl_number, file_count, added_total, deleted_total, materialized_at_ms
                      FROM agent_turns
                      ORDER BY started_at_ms DESC, id DESC
                      LIMIT ?1",
@@ -1821,6 +1986,187 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    pub fn save_materialized_turn_changes(
+        &self,
+        turn_id: i64,
+        cl_number: &str,
+        added_total: i64,
+        deleted_total: i64,
+        materialized_at_ms: i64,
+        changes: &[TurnFileChangeRecord],
+    ) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        tx.execute(
+            "DELETE FROM turn_file_changes WHERE turn_id = ?1",
+            params![turn_id],
+        )?;
+        for c in changes {
+            tx.execute(
+                "INSERT OR REPLACE INTO turn_file_changes (
+                    turn_id, workspace_id, cl_number, rel_path, depot_path, local_path,
+                    action, file_type, is_opened, is_binary, existed_before, existed_after,
+                    added, deleted, modified_at_ms, baseline_sha, current_sha, baseline_source,
+                    diff_lines_json, diff_truncated, diff_note
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                params![
+                    turn_id,
+                    c.workspace_id,
+                    c.cl_number,
+                    c.rel_path,
+                    c.depot_path,
+                    c.local_path,
+                    c.action,
+                    c.file_type,
+                    if c.is_opened { 1 } else { 0 },
+                    if c.is_binary { 1 } else { 0 },
+                    if c.existed_before { 1 } else { 0 },
+                    if c.existed_after { 1 } else { 0 },
+                    c.added as i64,
+                    c.deleted as i64,
+                    c.modified_at_ms,
+                    c.baseline_sha,
+                    c.current_sha,
+                    c.baseline_source,
+                    c.diff_lines_json,
+                    if c.diff_truncated { 1 } else { 0 },
+                    c.diff_note,
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE agent_turns
+             SET cl_number = CASE WHEN ?1 != '' THEN ?1 ELSE cl_number END,
+                 file_count = ?2,
+                 added_total = ?3,
+                 deleted_total = ?4,
+                 materialized_at_ms = ?5
+             WHERE id = ?6",
+            params![
+                cl_number,
+                changes.len() as i64,
+                added_total,
+                deleted_total,
+                materialized_at_ms,
+                turn_id,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_turn_file_changes(
+        &self,
+        turn_id: i64,
+        workspace_id: Option<&str>,
+        cl_number: Option<&str>,
+    ) -> Result<Vec<TurnFileChangeRecord>> {
+        let mut out = Vec::new();
+        let cl_opt = cl_number.filter(|s| !s.trim().is_empty());
+        match (workspace_id, cl_opt) {
+            (Some(wid), Some(cl)) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT turn_id, workspace_id, cl_number, rel_path, depot_path, local_path,
+                            action, file_type, is_opened, is_binary, existed_before, existed_after,
+                            added, deleted, modified_at_ms, baseline_sha, current_sha, baseline_source,
+                            diff_lines_json, diff_truncated, diff_note
+                     FROM turn_file_changes
+                     WHERE turn_id = ?1 AND workspace_id = ?2 AND cl_number = ?3
+                     ORDER BY modified_at_ms DESC, rel_path ASC",
+                )?;
+                let rows = stmt.query_map(params![turn_id, wid, cl], row_to_turn_file_change)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (Some(wid), None) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT turn_id, workspace_id, cl_number, rel_path, depot_path, local_path,
+                            action, file_type, is_opened, is_binary, existed_before, existed_after,
+                            added, deleted, modified_at_ms, baseline_sha, current_sha, baseline_source,
+                            diff_lines_json, diff_truncated, diff_note
+                     FROM turn_file_changes
+                     WHERE turn_id = ?1 AND workspace_id = ?2
+                     ORDER BY modified_at_ms DESC, rel_path ASC",
+                )?;
+                let rows = stmt.query_map(params![turn_id, wid], row_to_turn_file_change)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (None, Some(cl)) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT turn_id, workspace_id, cl_number, rel_path, depot_path, local_path,
+                            action, file_type, is_opened, is_binary, existed_before, existed_after,
+                            added, deleted, modified_at_ms, baseline_sha, current_sha, baseline_source,
+                            diff_lines_json, diff_truncated, diff_note
+                     FROM turn_file_changes
+                     WHERE turn_id = ?1 AND cl_number = ?2
+                     ORDER BY modified_at_ms DESC, rel_path ASC",
+                )?;
+                let rows = stmt.query_map(params![turn_id, cl], row_to_turn_file_change)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (None, None) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT turn_id, workspace_id, cl_number, rel_path, depot_path, local_path,
+                            action, file_type, is_opened, is_binary, existed_before, existed_after,
+                            added, deleted, modified_at_ms, baseline_sha, current_sha, baseline_source,
+                            diff_lines_json, diff_truncated, diff_note
+                     FROM turn_file_changes
+                     WHERE turn_id = ?1
+                     ORDER BY modified_at_ms DESC, rel_path ASC",
+                )?;
+                let rows = stmt.query_map(params![turn_id], row_to_turn_file_change)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_turn_file_change(
+        &self,
+        turn_id: i64,
+        workspace_id: &str,
+        rel_path: &str,
+        case_insensitive: bool,
+    ) -> Result<Option<TurnFileChangeRecord>> {
+        let exact = self
+            .conn
+            .query_row(
+                "SELECT turn_id, workspace_id, cl_number, rel_path, depot_path, local_path,
+                        action, file_type, is_opened, is_binary, existed_before, existed_after,
+                        added, deleted, modified_at_ms, baseline_sha, current_sha, baseline_source,
+                        diff_lines_json, diff_truncated, diff_note
+                 FROM turn_file_changes
+                 WHERE turn_id = ?1 AND workspace_id = ?2 AND rel_path = ?3",
+                params![turn_id, workspace_id, rel_path],
+                row_to_turn_file_change,
+            )
+            .optional()?;
+        if exact.is_some() || !case_insensitive {
+            return Ok(exact);
+        }
+        let ci = self
+            .conn
+            .query_row(
+                "SELECT turn_id, workspace_id, cl_number, rel_path, depot_path, local_path,
+                        action, file_type, is_opened, is_binary, existed_before, existed_after,
+                        added, deleted, modified_at_ms, baseline_sha, current_sha, baseline_source,
+                        diff_lines_json, diff_truncated, diff_note
+                 FROM turn_file_changes
+                 WHERE turn_id = ?1 AND workspace_id = ?2 AND LOWER(rel_path) = LOWER(?3)
+                 LIMIT 1",
+                params![turn_id, workspace_id, rel_path],
+                row_to_turn_file_change,
+            )
+            .optional()?;
+        Ok(ci)
     }
 
     pub fn upsert_turn_baselines(
@@ -2391,7 +2737,8 @@ fn gc_unreferenced_blobs_tx(tx: &Transaction<'_>) -> Result<usize> {
         "DELETE FROM content_blobs
          WHERE NOT EXISTS (SELECT 1 FROM file_revisions fr WHERE fr.blob_sha = content_blobs.sha256)
            AND NOT EXISTS (SELECT 1 FROM depot_rev_blobs dr WHERE dr.blob_sha = content_blobs.sha256)
-           AND NOT EXISTS (SELECT 1 FROM turn_file_baselines tb WHERE tb.baseline_sha = content_blobs.sha256)",
+           AND NOT EXISTS (SELECT 1 FROM turn_file_baselines tb WHERE tb.baseline_sha = content_blobs.sha256)
+           AND NOT EXISTS (SELECT 1 FROM turn_file_changes fc WHERE fc.baseline_sha = content_blobs.sha256 OR fc.current_sha = content_blobs.sha256)",
         [],
     )?;
     Ok(deleted)
@@ -2449,6 +2796,37 @@ fn row_to_agent_turn(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTurnRecord>
         end_state: r.get(8)?,
         started_at_ms: r.get(9)?,
         ended_at_ms: r.get(10)?,
+        cl_number: r.get(11)?,
+        file_count: r.get(12)?,
+        added_total: r.get(13)?,
+        deleted_total: r.get(14)?,
+        materialized_at_ms: r.get(15)?,
+    })
+}
+
+fn row_to_turn_file_change(r: &rusqlite::Row<'_>) -> rusqlite::Result<TurnFileChangeRecord> {
+    Ok(TurnFileChangeRecord {
+        turn_id: r.get(0)?,
+        workspace_id: r.get(1)?,
+        cl_number: r.get(2)?,
+        rel_path: r.get(3)?,
+        depot_path: r.get(4)?,
+        local_path: r.get(5)?,
+        action: r.get(6)?,
+        file_type: r.get(7)?,
+        is_opened: r.get::<_, i64>(8)? != 0,
+        is_binary: r.get::<_, i64>(9)? != 0,
+        existed_before: r.get::<_, i64>(10)? != 0,
+        existed_after: r.get::<_, i64>(11)? != 0,
+        added: r.get::<_, i64>(12)?.max(0) as usize,
+        deleted: r.get::<_, i64>(13)?.max(0) as usize,
+        modified_at_ms: r.get(14)?,
+        baseline_sha: r.get(15)?,
+        current_sha: r.get(16)?,
+        baseline_source: r.get(17)?,
+        diff_lines_json: r.get(18)?,
+        diff_truncated: r.get::<_, i64>(19)? != 0,
+        diff_note: r.get(20)?,
     })
 }
 

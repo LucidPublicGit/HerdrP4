@@ -155,6 +155,7 @@ export async function fetchRecent(target, opts = {}) {
     ...(opts.workspace ? ["--workspace", String(opts.workspace)] : []),
     ...(opts.window ? ["--window", String(opts.window)] : []),
     ...(opts.turnId != null ? ["--turn-id", String(opts.turnId)] : []),
+    ...(opts.cl ? ["--cl", String(opts.cl)] : []),
     ...(opts.includeDiffs ? ["--include-diffs"] : []),
     ...(opts.diffLimit != null ? ["--diff-limit", String(opts.diffLimit)] : []),
     "--json",

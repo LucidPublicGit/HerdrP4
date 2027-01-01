@@ -286,12 +286,18 @@ pub fn build_tree_report_with_settings(
 ) -> Result<TreeReport> {
     let workspaces = store.list_workspaces()?;
     let mut poll_errors: HashMap<String, String> = HashMap::new();
+    let mut polled_diff_stats: HashMap<String, HashMap<String, (usize, usize)>> = HashMap::new();
 
     if !cached {
-        for ws in &workspaces {
-            let res = crate::watcher::poll_workspace(store, runner, ws);
+        // Poll all workspaces (and each workspace's read-only P4 RPCs + diff -ds) in parallel
+        let polled = crate::watcher::poll_workspaces_parallel(runner, &workspaces, true);
+        for (ws, data) in workspaces.iter().zip(polled.into_iter()) {
+            let res = crate::watcher::apply_polled_workspace_data(store, ws, &data);
             if let Some(err) = res.error {
                 poll_errors.insert(ws.id.clone(), err);
+            }
+            if !data.diff_stats.is_empty() {
+                polled_diff_stats.insert(ws.id.clone(), data.diff_stats);
             }
         }
         let _ = store.recompute_local_overlaps();
@@ -364,29 +370,18 @@ pub fn build_tree_report_with_settings(
             .iter()
             .filter(|f| f.p4client.eq_ignore_ascii_case(&ws.p4client))
             .collect();
-        let ws_cls = store.list_changelists(Some(&ws.id))?;
+        let ws_cls: Vec<&ChangelistRecord> = all_cls
+            .iter()
+            .filter(|c| c.workspace_id == ws.id)
+            .collect();
         let ws_sess = sessions.iter().find(|s| s.workspace_id == ws.id);
         let is_reviewer = ws.role.eq_ignore_ascii_case("reviewer");
 
-        // Optionally collect +added / -deleted stats when live
-        let mut diff_stats: HashMap<String, (usize, usize)> = HashMap::new();
+        // Reuse parallel-collected +added / -deleted stats when live
+        let mut diff_stats: HashMap<String, (usize, usize)> = polled_diff_stats
+            .remove(&ws.id)
+            .unwrap_or_default();
         if !cached {
-            let p4 = P4Client::new(runner, scope_for_ws(ws));
-            let stat_paths: Vec<String> = ws_files
-                .iter()
-                .filter(|f| {
-                    !is_binary_filetype(&f.file_type)
-                        && f.have_rev.is_some()
-                        && !is_no_have_action(&f.action)
-                        && !is_delete_action(&f.action)
-                })
-                .map(|f| f.depot_path.clone())
-                .collect();
-            if !stat_paths.is_empty() {
-                if let Ok(map) = p4.diff_summary_stats(&stat_paths) {
-                    diff_stats = map;
-                }
-            }
             // Local line count for newly added text files
             for f in &ws_files {
                 if !is_binary_filetype(&f.file_type)

@@ -6897,3 +6897,130 @@ test("Performance: panel.js + diff.js consume inline diffs and shared DIFF_CACHE
   resolveTree({ generated_at: "2027-01-01T08:00:00Z", cached: false, workspaces: [], active_overlaps: [], pending_approvals: [] });
   await cx.flush();
 });
+
+test("Performance v4: past-turn CL UI renders before live fetchTree completes, shows CL in Turn Picker/Bar, and skips subprocess on revisiting materialized turns", async () => {
+  // 1. px.js supports --cl
+  const pxCalls = [];
+  const px = loadPxModule({
+    exec: async (_cmd, args) => {
+      pxCalls.push(Array.from(args));
+      return { code: 0, stdout: JSON.stringify({ files: [] }), stderr: "" };
+    },
+  });
+  await px.fetchRecent({ cwd: "/work/ws-1", on: null }, { workspace: "ws-1", cl: "101", includeDiffs: true });
+  assert.deepEqual(pxCalls[0], ["recent", "--workspace", "ws-1", "--cl", "101", "--include-diffs", "--json"]);
+
+  // 2. formatTurnPickerItem includes CL #N when cl_number is present
+  const item = Recent.formatTurnPickerItem(
+    { id: 10, logical_turn: 1, status: "done", file_count: 3, cl_number: "101", agent_name: "claude", terminal_id: "t1" },
+    { isCurrent: false, isLatest: false, nowMs: 1_700_000_000_000 },
+  );
+  assert.equal(item.sublabel, "CL #101 · claude (t1)");
+
+  // 3. Mode strip + Turn Bar + CL pill render even while fetchTree is still pending,
+  //    and stepping back/forth to a cached materialized historical turn fires ZERO extra fetchRecent calls!
+  const makeMatTurn = (id, num, cl, rel) => ({
+    generated_at: "2027-01-01T08:00:00Z",
+    window: "last-turn",
+    effective_window: "last-turn",
+    fallback_note: null,
+    terminal_id: "t1",
+    workspace_id: "ws-1",
+    workspace_name: "agent-combat",
+    turn: {
+      id,
+      logical_turn: num,
+      terminal_id: "t1",
+      agent_name: "claude",
+      workspace_id: "ws-1",
+      status: "done",
+      started_at_ms: 1700000000000 + id * 1000,
+      ended_at_ms: 1700000000500 + id * 1000,
+      is_live: false,
+      file_count: 1,
+      cl_number: cl,
+      materialized_at_ms: 1700000099000,
+    },
+    available_turns: [
+      { id: 30, logical_turn: 3, status: "done", is_live: false, file_count: 1, cl_number: "202", materialized_at_ms: 1700000099000 },
+      { id: 20, logical_turn: 2, status: "done", is_live: false, file_count: 1, cl_number: "101", materialized_at_ms: 1700000099000 },
+    ],
+    files: [
+      {
+        workspace_id: "ws-1",
+        workspace_name: "agent-combat",
+        p4client: "dev_combat",
+        depot_path: `//depot/${rel}`,
+        rel_path: rel,
+        local_path: `/work/ws-1/${rel}`,
+        action: "edit",
+        cl,
+        file_type: "text",
+        is_opened: true,
+        is_binary: false,
+        existed_before: true,
+        existed_after: true,
+        added: 1,
+        deleted: 0,
+        modified_at_ms: 1700000000500 + id * 1000,
+        baseline_source: "turn_start",
+        diff: {
+          lines: ["@@ -1,1 +1,2 @@", " int x = 1;", `+int y = ${num};`],
+          truncated: false,
+          note: null,
+          diff_basis: "turn",
+          basis_label: `Turn #${num} (turn_start)`,
+        },
+      },
+    ],
+  });
+  const byTurn = {
+    30: makeMatTurn(30, 3, "202", "Game/Audio.cpp"),
+    20: makeMatTurn(20, 2, "101", "Game/Combat.cpp"),
+  };
+
+  let resolveTree = null;
+  const storage = new Map([["px-sidecar-recent-mode:local", "last-turn"]]);
+  const env = loadPanelModule({
+    storage,
+    fetchTree: () => new Promise((r) => { resolveTree = r; }),
+    fetchRecent: async (_t, opts) => byTurn[opts.turnId ?? 30],
+    fetchFileDiff: async () => { throw new Error("unexpected fetchFileDiff"); },
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 3, cwd: "/work/ws-1" }],
+  });
+
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Even while fetchTree has NOT resolved (panel.loaded === false), Mode Strip, Turn Bar, and CL pill must render!
+  assert.equal(panel.loaded, false);
+  const treeBeforeLoaded = panel.render(cx);
+  assert.ok(findNodeById(treeBeforeLoaded, "px-mode-strip"), "mode strip must render before live fetchTree completes");
+  assert.ok(findNodeById(treeBeforeLoaded, "px-turn-bar"), "turn bar must render before live fetchTree completes");
+  assert.ok(findNodeById(treeBeforeLoaded, "px-turn-cl"), "turn bar must display CL pill when cl_number is present");
+
+  // Step older to Turn 20 (first visit fetches once and caches materialized snapshot)
+  panel.stepTurn(-1, cx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(env.recentFetches.length, 2);
+  assert.equal(panel.recentData.turn.id, 20);
+  assert.equal(panel.diff.rows.length > 0, true);
+
+  // Jump back to Latest (Turn 30), then step older to Turn 20 again -> ZERO extra fetchRecent calls!
+  panel.jumpToLatestTurn(cx);
+  await new Promise((r) => setTimeout(r, 0));
+  const fetchesBeforeRevisit = env.recentFetches.length;
+  panel.stepTurn(-1, cx);
+  assert.equal(panel.recentData.turn.id, 20);
+  assert.equal(panel.diff.rows.length > 0, true);
+  assert.equal(env.recentFetches.length, fetchesBeforeRevisit, "revisiting a cached materialized historical turn must fire ZERO fetchRecent calls");
+  assert.equal(env.diffLoads.length, 0);
+
+  resolveTree({ generated_at: "2027-01-01T08:00:00Z", cached: false, workspaces: [], active_overlaps: [], pending_approvals: [] });
+  await cx.flush();
+});

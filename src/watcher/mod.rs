@@ -53,10 +53,10 @@ pub struct HerdrTerminalInfo {
 /// Queries are strictly scoped to `-c <client>` and `//<client>/...` so Helix Core load stays minimal.
 pub fn run_watch_once(store: &Store, runner: &dyn P4Runner) -> Result<WatchCycleSummary> {
     let workspaces = store.list_workspaces()?;
-    let mut results = Vec::new();
-
-    for ws in &workspaces {
-        results.push(poll_workspace(store, runner, ws));
+    let polled = poll_workspaces_parallel(runner, &workspaces, false);
+    let mut results = Vec::with_capacity(workspaces.len());
+    for (ws, data) in workspaces.iter().zip(polled.iter()) {
+        results.push(apply_polled_workspace_data(store, ws, data));
     }
 
     let active_overlaps = store.recompute_local_overlaps()?;
@@ -70,64 +70,215 @@ pub fn run_watch_once(store: &Store, runner: &dyn P4Runner) -> Result<WatchCycle
     })
 }
 
-pub fn poll_workspace(store: &Store, runner: &dyn P4Runner, ws: &WorkspaceRecord) -> WorkspacePollResult {
+pub struct PolledWorkspaceData {
+    pub workspace_id: String,
+    pub p4client: String,
+    pub pending: Vec<crate::p4::models::PendingChangelist>,
+    pub opened: Vec<crate::p4::models::OpenedFile>,
+    pub shelved_cls_len: usize,
+    pub shelved_counts: HashMap<i64, i64>,
+    pub diff_stats: HashMap<String, (usize, usize)>,
+    pub error: Option<String>,
+}
+
+fn is_stat_eligible_opened(f: &crate::p4::models::OpenedFile) -> bool {
+    let ft = f.file_type.to_ascii_lowercase();
+    let is_bin = ft.contains("binary") || ft.contains("apple") || ft.contains("resource");
+    let no_have = matches!(f.action.as_str(), "add" | "branch" | "import");
+    let is_del = matches!(
+        f.action.as_str(),
+        "delete" | "move/delete" | "purge" | "archive"
+    );
+    !is_bin && f.have_rev.is_some() && !no_have && !is_del
+}
+
+/// Fetch read-only Perforce state for a single workspace, running independent RPCs
+/// (`changes -s pending`, `fstat -Ro -Op` + optional `diff -ds`, `changes -s shelved` + `describe -S`)
+/// concurrently so wall-clock latency stays bounded to ~2 P4 round-trips.
+pub fn fetch_workspace_p4_state(
+    runner: &dyn P4Runner,
+    ws: &WorkspaceRecord,
+    include_diff_stats: bool,
+) -> PolledWorkspaceData {
     let scope = P4Scope {
         p4port: Some(ws.p4port.clone()),
         p4user: Some(ws.p4user.clone()),
         p4client: Some(ws.p4client.clone()),
         cwd: Some(PathBuf::from(&ws.root_path)),
     };
-    let p4 = P4Client::new(runner, scope);
 
-    let pending = match p4.pending_changes(&ws.p4client) {
+    let (pending_res, opened_and_stats_res, shelved_res) = std::thread::scope(|s| {
+        let pending_h = s.spawn(|| {
+            let p4 = P4Client::new(runner, scope.clone());
+            p4.pending_changes(&ws.p4client)
+        });
+        let opened_h = s.spawn(|| {
+            let p4 = P4Client::new(runner, scope.clone());
+            let opened = p4.opened_client(&ws.p4client)?;
+            let mut stats = HashMap::new();
+            if include_diff_stats {
+                let stat_paths: Vec<String> = opened
+                    .iter()
+                    .filter(|f| is_stat_eligible_opened(f))
+                    .map(|f| f.depot_file.clone())
+                    .collect();
+                if !stat_paths.is_empty() {
+                    if let Ok(map) = p4.diff_summary_stats(&stat_paths) {
+                        stats = map;
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>((opened, stats))
+        });
+        let shelved_h = s.spawn(|| {
+            let p4 = P4Client::new(runner, scope.clone());
+            let shelved_cls = p4.shelved_changes(&ws.p4client).unwrap_or_default();
+            let shelved_nums: Vec<i64> = shelved_cls.iter().map(|c| c.change).collect();
+            let shelved_files = p4.describe_shelved(&shelved_nums).unwrap_or_default();
+            let mut shelved_counts: HashMap<i64, i64> = HashMap::new();
+            for sf in &shelved_files {
+                *shelved_counts.entry(sf.cl_number).or_insert(0) += 1;
+            }
+            (shelved_cls.len(), shelved_counts)
+        });
+
+        let pending_res = pending_h
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("pending_changes thread panicked")));
+        let opened_res = opened_h
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("opened_client thread panicked")));
+        let shelved_res = shelved_h.join().unwrap_or_else(|_| (0, HashMap::new()));
+        (pending_res, opened_res, shelved_res)
+    });
+
+    let pending = match pending_res {
         Ok(list) => list,
         Err(e) => {
-            return WorkspacePollResult {
+            return PolledWorkspaceData {
                 workspace_id: ws.id.clone(),
                 p4client: ws.p4client.clone(),
-                pending_cls: 0,
-                opened_files: 0,
-                shelved_cls: 0,
+                pending: Vec::new(),
+                opened: Vec::new(),
+                shelved_cls_len: 0,
+                shelved_counts: HashMap::new(),
+                diff_stats: HashMap::new(),
                 error: Some(e.to_string()),
             };
         }
     };
 
-    let opened = match p4.opened_client(&ws.p4client) {
-        Ok(list) => list,
+    let (opened, diff_stats) = match opened_and_stats_res {
+        Ok(pair) => pair,
         Err(e) => {
-            return WorkspacePollResult {
+            return PolledWorkspaceData {
                 workspace_id: ws.id.clone(),
                 p4client: ws.p4client.clone(),
-                pending_cls: pending.len(),
-                opened_files: 0,
-                shelved_cls: 0,
+                pending,
+                opened: Vec::new(),
+                shelved_cls_len: 0,
+                shelved_counts: HashMap::new(),
+                diff_stats: HashMap::new(),
                 error: Some(e.to_string()),
             };
         }
     };
 
-    let shelved_cls = p4.shelved_changes(&ws.p4client).unwrap_or_default();
-    let shelved_nums: Vec<i64> = shelved_cls.iter().map(|c| c.change).collect();
-    let shelved_files = p4.describe_shelved(&shelved_nums).unwrap_or_default();
+    PolledWorkspaceData {
+        workspace_id: ws.id.clone(),
+        p4client: ws.p4client.clone(),
+        pending,
+        opened,
+        shelved_cls_len: shelved_res.0,
+        shelved_counts: shelved_res.1,
+        diff_stats,
+        error: None,
+    }
+}
 
-    let mut shelved_counts: HashMap<i64, i64> = HashMap::new();
-    for sf in &shelved_files {
-        *shelved_counts.entry(sf.cl_number).or_insert(0) += 1;
+/// Poll multiple workspaces concurrently (bounded to 8 concurrent workspaces) without touching SQLite.
+pub fn poll_workspaces_parallel(
+    runner: &dyn P4Runner,
+    workspaces: &[WorkspaceRecord],
+    include_diff_stats: bool,
+) -> Vec<PolledWorkspaceData> {
+    if workspaces.len() <= 1 {
+        return workspaces
+            .iter()
+            .map(|ws| fetch_workspace_p4_state(runner, ws, include_diff_stats))
+            .collect();
+    }
+
+    let worker_count = 8usize.min(workspaces.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<PolledWorkspaceData>>> =
+        Mutex::new((0..workspaces.len()).map(|_| None).collect());
+
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            let next_ref = &next_idx;
+            let res_ref = &results;
+            s.spawn(move || loop {
+                let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                if i >= workspaces.len() {
+                    break;
+                }
+                let data = fetch_workspace_p4_state(runner, &workspaces[i], include_diff_stats);
+                if let Ok(mut guard) = res_ref.lock() {
+                    guard[i] = Some(data);
+                }
+            });
+        }
+    });
+
+    results
+        .into_inner()
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(i, opt)| {
+            opt.unwrap_or_else(|| PolledWorkspaceData {
+                workspace_id: workspaces[i].id.clone(),
+                p4client: workspaces[i].p4client.clone(),
+                pending: Vec::new(),
+                opened: Vec::new(),
+                shelved_cls_len: 0,
+                shelved_counts: HashMap::new(),
+                diff_stats: HashMap::new(),
+                error: Some("workspace poll aborted".to_string()),
+            })
+        })
+        .collect()
+}
+
+pub fn apply_polled_workspace_data(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    data: &PolledWorkspaceData,
+) -> WorkspacePollResult {
+    if let Some(ref err) = data.error {
+        return WorkspacePollResult {
+            workspace_id: ws.id.clone(),
+            p4client: ws.p4client.clone(),
+            pending_cls: data.pending.len(),
+            opened_files: 0,
+            shelved_cls: 0,
+            error: Some(err.clone()),
+        };
     }
 
     let mut opened_counts: HashMap<i64, i64> = HashMap::new();
-    for of in &opened {
+    for of in &data.opened {
         if let Ok(cl_num) = of.change.parse::<i64>() {
             *opened_counts.entry(cl_num).or_insert(0) += 1;
         }
     }
 
-    let _ = store.replace_opened_files_for_client(&ws.p4client, &opened);
+    let _ = store.replace_opened_files_for_client(&ws.p4client, &data.opened);
 
     let now = Utc::now().to_rfc3339();
-    for cl in &pending {
-        let sc = *shelved_counts.get(&cl.change).unwrap_or(&0);
+    for cl in &data.pending {
+        let sc = *data.shelved_counts.get(&cl.change).unwrap_or(&0);
         let oc = *opened_counts.get(&cl.change).unwrap_or(&0);
         let rec = ChangelistRecord {
             cl_number: cl.change,
@@ -148,11 +299,16 @@ pub fn poll_workspace(store: &Store, runner: &dyn P4Runner, ws: &WorkspaceRecord
     WorkspacePollResult {
         workspace_id: ws.id.clone(),
         p4client: ws.p4client.clone(),
-        pending_cls: pending.len(),
-        opened_files: opened.len(),
-        shelved_cls: shelved_cls.len(),
+        pending_cls: data.pending.len(),
+        opened_files: data.opened.len(),
+        shelved_cls: data.shelved_cls_len,
         error: None,
     }
+}
+
+pub fn poll_workspace(store: &Store, runner: &dyn P4Runner, ws: &WorkspaceRecord) -> WorkspacePollResult {
+    let data = fetch_workspace_p4_state(runner, ws, false);
+    apply_polled_workspace_data(store, ws, &data)
 }
 
 fn non_empty_str(val: Option<&Value>) -> Option<String> {

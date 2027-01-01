@@ -8,7 +8,7 @@ use crate::config::{build_ignore_globset, is_windows_path};
 use crate::p4::{P4Client, P4Runner, P4Scope};
 use crate::store::{
     AgentTurnRecord, CachedOpenedFile, DepotRevBlobRecord, FileRevisionRecord, Store,
-    TurnFileBaselineRecord, WorkspaceRecord,
+    TurnFileBaselineRecord, TurnFileChangeRecord, WorkspaceRecord,
 };
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
@@ -870,6 +870,8 @@ pub fn record_turn_end_with_budget(
                 store.delete_turn_baselines_for_paths(turn.id, &unchanged_paths)?;
             }
         }
+        // Materialize frozen turn changes + CL attribution + cached diffs for O(1) past-turn queries
+        let _ = materialize_completed_turn_on_end(store, ws, &turn, now_ms);
     }
 
     let _ = store.maybe_prune_recent_history(
@@ -879,7 +881,7 @@ pub fn record_turn_end_with_budget(
         now_ms,
     );
 
-    Ok(turn)
+    Ok(store.get_turn_by_id(turn.id)?.unwrap_or(turn))
 }
 
 /// Record a pre- or post-edit hook snapshot for a single file (opened or unopened).
@@ -1885,6 +1887,10 @@ pub struct RecentTurnSummary {
     pub is_live: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cl_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialized_at_ms: Option<i64>,
 }
 
 impl RecentTurnSummary {
@@ -1902,6 +1908,8 @@ impl RecentTurnSummary {
             ended_at_ms: r.ended_at_ms,
             is_live,
             file_count,
+            cl_number: (!r.cl_number.is_empty()).then(|| r.cl_number.clone()),
+            materialized_at_ms: r.materialized_at_ms,
         }
     }
 }
@@ -1916,10 +1924,11 @@ pub struct InlineFileDiff {
     pub basis_label: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RecentReportOptions {
     pub include_diffs: bool,
     pub diff_limit: usize,
+    pub cl_filter: Option<String>,
 }
 
 impl Default for RecentReportOptions {
@@ -1927,6 +1936,7 @@ impl Default for RecentReportOptions {
         Self {
             include_diffs: false,
             diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
+            cl_filter: None,
         }
     }
 }
@@ -2231,6 +2241,367 @@ pub fn build_recent_report_at(
     )
 }
 
+fn determine_primary_cl(files: &[RecentFileChange], fallback_active_cl: Option<i64>) -> String {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for f in files {
+        let cl = f.cl.trim();
+        if !cl.is_empty() && cl != "default" {
+            *counts.entry(cl).or_insert(0) += 1;
+        }
+    }
+    if let Some((best_cl, _)) = counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+    {
+        return best_cl.to_string();
+    }
+    if let Some(cl) = fallback_active_cl {
+        return cl.to_string();
+    }
+    if files.iter().any(|f| f.cl == "default") {
+        return "default".to_string();
+    }
+    String::new()
+}
+
+fn persist_materialized_turn(
+    store: &Store,
+    turn_id: i64,
+    files: &[RecentFileChange],
+    ws_active_cl: Option<i64>,
+    now_ms: i64,
+) -> Result<String> {
+    let primary_cl = determine_primary_cl(files, ws_active_cl);
+    let mut added_total: i64 = 0;
+    let mut deleted_total: i64 = 0;
+    let mut records: Vec<TurnFileChangeRecord> = Vec::with_capacity(files.len());
+    for f in files {
+        added_total += f.added as i64;
+        deleted_total += f.deleted as i64;
+        let (diff_lines_json, diff_truncated, diff_note) = match &f.diff {
+            Some(d) => (
+                serde_json::to_string(&d.lines).ok(),
+                d.truncated,
+                d.note.clone(),
+            ),
+            None => (None, false, None),
+        };
+        records.push(TurnFileChangeRecord {
+            turn_id,
+            workspace_id: f.workspace_id.clone(),
+            cl_number: f.cl.clone(),
+            rel_path: f.rel_path.clone(),
+            depot_path: f.depot_path.clone(),
+            local_path: f.local_path.clone(),
+            action: f.action.clone(),
+            file_type: f.file_type.clone(),
+            is_opened: f.is_opened,
+            is_binary: f.is_binary,
+            existed_before: f.existed_before,
+            existed_after: f.existed_after,
+            added: f.added,
+            deleted: f.deleted,
+            modified_at_ms: f.modified_at_ms,
+            baseline_sha: f.baseline_sha.clone(),
+            current_sha: f.current_sha.clone(),
+            baseline_source: f.baseline_source.clone(),
+            diff_lines_json,
+            diff_truncated,
+            diff_note,
+        });
+    }
+    store.save_materialized_turn_changes(
+        turn_id,
+        &primary_cl,
+        added_total,
+        deleted_total,
+        now_ms,
+        &records,
+    )?;
+    Ok(primary_cl)
+}
+
+/// Materialize a completed turn's changed files, CL attribution, and cached unified diffs
+/// at turn end using only local SQLite state (zero Perforce RPCs).
+fn materialize_completed_turn_on_end(
+    store: &Store,
+    ws: &WorkspaceRecord,
+    turn: &AgentTurnRecord,
+    now_ms: i64,
+) -> Result<()> {
+    let cutoff = turn.ended_at_ms.unwrap_or(now_ms);
+    let norm_root = NormalizedRoot::new(ws);
+    let raw_baselines = store.list_turn_baselines(turn.id)?;
+    let baseline_map: HashMap<String, TurnFileBaselineRecord> = raw_baselines
+        .into_iter()
+        .map(|b| (norm_root.key(&b.rel_path), b))
+        .collect();
+
+    let opened_list = store.list_cached_opened_files(Some(&ws.p4client))?;
+    let mut opened_map: HashMap<String, (String, CachedOpenedFile)> =
+        HashMap::with_capacity(opened_list.len());
+    for o in opened_list {
+        if let Some(rel) = norm_root.normalized_rel_for_opened(ws, &o) {
+            opened_map.insert(norm_root.key(&rel), (rel, o));
+        }
+    }
+
+    let prior_revs = store.latest_file_revisions_at_or_before_all(&ws.id, turn.started_at_ms)?;
+    let mut prior_rev_map: HashMap<String, FileRevisionRecord> =
+        HashMap::with_capacity(prior_revs.len());
+    for r in prior_revs {
+        prior_rev_map.insert(norm_root.key(&r.rel_path), r);
+    }
+
+    let turn_revs = store.list_file_revisions_in_range(&ws.id, turn.started_at_ms, cutoff)?;
+    let mut this_term_hook_keys: HashSet<String> = HashSet::new();
+    let mut other_term_hook_keys: HashSet<String> = HashSet::new();
+    let mut hook_pre_map: HashMap<String, &FileRevisionRecord> = HashMap::new();
+    let mut latest_in_turn_map: HashMap<String, &FileRevisionRecord> = HashMap::new();
+    for r in &turn_revs {
+        let k = norm_root.key(&r.rel_path);
+        if r.source.starts_with("hook_") {
+            match r.terminal_id.as_deref() {
+                Some(tid) if tid == turn.terminal_id => {
+                    this_term_hook_keys.insert(k.clone());
+                }
+                Some(_) => {
+                    other_term_hook_keys.insert(k.clone());
+                }
+                None => {}
+            }
+        }
+        if r.source == "hook_pre" {
+            match hook_pre_map.entry(k.clone()) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(r);
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    if o.get().terminal_id.as_deref() != Some(turn.terminal_id.as_str())
+                        && r.terminal_id.as_deref() == Some(turn.terminal_id.as_str())
+                    {
+                        o.insert(r);
+                    }
+                }
+            }
+        }
+        latest_in_turn_map.insert(k, r);
+    }
+
+    let mut cand_paths: BTreeMap<String, (String, Option<String>, Option<String>)> = BTreeMap::new();
+    for (k, b) in &baseline_map {
+        cand_paths.insert(
+            k.clone(),
+            (
+                b.rel_path.clone(),
+                b.depot_path.clone(),
+                Some(b.local_path.clone()),
+            ),
+        );
+    }
+    for r in &turn_revs {
+        let k = norm_root.key(&r.rel_path);
+        cand_paths
+            .entry(k)
+            .and_modify(|e| {
+                if e.1.is_none() && r.depot_path.is_some() {
+                    e.1 = r.depot_path.clone();
+                }
+            })
+            .or_insert_with(|| {
+                (
+                    r.rel_path.clone(),
+                    r.depot_path.clone(),
+                    Some(r.local_path.clone()),
+                )
+            });
+    }
+    for (k, (_, o)) in &opened_map {
+        cand_paths.entry(k.clone()).and_modify(|e| {
+            if e.1.is_none() {
+                e.1 = Some(o.depot_path.clone());
+            }
+            if e.2.is_none() {
+                e.2 = o.local_path.clone();
+            }
+        });
+    }
+
+    let mut inline_budget = InlineDiffBudget {
+        per_file_limit: DEFAULT_INLINE_DIFF_LIMIT,
+        remaining_total_lines: MAX_TOTAL_INLINE_DIFF_LINES,
+        diff_basis: "turn",
+        basis_prefix: format!("Turn #{}", turn.logical_turn),
+    };
+    let offline_runner = crate::p4::MockP4Runner::default();
+    let mut files: Vec<RecentFileChange> = Vec::new();
+
+    for (k, (rel_path, depot_fallback, local_hint)) in cand_paths {
+        if other_term_hook_keys.contains(&k) && !this_term_hook_keys.contains(&k) {
+            if !this_term_hook_keys.is_empty() || !opened_map.contains_key(&k) {
+                continue;
+            }
+        }
+        let opened = opened_map.get(&k).map(|(_, o)| o);
+        // Never trigger network p4 print during turn_end materialization; if an opened file
+        // has no local baseline/prior_rev/hook_pre/depot_rev_blob, skip materializing so it
+        // can still resolve cleanly via p4_have on read.
+        if !baseline_map.contains_key(&k)
+            && !prior_rev_map.contains_key(&k)
+            && !hook_pre_map.contains_key(&k)
+        {
+            if let Some(o) = opened {
+                if let Some(rev) = o.have_rev {
+                    if rev > 0
+                        && !is_no_have_action(&o.action)
+                        && store.get_depot_rev_blob(&o.depot_path, rev)?.is_none()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let baseline = resolve_baseline_for_turn_cached(
+            store,
+            &offline_runner,
+            ws,
+            &rel_path,
+            &k,
+            opened,
+            &baseline_map,
+            &prior_rev_map,
+            &hook_pre_map,
+            now_ms,
+        )?;
+        let after_rev = latest_in_turn_map
+            .get(&k)
+            .copied()
+            .or_else(|| prior_rev_map.get(&k));
+        let after = after_state_from_revision_lazy(after_rev, Some(&baseline));
+        let disk_path = resolve_local_disk_path(
+            ws,
+            &rel_path,
+            opened
+                .and_then(|o| o.local_path.as_deref())
+                .or(local_hint.as_deref()),
+        );
+        if let Some(change) = build_file_change(
+            store,
+            ws,
+            &rel_path,
+            &disk_path.to_string_lossy(),
+            depot_fallback.as_deref(),
+            opened,
+            &baseline,
+            &after,
+            Some(turn.started_at_ms),
+            Some(&mut inline_budget),
+        )? {
+            files.push(change);
+        }
+    }
+
+    let ws_active_cl = store
+        .list_sessions()?
+        .into_iter()
+        .find(|s| s.workspace_id == ws.id)
+        .and_then(|s| s.active_cl);
+    persist_materialized_turn(store, turn.id, &files, ws_active_cl, now_ms)?;
+    Ok(())
+}
+
+fn load_materialized_turn_files(
+    store: &Store,
+    turn: &AgentTurnRecord,
+    ws_id_filter: Option<&str>,
+    cl_filter: Option<&str>,
+    ws_by_id: &HashMap<String, WorkspaceRecord>,
+    options: &RecentReportOptions,
+) -> Result<Vec<RecentFileChange>> {
+    let rows = store.list_turn_file_changes(turn.id, ws_id_filter, cl_filter)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for rec in rows {
+        let ws_meta = ws_by_id.get(&rec.workspace_id);
+        let ws_name = ws_meta
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| rec.workspace_id.clone());
+        let p4client = ws_meta.map(|w| w.p4client.clone()).unwrap_or_default();
+        let diff = if options.include_diffs {
+            let basis_label = format!("Turn #{} ({})", turn.logical_turn, rec.baseline_source);
+            if rec.is_binary {
+                Some(InlineFileDiff {
+                    lines: Vec::new(),
+                    truncated: false,
+                    note: rec.diff_note.clone().or_else(|| {
+                        Some(format!(
+                            "Binary or >1 MiB file ({}) · {basis_label}",
+                            if rec.file_type.is_empty() {
+                                "binary"
+                            } else {
+                                &rec.file_type
+                            }
+                        ))
+                    }),
+                    diff_basis: "turn".to_string(),
+                    basis_label,
+                })
+            } else if let Some(ref json_lines) = rec.diff_lines_json {
+                serde_json::from_str::<Vec<String>>(json_lines)
+                    .ok()
+                    .map(|mut lines| {
+                        let mut truncated = rec.diff_truncated;
+                        let mut note = rec.diff_note.clone();
+                        if options.diff_limit > 0 && lines.len() > options.diff_limit {
+                            let orig = lines.len();
+                            lines.truncate(options.diff_limit);
+                            truncated = true;
+                            note = Some(format!(
+                                "Showing first {} of {orig} diff lines",
+                                options.diff_limit
+                            ));
+                        }
+                        InlineFileDiff {
+                            lines,
+                            truncated,
+                            note,
+                            diff_basis: "turn".to_string(),
+                            basis_label,
+                        }
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        out.push(RecentFileChange {
+            workspace_id: rec.workspace_id,
+            workspace_name: ws_name,
+            p4client,
+            depot_path: rec.depot_path,
+            rel_path: rec.rel_path,
+            local_path: rec.local_path,
+            action: rec.action,
+            cl: rec.cl_number,
+            file_type: rec.file_type,
+            is_opened: rec.is_opened,
+            is_binary: rec.is_binary,
+            existed_before: rec.existed_before,
+            existed_after: rec.existed_after,
+            added: rec.added,
+            deleted: rec.deleted,
+            modified_at_ms: rec.modified_at_ms,
+            baseline_sha: rec.baseline_sha,
+            current_sha: rec.current_sha,
+            baseline_source: rec.baseline_source,
+            diff,
+        });
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_recent_report_at_with_options(
     store: &Store,
@@ -2264,12 +2635,18 @@ pub fn build_recent_report_at_with_options(
     }
 
     let ws_id_filter = ws_filter.map(|w| w.id.as_str());
-    let mut raw_turns = store.list_turns(terminal_filter, ws_id_filter, AVAILABLE_TURNS_LIMIT)?;
+    let cl_filter = options
+        .cl_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut raw_turns =
+        store.list_turns_filtered(terminal_filter, ws_id_filter, cl_filter, AVAILABLE_TURNS_LIMIT)?;
 
     let is_turn_window =
         explicit_turn_id.is_some() || norm_window == "last-turn" || norm_window == "live";
 
-    let selected_turn: Option<AgentTurnRecord> = if let Some(tid) = explicit_turn_id {
+    let mut selected_turn: Option<AgentTurnRecord> = if let Some(tid) = explicit_turn_id {
         let found = store
             .get_turn_by_id(tid)?
             .ok_or_else(|| anyhow!("turn #{tid} not found"))?;
@@ -2304,7 +2681,7 @@ pub fn build_recent_report_at_with_options(
     let real_now = now_ms();
 
     if is_turn_window {
-        if let Some(ref turn) = selected_turn {
+        if let Some(ref mut turn) = selected_turn {
             let is_latest_turn = raw_turns
                 .first()
                 .map(|t| t.id == turn.id)
@@ -2332,228 +2709,284 @@ pub fn build_recent_report_at_with_options(
                 store.list_workspaces()?
             };
 
-            let raw_baselines = store.list_turn_baselines(turn.id)?;
-            let mut inline_budget = if options.include_diffs {
-                Some(InlineDiffBudget {
-                    per_file_limit: options.diff_limit,
-                    remaining_total_lines: MAX_TOTAL_INLINE_DIFF_LINES,
-                    diff_basis: "turn",
-                    basis_prefix: format!("Turn #{}", turn.logical_turn),
-                })
-            } else {
-                None
-            };
-
-            for ws in &target_workspaces {
-                let norm_root = NormalizedRoot::new(ws);
-                let baseline_map: HashMap<String, TurnFileBaselineRecord> = raw_baselines
-                    .iter()
-                    .map(|b| (norm_root.key(&b.rel_path), b.clone()))
+            // O(1) materialized fast-path for frozen historical turns!
+            if !use_live_disk && turn.materialized_at_ms.is_some() {
+                let ws_by_id: HashMap<String, WorkspaceRecord> = target_workspaces
+                    .into_iter()
+                    .map(|w| (w.id.clone(), w))
                     .collect();
+                files = load_materialized_turn_files(
+                    store,
+                    turn,
+                    ws_id_filter,
+                    cl_filter,
+                    &ws_by_id,
+                    &options,
+                )?;
+            } else {
+                let raw_baselines = store.list_turn_baselines(turn.id)?;
+                // When lazily materializing an unmaterialized historical turn, compute inline
+                // diffs once so all subsequent reads and file-diff lookups hit SQLite cache.
+                let can_materialize_hist = !use_live_disk
+                    && turn.materialized_at_ms.is_none()
+                    && cl_filter.is_none()
+                    && (ws_filter.is_none()
+                        || turn.workspace_id.as_deref() == ws_id_filter);
+                let want_inline = options.include_diffs || can_materialize_hist;
+                let mut inline_budget = if want_inline {
+                    Some(InlineDiffBudget {
+                        per_file_limit: if options.include_diffs {
+                            options.diff_limit
+                        } else {
+                            DEFAULT_INLINE_DIFF_LIMIT
+                        },
+                        remaining_total_lines: MAX_TOTAL_INLINE_DIFF_LINES,
+                        diff_basis: "turn",
+                        basis_prefix: format!("Turn #{}", turn.logical_turn),
+                    })
+                } else {
+                    None
+                };
 
-                let opened_list = store.list_cached_opened_files(Some(&ws.p4client))?;
-                let mut opened_map: HashMap<String, (String, CachedOpenedFile)> =
-                    HashMap::with_capacity(opened_list.len());
-                for o in opened_list {
-                    if let Some(rel) = norm_root.normalized_rel_for_opened(ws, &o) {
-                        opened_map.insert(norm_root.key(&rel), (rel, o));
-                    }
-                }
+                for ws in &target_workspaces {
+                    let norm_root = NormalizedRoot::new(ws);
+                    let baseline_map: HashMap<String, TurnFileBaselineRecord> = raw_baselines
+                        .iter()
+                        .map(|b| (norm_root.key(&b.rel_path), b.clone()))
+                        .collect();
 
-                // Batch-load all prior revisions at or before turn.started_at_ms (1 query)
-                let prior_revs =
-                    store.latest_file_revisions_at_or_before_all(&ws.id, turn.started_at_ms)?;
-                let mut prior_rev_map: HashMap<String, FileRevisionRecord> =
-                    HashMap::with_capacity(prior_revs.len());
-                for r in prior_revs {
-                    let k = norm_root.key(&r.rel_path);
-                    prior_rev_map.insert(k, r);
-                }
-
-                // Bounded range query for revisions during [turn.started_at_ms, turn_end_cutoff]
-                let turn_revs =
-                    store.list_file_revisions_in_range(&ws.id, turn.started_at_ms, turn_end_cutoff)?;
-
-                // Track hook-attributed edits, earliest hook_pre, and latest revision in turn
-                let mut this_term_hook_keys: HashSet<String> = HashSet::new();
-                let mut other_term_hook_keys: HashSet<String> = HashSet::new();
-                let mut hook_pre_map: HashMap<String, &FileRevisionRecord> = HashMap::new();
-                let mut latest_in_turn_map: HashMap<String, &FileRevisionRecord> = HashMap::new();
-                for r in &turn_revs {
-                    let k = norm_root.key(&r.rel_path);
-                    if r.source.starts_with("hook_") {
-                        match r.terminal_id.as_deref() {
-                            Some(tid) if tid == turn.terminal_id => {
-                                this_term_hook_keys.insert(k.clone());
-                            }
-                            Some(_) => {
-                                other_term_hook_keys.insert(k.clone());
-                            }
-                            None => {}
+                    let opened_list = store.list_cached_opened_files(Some(&ws.p4client))?;
+                    let mut opened_map: HashMap<String, (String, CachedOpenedFile)> =
+                        HashMap::with_capacity(opened_list.len());
+                    for o in opened_list {
+                        if let Some(rel) = norm_root.normalized_rel_for_opened(ws, &o) {
+                            opened_map.insert(norm_root.key(&rel), (rel, o));
                         }
                     }
-                    if r.source == "hook_pre" {
-                        match hook_pre_map.entry(k.clone()) {
-                            std::collections::hash_map::Entry::Vacant(v) => {
-                                v.insert(r);
+
+                    // Batch-load all prior revisions at or before turn.started_at_ms (1 query)
+                    let prior_revs =
+                        store.latest_file_revisions_at_or_before_all(&ws.id, turn.started_at_ms)?;
+                    let mut prior_rev_map: HashMap<String, FileRevisionRecord> =
+                        HashMap::with_capacity(prior_revs.len());
+                    for r in prior_revs {
+                        let k = norm_root.key(&r.rel_path);
+                        prior_rev_map.insert(k, r);
+                    }
+
+                    // Bounded range query for revisions during [turn.started_at_ms, turn_end_cutoff]
+                    let turn_revs = store.list_file_revisions_in_range(
+                        &ws.id,
+                        turn.started_at_ms,
+                        turn_end_cutoff,
+                    )?;
+
+                    // Track hook-attributed edits, earliest hook_pre, and latest revision in turn
+                    let mut this_term_hook_keys: HashSet<String> = HashSet::new();
+                    let mut other_term_hook_keys: HashSet<String> = HashSet::new();
+                    let mut hook_pre_map: HashMap<String, &FileRevisionRecord> = HashMap::new();
+                    let mut latest_in_turn_map: HashMap<String, &FileRevisionRecord> = HashMap::new();
+                    for r in &turn_revs {
+                        let k = norm_root.key(&r.rel_path);
+                        if r.source.starts_with("hook_") {
+                            match r.terminal_id.as_deref() {
+                                Some(tid) if tid == turn.terminal_id => {
+                                    this_term_hook_keys.insert(k.clone());
+                                }
+                                Some(_) => {
+                                    other_term_hook_keys.insert(k.clone());
+                                }
+                                None => {}
                             }
-                            std::collections::hash_map::Entry::Occupied(mut o) => {
-                                if o.get().terminal_id.as_deref() != Some(turn.terminal_id.as_str())
-                                    && r.terminal_id.as_deref() == Some(turn.terminal_id.as_str())
-                                {
-                                    o.insert(r);
+                        }
+                        if r.source == "hook_pre" {
+                            match hook_pre_map.entry(k.clone()) {
+                                std::collections::hash_map::Entry::Vacant(v) => {
+                                    v.insert(r);
+                                }
+                                std::collections::hash_map::Entry::Occupied(mut o) => {
+                                    if o.get().terminal_id.as_deref()
+                                        != Some(turn.terminal_id.as_str())
+                                        && r.terminal_id.as_deref()
+                                            == Some(turn.terminal_id.as_str())
+                                    {
+                                        o.insert(r);
+                                    }
                                 }
                             }
                         }
+                        latest_in_turn_map.insert(k, r);
                     }
-                    latest_in_turn_map.insert(k, r);
-                }
 
-                // Candidate union: baselines + turn_revs (+ opened only for live/latest turns)
-                let mut cand_paths: BTreeMap<String, (String, Option<String>, Option<String>)> =
-                    BTreeMap::new();
+                    // Candidate union: baselines + turn_revs (+ opened only for live/latest turns)
+                    let mut cand_paths: BTreeMap<String, (String, Option<String>, Option<String>)> =
+                        BTreeMap::new();
 
-                for (k, b) in &baseline_map {
-                    cand_paths.insert(
-                        k.clone(),
-                        (
-                            b.rel_path.clone(),
-                            b.depot_path.clone(),
-                            Some(b.local_path.clone()),
-                        ),
-                    );
-                }
-                for r in &turn_revs {
-                    let k = norm_root.key(&r.rel_path);
-                    cand_paths
-                        .entry(k)
-                        .and_modify(|e| {
-                            if e.1.is_none() && r.depot_path.is_some() {
-                                e.1 = r.depot_path.clone();
-                            }
-                        })
-                        .or_insert_with(|| {
+                    for (k, b) in &baseline_map {
+                        cand_paths.insert(
+                            k.clone(),
                             (
-                                r.rel_path.clone(),
-                                r.depot_path.clone(),
-                                Some(r.local_path.clone()),
-                            )
-                        });
-                }
-                for (k, (rel, o)) in &opened_map {
-                    if use_live_disk {
+                                b.rel_path.clone(),
+                                b.depot_path.clone(),
+                                Some(b.local_path.clone()),
+                            ),
+                        );
+                    }
+                    for r in &turn_revs {
+                        let k = norm_root.key(&r.rel_path);
                         cand_paths
-                            .entry(k.clone())
+                            .entry(k)
                             .and_modify(|e| {
+                                if e.1.is_none() && r.depot_path.is_some() {
+                                    e.1 = r.depot_path.clone();
+                                }
+                            })
+                            .or_insert_with(|| {
+                                (
+                                    r.rel_path.clone(),
+                                    r.depot_path.clone(),
+                                    Some(r.local_path.clone()),
+                                )
+                            });
+                    }
+                    for (k, (rel, o)) in &opened_map {
+                        if use_live_disk {
+                            cand_paths
+                                .entry(k.clone())
+                                .and_modify(|e| {
+                                    if e.1.is_none() {
+                                        e.1 = Some(o.depot_path.clone());
+                                    }
+                                    if e.2.is_none() {
+                                        e.2 = o.local_path.clone();
+                                    }
+                                })
+                                .or_insert_with(|| {
+                                    (rel.clone(), Some(o.depot_path.clone()), o.local_path.clone())
+                                });
+                        } else {
+                            cand_paths.entry(k.clone()).and_modify(|e| {
                                 if e.1.is_none() {
                                     e.1 = Some(o.depot_path.clone());
                                 }
                                 if e.2.is_none() {
                                     e.2 = o.local_path.clone();
                                 }
-                            })
-                            .or_insert_with(|| {
-                                (rel.clone(), Some(o.depot_path.clone()), o.local_path.clone())
                             });
-                    } else {
-                        cand_paths.entry(k.clone()).and_modify(|e| {
-                            if e.1.is_none() {
-                                e.1 = Some(o.depot_path.clone());
-                            }
-                            if e.2.is_none() {
-                                e.2 = o.local_path.clone();
-                            }
-                        });
+                        }
                     }
-                }
 
-                // Parallel-prefetch any uncached p4_have baselines for files that will fall through to Step 4
-                let p4_fallback_items: Vec<(&str, &CachedOpenedFile)> = cand_paths
-                    .iter()
-                    .filter_map(|(k, (rel_path, _, _))| {
-                        if other_term_hook_keys.contains(k) && !this_term_hook_keys.contains(k) {
-                            if !this_term_hook_keys.is_empty() || !opened_map.contains_key(k) {
+                    // Parallel-prefetch any uncached p4_have baselines for files that will fall through to Step 4
+                    let p4_fallback_items: Vec<(&str, &CachedOpenedFile)> = cand_paths
+                        .iter()
+                        .filter_map(|(k, (rel_path, _, _))| {
+                            if other_term_hook_keys.contains(k) && !this_term_hook_keys.contains(k) {
+                                if !this_term_hook_keys.is_empty() || !opened_map.contains_key(k) {
+                                    return None;
+                                }
+                            }
+                            if baseline_map.contains_key(k)
+                                || prior_rev_map.contains_key(k)
+                                || hook_pre_map.contains_key(k)
+                            {
                                 return None;
                             }
+                            opened_map.get(k).map(|(_, o)| (rel_path.as_str(), o))
+                        })
+                        .collect();
+                    if p4_fallback_items.len() >= 2 {
+                        let _ = prefetch_p4_have_baselines(store, runner, ws, &p4_fallback_items, now);
+                    }
+
+                    for (k, (rel_path, depot_fallback, local_hint)) in cand_paths {
+                        // Exclude paths claimed exclusively by a different terminal's hooks
+                        if other_term_hook_keys.contains(&k) && !this_term_hook_keys.contains(&k) {
+                            if !this_term_hook_keys.is_empty() || !opened_map.contains_key(&k) {
+                                continue;
+                            }
                         }
-                        if baseline_map.contains_key(k)
-                            || prior_rev_map.contains_key(k)
-                            || hook_pre_map.contains_key(k)
-                        {
-                            return None;
+
+                        let opened = opened_map.get(&k).map(|(_, o)| o);
+                        let baseline = resolve_baseline_for_turn_cached(
+                            store,
+                            runner,
+                            ws,
+                            &rel_path,
+                            &k,
+                            opened,
+                            &baseline_map,
+                            &prior_rev_map,
+                            &hook_pre_map,
+                            now,
+                        )?;
+
+                        let disk_path = resolve_local_disk_path(
+                            ws,
+                            &rel_path,
+                            opened
+                                .and_then(|o| o.local_path.as_deref())
+                                .or(local_hint.as_deref()),
+                        );
+                        let ftype = opened.map(|o| o.file_type.as_str());
+                        let after = if use_live_disk {
+                            let known_rev = latest_in_turn_map
+                                .get(&k)
+                                .copied()
+                                .or_else(|| prior_rev_map.get(&k));
+                            read_live_after_state_with_hint(
+                                &disk_path,
+                                ftype,
+                                known_rev,
+                                Some(real_now),
+                            )?
+                        } else {
+                            let after_rev = latest_in_turn_map
+                                .get(&k)
+                                .copied()
+                                .or_else(|| prior_rev_map.get(&k));
+                            after_state_from_revision_lazy(after_rev, Some(&baseline))
+                        };
+
+                        if let Some(change) = build_file_change(
+                            store,
+                            ws,
+                            &rel_path,
+                            &disk_path.to_string_lossy(),
+                            depot_fallback.as_deref(),
+                            opened,
+                            &baseline,
+                            &after,
+                            Some(turn.started_at_ms),
+                            inline_budget.as_mut(),
+                        )? {
+                            files.push(change);
                         }
-                        opened_map
-                            .get(k)
-                            .map(|(_, o)| (rel_path.as_str(), o))
-                    })
-                    .collect();
-                if p4_fallback_items.len() >= 2 {
-                    let _ = prefetch_p4_have_baselines(store, runner, ws, &p4_fallback_items, now);
+                    }
                 }
 
-                for (k, (rel_path, depot_fallback, local_hint)) in cand_paths {
-                    // Exclude paths claimed exclusively by a different terminal's hooks
-                    if other_term_hook_keys.contains(&k) && !this_term_hook_keys.contains(&k) {
-                        if !this_term_hook_keys.is_empty() || !opened_map.contains_key(&k) {
-                            continue;
+                // Lazily materialize this frozen historical turn so every subsequent query is O(1)!
+                if can_materialize_hist {
+                    if let Ok(primary_cl) = persist_materialized_turn(store, turn.id, &files, None, now) {
+                        if !primary_cl.is_empty() {
+                            turn.cl_number = primary_cl;
+                        }
+                        turn.file_count = Some(files.len() as i64);
+                        turn.materialized_at_ms = Some(now);
+                        if let Some(rt) = raw_turns.iter_mut().find(|r| r.id == turn.id) {
+                            rt.cl_number = turn.cl_number.clone();
+                            rt.file_count = turn.file_count;
+                            rt.materialized_at_ms = turn.materialized_at_ms;
                         }
                     }
-
-                    let opened = opened_map.get(&k).map(|(_, o)| o);
-                    let baseline = resolve_baseline_for_turn_cached(
-                        store,
-                        runner,
-                        ws,
-                        &rel_path,
-                        &k,
-                        opened,
-                        &baseline_map,
-                        &prior_rev_map,
-                        &hook_pre_map,
-                        now,
-                    )?;
-
-                    let disk_path = resolve_local_disk_path(
-                        ws,
-                        &rel_path,
-                        opened
-                            .and_then(|o| o.local_path.as_deref())
-                            .or(local_hint.as_deref()),
-                    );
-                    let ftype = opened.map(|o| o.file_type.as_str());
-                    let after = if use_live_disk {
-                        let known_rev = latest_in_turn_map
-                            .get(&k)
-                            .copied()
-                            .or_else(|| prior_rev_map.get(&k));
-                        read_live_after_state_with_hint(
-                            &disk_path,
-                            ftype,
-                            known_rev,
-                            Some(real_now),
-                        )?
-                    } else {
-                        let after_rev = latest_in_turn_map
-                            .get(&k)
-                            .copied()
-                            .or_else(|| prior_rev_map.get(&k));
-                        after_state_from_revision_lazy(after_rev, Some(&baseline))
-                    };
-
-                    if let Some(change) = build_file_change(
-                        store,
-                        ws,
-                        &rel_path,
-                        &disk_path.to_string_lossy(),
-                        depot_fallback.as_deref(),
-                        opened,
-                        &baseline,
-                        &after,
-                        Some(turn.started_at_ms),
-                        inline_budget.as_mut(),
-                    )? {
-                        files.push(change);
+                    if !options.include_diffs {
+                        for f in &mut files {
+                            f.diff = None;
+                        }
                     }
+                }
+
+                if let Some(want_cl) = cl_filter {
+                    files.retain(|f| f.cl == want_cl);
                 }
             }
         } else {
@@ -2569,9 +3002,12 @@ pub fn build_recent_report_at_with_options(
                 since_ms,
                 now,
                 real_now,
-                options,
+                &options,
                 &mut files,
             )?;
+            if let Some(want_cl) = cl_filter {
+                files.retain(|f| f.cl == want_cl);
+            }
         }
     } else {
         let since_ms = rolling_window_since_ms(&effective_window, now, retention_hours)
@@ -2585,9 +3021,12 @@ pub fn build_recent_report_at_with_options(
             since_ms,
             now,
             real_now,
-            options,
+            &options,
             &mut files,
         )?;
+        if let Some(want_cl) = cl_filter {
+            files.retain(|f| f.cl == want_cl);
+        }
     }
 
     files.sort_by(|a, b| {
@@ -2602,7 +3041,7 @@ pub fn build_recent_report_at_with_options(
         .as_ref()
         .map(|t| RecentTurnSummary::from_record(t, Some(file_count)));
     let estimated_counts =
-        estimate_turn_file_counts_batch(store, &raw_turns, selected_id, ws_filter, now)?;
+        estimate_turn_file_counts_batch(store, &raw_turns, selected_id, ws_filter, cl_filter, now)?;
     let mut available_turns: Vec<RecentTurnSummary> = Vec::with_capacity(raw_turns.len());
     for t in &raw_turns {
         let fc = if Some(t.id) == selected_id {
@@ -2629,20 +3068,44 @@ pub fn build_recent_report_at_with_options(
     })
 }
 
-/// Batched O(R log R) file-count estimator across all `available_turns` using at most
-/// 1 baselines query + 2 revision queries per referenced workspace instead of O(T² × F) queries.
+/// Batched O(R log R) file-count estimator across all `available_turns`.
+/// Materialized turns read `agent_turns.file_count` directly in O(1) with ZERO SQL queries;
+/// only unmaterialized turns fall back to the 3-query batched revision sweep.
 fn estimate_turn_file_counts_batch(
     store: &Store,
     turns: &[AgentTurnRecord],
     selected_id: Option<i64>,
     ws_filter: Option<&WorkspaceRecord>,
+    cl_filter: Option<&str>,
     now: i64,
 ) -> Result<HashMap<i64, usize>> {
     let mut counts: HashMap<i64, usize> = HashMap::with_capacity(turns.len());
-    let pending_turns: Vec<&AgentTurnRecord> = turns
-        .iter()
-        .filter(|t| Some(t.id) != selected_id)
-        .collect();
+    let mut pending_turns: Vec<&AgentTurnRecord> = Vec::new();
+    let ws_id_filter = ws_filter.map(|w| w.id.as_str());
+
+    for t in turns {
+        if Some(t.id) == selected_id {
+            continue;
+        }
+        // Fast path: materialized turns already carry exact file_count in agent_turns!
+        if t.materialized_at_ms.is_some()
+            && cl_filter.is_none()
+            && (ws_id_filter.is_none() || t.workspace_id.as_deref() == ws_id_filter)
+        {
+            if let Some(fc) = t.file_count {
+                counts.insert(t.id, fc.max(0) as usize);
+                continue;
+            }
+        }
+        if t.materialized_at_ms.is_some() {
+            // Even with ws/cl filter, indexed turn_file_changes count is instant
+            let filtered = store.list_turn_file_changes(t.id, ws_id_filter, cl_filter)?;
+            counts.insert(t.id, filtered.len());
+            continue;
+        }
+        pending_turns.push(t);
+    }
+
     if pending_turns.is_empty() {
         return Ok(counts);
     }
@@ -2895,7 +3358,7 @@ fn collect_rolling_window_changes(
     since_ms: i64,
     now: i64,
     real_now: i64,
-    options: RecentReportOptions,
+    options: &RecentReportOptions,
     out: &mut Vec<RecentFileChange>,
 ) -> Result<()> {
     let target_workspaces: Vec<WorkspaceRecord> = match ws_filter {
@@ -3196,16 +3659,6 @@ pub fn compute_recent_file_diff(
         let turn = store
             .get_turn_by_id(turn_id)?
             .ok_or_else(|| anyhow!("turn #{turn_id} not found"))?;
-        let base = resolve_baseline_for_turn_single(
-            store,
-            runner,
-            ws,
-            &turn,
-            &rel_path,
-            opened_meta.as_ref(),
-            now,
-            false,
-        )?;
 
         let latest_for_term = store
             .list_turns(Some(&turn.terminal_id), turn.workspace_id.as_deref(), 1)?
@@ -3216,6 +3669,100 @@ pub fn compute_recent_file_diff(
             .map(|t| t.id == turn.id)
             .unwrap_or(true);
         let turn_is_live = turn.status == "working" || turn.status == "blocked";
+
+        // O(1) materialized fast-path for frozen historical turns!
+        if !turn_is_live && !is_latest && turn.materialized_at_ms.is_some() {
+            let is_win = is_windows_path(&ws.root_path);
+            if let Some(rec) = store.get_turn_file_change(turn.id, &ws.id, &rel_path, is_win)? {
+                let label = format!("Turn #{} ({})", turn.logical_turn, rec.baseline_source);
+                if rec.is_binary {
+                    let ft = if rec.file_type.is_empty() {
+                        "binary".to_string()
+                    } else {
+                        rec.file_type
+                    };
+                    return Ok(FileDiffResult {
+                        workspace_id: ws.id.clone(),
+                        workspace_name: ws.name.clone(),
+                        p4client: ws.p4client.clone(),
+                        depot_path: rec.depot_path.unwrap_or(depot_path),
+                        rel_path: rec.rel_path,
+                        change: rec.cl_number,
+                        action: rec.action,
+                        file_type: ft.clone(),
+                        have_rev: opened_meta.as_ref().and_then(|o| o.have_rev),
+                        head_rev: opened_meta.as_ref().and_then(|o| o.head_rev),
+                        exclusive: opened_meta.as_ref().is_some_and(|o| o.exclusive),
+                        our_lock: opened_meta.as_ref().is_some_and(|o| o.our_lock),
+                        other_lock: opened_meta.as_ref().is_some_and(|o| o.other_lock),
+                        is_binary: true,
+                        added: 0,
+                        deleted: 0,
+                        truncated: false,
+                        note: rec
+                            .diff_note
+                            .or_else(|| Some(format!("Binary or >1 MiB file ({ft}) · {label}"))),
+                        lines: Vec::new(),
+                        diff_basis: Some("turn".to_string()),
+                        basis_label: Some(label),
+                    });
+                }
+                if let Some(ref json_lines) = rec.diff_lines_json {
+                    if let Ok(mut cached_lines) = serde_json::from_str::<Vec<String>>(json_lines) {
+                        let covers_limit =
+                            !rec.diff_truncated || (limit > 0 && cached_lines.len() >= limit);
+                        if covers_limit {
+                            let mut truncated = rec.diff_truncated;
+                            let mut note = rec.diff_note;
+                            if limit > 0 && cached_lines.len() > limit {
+                                let orig = cached_lines.len();
+                                cached_lines.truncate(limit);
+                                truncated = true;
+                                note = Some(format!("Showing first {limit} of {orig} diff lines"));
+                            }
+                            return Ok(FileDiffResult {
+                                workspace_id: ws.id.clone(),
+                                workspace_name: ws.name.clone(),
+                                p4client: ws.p4client.clone(),
+                                depot_path: rec.depot_path.unwrap_or(depot_path),
+                                rel_path: rec.rel_path,
+                                change: rec.cl_number,
+                                action: rec.action,
+                                file_type: if rec.file_type.is_empty() {
+                                    "text".to_string()
+                                } else {
+                                    rec.file_type
+                                },
+                                have_rev: opened_meta.as_ref().and_then(|o| o.have_rev),
+                                head_rev: opened_meta.as_ref().and_then(|o| o.head_rev),
+                                exclusive: opened_meta.as_ref().is_some_and(|o| o.exclusive),
+                                our_lock: opened_meta.as_ref().is_some_and(|o| o.our_lock),
+                                other_lock: opened_meta.as_ref().is_some_and(|o| o.other_lock),
+                                is_binary: false,
+                                added: rec.added,
+                                deleted: rec.deleted,
+                                truncated,
+                                note,
+                                lines: cached_lines,
+                                diff_basis: Some("turn".to_string()),
+                                basis_label: Some(label),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let base = resolve_baseline_for_turn_single(
+            store,
+            runner,
+            ws,
+            &turn,
+            &rel_path,
+            opened_meta.as_ref(),
+            now,
+            false,
+        )?;
 
         let aft = if turn_is_live || is_latest {
             read_live_after_state(&disk_path, ftype)?
@@ -4526,6 +5073,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
+                cl_filter: None,
             },
         )
         .unwrap();
@@ -4582,6 +5130,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
+                cl_filter: None,
             },
         )
         .unwrap();
@@ -4592,5 +5141,124 @@ mod tests {
                 .unwrap();
             assert!(cached.is_some(), "parallel prefetch must cache Cold_{i}.cpp#1");
         }
+    }
+
+    #[test]
+    fn test_v4_materialized_turn_cl_organization_and_fast_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = make_ws(&dir.path().to_string_lossy());
+        store.upsert_workspace(&ws).unwrap();
+
+        let f_cl101 = dir.path().join("Source/Combat.cpp");
+        let f_cl202 = dir.path().join("Source/Audio.cpp");
+        fs::create_dir_all(f_cl101.parent().unwrap()).unwrap();
+        fs::write(&f_cl101, "int dmg = 10;\n").unwrap();
+        fs::write(&f_cl202, "float vol = 0.5f;\n").unwrap();
+
+        let mut o1 = make_opened(&ws, "Source/Combat.cpp", "edit", "text", Some(1));
+        o1.change = "101".into();
+        let mut o2 = make_opened(&ws, "Source/Audio.cpp", "edit", "text", Some(1));
+        o2.change = "202".into();
+        store
+            .replace_opened_files_for_client(&ws.p4client, &[o1, o2])
+            .unwrap();
+
+        let t0 = 1_700_000_000_000i64;
+        let (turn1, _) = record_turn_start(
+            &store,
+            &ws,
+            &default_ignore_patterns(),
+            "t1",
+            "claude",
+            1,
+            t0,
+        )
+        .unwrap();
+        fs::write(&f_cl101, "int dmg = 25;\nint crit = 2;\n").unwrap();
+        let done1 = record_turn_end(
+            &store,
+            &ws,
+            &default_ignore_patterns(),
+            "t1",
+            "claude",
+            1,
+            "done",
+            t0 + 2_000,
+        )
+        .unwrap();
+
+        // Turn 1 must be eagerly materialized with CL #101 and file_count = 1
+        assert_eq!(done1.cl_number, "101");
+        assert_eq!(done1.file_count, Some(1));
+        assert!(done1.materialized_at_ms.is_some());
+
+        // Turn 2 edits CL #202 so Turn 1 becomes a frozen historical turn
+        let (_turn2, _) = record_turn_start(
+            &store,
+            &ws,
+            &default_ignore_patterns(),
+            "t1",
+            "claude",
+            2,
+            t0 + 5_000,
+        )
+        .unwrap();
+        fs::write(&f_cl202, "float vol = 0.9f;\n").unwrap();
+        let done2 = record_turn_end(
+            &store,
+            &ws,
+            &default_ignore_patterns(),
+            "t1",
+            "claude",
+            2,
+            "done",
+            t0 + 7_000,
+        )
+        .unwrap();
+        assert_eq!(done2.cl_number, "202");
+        assert_eq!(done2.file_count, Some(1));
+
+        // CL-scoped query returns only Turn 1 (CL #101) with materialized inline diffs
+        let cl101_rep = build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t1"),
+            "last-turn",
+            Some(turn1.id),
+            168,
+            t0 + 10_000,
+            RecentReportOptions {
+                include_diffs: true,
+                diff_limit: 1500,
+                cl_filter: Some("101".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(cl101_rep.available_turns.len(), 1);
+        assert_eq!(cl101_rep.available_turns[0].id, turn1.id);
+        assert_eq!(cl101_rep.available_turns[0].cl_number.as_deref(), Some("101"));
+        assert!(cl101_rep.available_turns[0].materialized_at_ms.is_some());
+        assert_eq!(cl101_rep.files.len(), 1);
+        assert_eq!(cl101_rep.files[0].rel_path, "Source/Combat.cpp");
+        assert_eq!(cl101_rep.files[0].cl, "101");
+        let inline = cl101_rep.files[0].diff.as_ref().expect("cached inline diff");
+        assert!(inline.lines.iter().any(|l| l == "+int dmg = 25;"));
+
+        // Single-file diff on frozen historical Turn 1 hits materialized cache directly
+        let fd = compute_recent_file_diff(
+            &store,
+            &MockP4Runner::default(),
+            &ws,
+            None,
+            Some("Source/Combat.cpp"),
+            Some(turn1.id),
+            None,
+            1500,
+        )
+        .unwrap();
+        assert_eq!(fd.change, "101");
+        assert_eq!(fd.lines, inline.lines);
     }
 }

@@ -702,6 +702,10 @@ export function formatTurnPickerItem(t, opts = {}) {
   }
 
   const subParts = [];
+  const clNum = nonEmptyString(t.cl_number);
+  if (clNum) {
+    subParts.push(clNum === "default" ? "default CL" : `CL #${clNum}`);
+  }
   const agent = nonEmptyString(t.agent_name) || nonEmptyString(t.agent);
   const term = nonEmptyString(t.terminal_id) || nonEmptyString(t.terminal);
   if (agent && term) {

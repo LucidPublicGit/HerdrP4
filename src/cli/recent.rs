@@ -76,6 +76,10 @@ pub struct RecentArgs {
     #[arg(long)]
     pub turn_id: Option<i64>,
 
+    /// Filter turns and files to a specific Perforce changelist number (or "default")
+    #[arg(long)]
+    pub cl: Option<String>,
+
     /// Include pre-computed unified diffs inline for changed files (avoids extra `px file-diff` calls)
     #[arg(long)]
     pub include_diffs: bool,
@@ -364,6 +368,7 @@ pub fn cmd_recent(ctx: &AppContext, args: RecentArgs) -> Result<i32> {
         RecentReportOptions {
             include_diffs: args.include_diffs,
             diff_limit: args.diff_limit,
+            cl_filter: args.cl,
         },
     )?;
 
@@ -607,6 +612,7 @@ mod tests {
                     terminal: Some("t1".into()),
                     window: "last-turn".into(),
                     turn_id: None,
+                    cl: None,
                     include_diffs: false,
                     diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
                 }

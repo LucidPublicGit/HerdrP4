@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS opened_files_cache (
 
 CREATE INDEX IF NOT EXISTS idx_opened_depot ON opened_files_cache(depot_path);
 CREATE INDEX IF NOT EXISTS idx_opened_client ON opened_files_cache(p4client);
+CREATE INDEX IF NOT EXISTS idx_opened_client_cl ON opened_files_cache(p4client, cl_number, depot_path);
 
 CREATE TABLE IF NOT EXISTS overlap_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -162,7 +163,12 @@ CREATE TABLE IF NOT EXISTS agent_turns (
     status TEXT NOT NULL DEFAULT 'working',
     end_state TEXT,
     started_at_ms INTEGER NOT NULL,
-    ended_at_ms INTEGER
+    ended_at_ms INTEGER,
+    cl_number TEXT NOT NULL DEFAULT '',
+    file_count INTEGER,
+    added_total INTEGER NOT NULL DEFAULT 0,
+    deleted_total INTEGER NOT NULL DEFAULT 0,
+    materialized_at_ms INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_agent_turns_term_time ON agent_turns(terminal_id, started_at_ms DESC);
@@ -177,6 +183,34 @@ CREATE TABLE IF NOT EXISTS turn_file_baselines (
     existed INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (turn_id, rel_path)
 );
+
+CREATE TABLE IF NOT EXISTS turn_file_changes (
+    turn_id INTEGER NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    cl_number TEXT NOT NULL DEFAULT '',
+    rel_path TEXT NOT NULL,
+    depot_path TEXT,
+    local_path TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT 'edit',
+    file_type TEXT NOT NULL DEFAULT '',
+    is_opened INTEGER NOT NULL DEFAULT 0,
+    is_binary INTEGER NOT NULL DEFAULT 0,
+    existed_before INTEGER NOT NULL DEFAULT 1,
+    existed_after INTEGER NOT NULL DEFAULT 1,
+    added INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    modified_at_ms INTEGER,
+    baseline_sha TEXT REFERENCES content_blobs(sha256),
+    current_sha TEXT REFERENCES content_blobs(sha256),
+    baseline_source TEXT NOT NULL DEFAULT 'turn_start',
+    diff_lines_json TEXT,
+    diff_truncated INTEGER NOT NULL DEFAULT 0,
+    diff_note TEXT,
+    PRIMARY KEY (turn_id, workspace_id, rel_path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_turn_fc_turn ON turn_file_changes(turn_id);
+CREATE INDEX IF NOT EXISTS idx_turn_fc_ws_cl ON turn_file_changes(workspace_id, cl_number, turn_id DESC);
 
 CREATE TABLE IF NOT EXISTS maintenance_meta (
     key TEXT PRIMARY KEY,
