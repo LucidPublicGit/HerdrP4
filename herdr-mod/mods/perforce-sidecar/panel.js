@@ -23,18 +23,16 @@ const RECENT_FILE_ROW = 26;
 const PREFS = "perforce-sidecar.prefs";
 const ACTION_ERROR = "perforce-sidecar.action-error";
 const LAST_CHECKPOINT = "perforce-sidecar.last-checkpoint";
+const NAV_STATE = "perforce-sidecar.nav";
+const NAV_REQUEST = "perforce-sidecar.nav-request";
+const PANEL_ACTION = "perforce-sidecar.panel-action";
 const CHECKPOINT_DEDUP_TTL_MS = 10_000;
 const CVD_KEY = "px-sidecar-cvd";
 const FILTER_KEY_PREFIX = "px-sidecar-filters:";
 const RECENT_MODE_KEY_PREFIX = "px-sidecar-recent-mode:";
-const FALLBACK_RECENT_MODES = ["all", "last-turn", "5m", "15m", "1h"];
-const FALLBACK_MODE_LABELS = {
-  all: "All CLs",
-  "last-turn": "Last Turn",
-  "5m": "5m",
-  "15m": "15m",
-  "1h": "1h",
-};
+const RECENT_SORT_KEY_PREFIX = "px-sidecar-recent-sort:";
+const REVIEWED_KEY_PREFIX = "px-sidecar-reviewed:";
+const MAX_PERSISTED_REVIEWED = 200;
 const DEFAULT_ALERT_LIMIT = 3;
 const FILTER_PRESETS = ["all", "alerts", "overlaps", "work", "review", "shelved"];
 const KIND_VALUES = new Set(["work", "review", "shelved", "default"]);
@@ -71,21 +69,24 @@ function liveTerminals() {
   return typeof terminals === "function" ? (terminals() ?? []) : [];
 }
 
-function recentModes() {
-  return typeof Recent !== "undefined" && Array.isArray(Recent.RECENT_MODES)
-    ? Recent.RECENT_MODES
-    : FALLBACK_RECENT_MODES;
+const recentModeLabel = (mode) => Recent.MODE_LABELS[mode] ?? mode;
+const recentSortLabel = (mode) => Recent.SORT_LABELS[mode] ?? mode;
+
+let panelActionSeq = 0;
+function dispatchPanelAction(host, action, payload = {}) {
+  const nonce = `${Date.now()}-${++panelActionSeq}`;
+  setShared(PANEL_ACTION, { host: PX.hostKey(host), action, ...payload, nonce });
 }
 
-function recentModeLabel(mode) {
-  if (typeof Recent !== "undefined" && Recent.MODE_LABELS?.[mode]) {
-    return Recent.MODE_LABELS[mode];
-  }
-  return FALLBACK_MODE_LABELS[mode] ?? mode;
+function menuRowHeight(item) {
+  if (item?.header) return 24;
+  if (item?.sublabel) return 38;
+  if (item?.shortcut && !item?.action && !item?.text) return 25;
+  return 29;
 }
 
-function formatRelTime(epochMs) {
-  return typeof Recent !== "undefined" ? Recent.formatRelativeTime(epochMs) : "";
+function menuOverlayHeight(items) {
+  return (items ?? []).reduce((sum, item) => sum + menuRowHeight(item), 10);
 }
 
 function agentSignature(a) {
@@ -209,7 +210,7 @@ function emptyDiff(loading = false) {
   };
 }
 
-function selectionPayload(entry, target, diffBasis = null) {
+function selectionPayload(entry, target, diffBasis = null, basisMeta = null) {
   const { ws, cl, f } = entry;
   const isOpened = f.is_opened !== false && Boolean(f.depot_path);
   return {
@@ -218,6 +219,7 @@ function selectionPayload(entry, target, diffBasis = null) {
     client: ws.p4client,
     role: ws.role,
     cl: isOpened ? (cl?.change || "default") : "",
+    clKind: clKind(ws, cl),
     clDesc: cl?.description ?? "",
     depot: f.depot_path ?? null,
     rel: f.rel_path,
@@ -232,6 +234,7 @@ function selectionPayload(entry, target, diffBasis = null) {
     unresolved: Boolean(f.unresolved),
     overlaps: f.overlaps ?? [],
     ...(diffBasis ? { diffBasis } : {}),
+    ...(basisMeta ? { basisMeta } : {}),
     cwd: target.cwd,
     on: target.on ?? null,
   };
@@ -256,40 +259,141 @@ function openWideDiff(spaceId = null, hostOn = undefined) {
   });
 }
 
+const PANEL_DISPATCH_ACTIONS = new Set([
+  "select-turn",
+  "select-agent",
+  "unpin-agent",
+  "reveal-all-cls",
+  "toggle-reviewed",
+  "select-file",
+  "dismiss-checkpoint-error",
+]);
+
+function activateMenuItem(item, overlay, cx) {
+  const isShortcutRow = Boolean(item.shortcut && !item.action && !item.text);
+  if (item.action === "open-diff") {
+    if (item.selection) {
+      const all = { ...(shared(SELECTION) ?? {}) };
+      const byHost = { ...(all.byHost && typeof all.byHost === "object" ? all.byHost : {}) };
+      byHost[PX.hostKey(item.selection.on)] = item.selection;
+      all.byHost = byHost;
+      if (item.space) all[item.space] = item.selection;
+      setShared(SELECTION, all);
+    }
+    if (item.fk) {
+      dispatchPanelAction(item.host ?? item.selection?.on ?? null, "select-file", { fk: item.fk });
+    }
+    closeOverlay(overlay);
+    openWideDiff(item.space, item.selection?.on ?? null);
+  } else if (item.action === "review" && item.target) {
+    closeOverlay(overlay);
+    setShared(ACTION_ERROR, null);
+    PX.launchReview(item.target, item.workspaceId, item.cl, Boolean(item.shelved)).catch((e) => {
+      setShared(ACTION_ERROR, {
+        message: `Review launch failed: ${PX.explain(e?.message ?? e)}`,
+        at: Date.now(),
+      });
+    });
+  } else if (PANEL_DISPATCH_ACTIONS.has(item.action)) {
+    closeOverlay(overlay);
+    dispatchPanelAction(item.host ?? null, item.action, item.payload ?? {});
+  } else if (isShortcutRow || item.action === "close" || item.action === "noop") {
+    closeOverlay(overlay);
+  } else {
+    cx.write_to_clipboard(item.text ?? "");
+    closeOverlay(overlay);
+  }
+}
+
+function renderMenuRow(item, i, t, monoFont) {
+  if (item.header) {
+    return h_flex().id(`px-menu-${i}`).w_full().h(24).px(10).items_center()
+      .when(i > 0, (e) => e.border_t(1).border_color(t.border))
+      .text_size(10).font_semibold().text_color(t.dim)
+      .child(div().flex_1().min_w(0).truncate().child(item.label ?? ""));
+  }
+
+  const isShortcutRow = Boolean(item.shortcut && !item.action && !item.text);
+  const hasSublabel = Boolean(item.sublabel);
+  const rowH = menuRowHeight(item);
+  const isDisabled = Boolean(item.disabled);
+  const isActive = Boolean(item.active);
+
+  const labelEl = hasSublabel
+    ? v_flex().flex_1().min_w(0).gap(1)
+        .child(div().min_w(0).truncate().text_size(11.5).when(isActive, (e) => e.font_semibold()).child(item.label ?? ""))
+        .child(div().min_w(0).truncate().text_size(10).text_color(t.dim).child(item.sublabel))
+    : div().flex_1().min_w(0).truncate()
+        .when(isShortcutRow, (e) => e.text_size(11.5).text_color(t.muted))
+        .when(isActive, (e) => e.font_semibold())
+        .child(item.label ?? "");
+
+  return h_flex().id(`px-menu-${i}`).w_full().h(rowH).px(10).gap(8).items_center().rounded(6)
+    .when(!isDisabled, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
+    .when(isDisabled, (e) => e.text_color(t.dim))
+    .when(isActive, (e) => e.bg(t.selected))
+    .when(Boolean(item.icon), (e) => e.child(
+      svg(PX.icon(item.icon)).size(12).flex_none().text_color(isActive ? t.ansi4 : t.dim)
+    ))
+    .child(labelEl)
+    .when(Boolean(item.badge), (e) => e.child(
+      div().flex_none().px(5).py(0.5).rounded(4)
+        .bg(isActive ? t.ansi4 + "24" : t.raised)
+        .text_size(9.5).font_semibold()
+        .text_color(isActive ? t.ansi4 : t.muted)
+        .child(item.badge)
+    ))
+    .when(Boolean(item.shortcut), (e) => e.child(
+      div().flex_none().px(5).py(1).rounded(4).bg(t.raised).border_1().border_color(t.border)
+        .font_family(monoFont).text_size(10).text_color(t.foreground)
+        .child(item.shortcut)
+    ));
+}
+
 export function copyMenu() {
-  const t = theme(), { menu, overlay } = props();
+  const t = theme(), { menu, overlay, maxHeight } = props();
+  const monoFont = settings().font_family ?? "JetBrains Mono";
+  const list = Array.isArray(menu) ? menu : [];
+  const totalH = menuOverlayHeight(list);
+  const isShortcutsMenu = list.length > 0 && list.every(
+    (item) => item?.header || (item?.shortcut && !item?.action && !item?.text)
+  );
+  const capH = typeof maxHeight === "number" && maxHeight > 0
+    ? maxHeight
+    : (isShortcutsMenu ? 560 : 380);
+
+  if (totalH > capH) {
+    const sizes = list.map(menuRowHeight);
+    return div().id("px-menu").size_full().min_h(0).p(4).text_size(12).text_color(t.foreground)
+      .child(
+        div().relative().size_full().overflow_hidden()
+          .child(v_virtual_list(
+            "px-menu-list",
+            list.length,
+            sizes,
+            (i) => String(i),
+            (range) => list.slice(range.start, range.end).map((item, offset) =>
+              renderMenuRow(item, range.start + offset, t, monoFont)
+            )
+          )
+            .on_item_click((key, cx) => {
+              const idx = Number(key);
+              if (!Number.isInteger(idx) || idx < 0 || idx >= list.length) return;
+              const item = list[idx];
+              if (!item || item.header || item.disabled) return;
+              activateMenuItem(item, overlay, cx);
+            })
+            .size_full())
+          .child(Scrollbar.vertical("px-menu-list").absolute().inset_0())
+      );
+  }
+
   return v_flex().id("px-menu").w_full().p(4).gap(1).text_size(12).text_color(t.foreground).children(
-    (menu ?? []).map((item, i) =>
-      h_flex().id(`px-menu-${i}`).h(28).px(10).gap(8).items_center().rounded(6).cursor_pointer()
-        .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => {
-          if (item.action === "open-diff") {
-            if (item.selection) {
-              const all = { ...(shared(SELECTION) ?? {}) };
-              const byHost = { ...(all.byHost && typeof all.byHost === "object" ? all.byHost : {}) };
-              byHost[PX.hostKey(item.selection.on)] = item.selection;
-              all.byHost = byHost;
-              if (item.space) all[item.space] = item.selection;
-              setShared(SELECTION, all);
-            }
-            closeOverlay(overlay);
-            openWideDiff(item.space, item.selection?.on ?? null);
-          } else if (item.action === "review" && item.target) {
-            closeOverlay(overlay);
-            setShared(ACTION_ERROR, null);
-            PX.launchReview(item.target, item.workspaceId, item.cl, Boolean(item.shelved)).catch((e) => {
-              setShared(ACTION_ERROR, {
-                message: `Review launch failed: ${PX.explain(e?.message ?? e)}`,
-                at: Date.now(),
-              });
-            });
-          } else {
-            cx.write_to_clipboard(item.text ?? "");
-            closeOverlay(overlay);
-          }
-        })
-        .when(Boolean(item.icon), (e) => e.child(svg(PX.icon(item.icon)).size(12).flex_none().text_color(t.dim)))
-        .child(div().flex_1().min_w(0).truncate().child(item.label)))
+    list.map((item, i) => {
+      const row = renderMenuRow(item, i, t, monoFont);
+      if (item.header || item.disabled) return row;
+      return row.on_click((_e, cx) => activateMenuItem(item, overlay, cx));
+    })
   );
 }
 
@@ -320,6 +424,8 @@ export class Panel {
     this.activeWsId = null;
     this.tallDiff = false;
     this.termSnapshotMap = new Map();
+    this.lastNavRequestNonce = null;
+    this.lastPanelActionNonce = null;
     this.reset();
     this.handle = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new();
@@ -396,6 +502,12 @@ export class Panel {
     this.recentSizes = [];
     this.recentFileBy = new Map();
     this.recentFileKeySet = new Set();
+    this.recentHasMultiWs = false;
+    this.recentSort = "recent";
+    this.reviewedKeys = new Set();
+    this.userClosedDiffInRecent = false;
+    this.autoSelected = false;
+    this.lastNavStateSig = null;
     this.diffBasisMode = "p4_have";
     this.agentChangedNeedsRecent = false;
     this.diff = emptyDiff(false);
@@ -410,13 +522,61 @@ export class Panel {
     const key = this.recentModeStorageKey();
     if (!key) return;
     const saved = storageGet(key);
-    this.recentMode = saved && recentModes().includes(saved) ? saved : "all";
+    this.recentMode = saved && Recent.RECENT_MODES.includes(saved) ? saved : "all";
   }
 
   saveRecentMode() {
     const key = this.recentModeStorageKey();
     if (!key) return;
     storageSet(key, this.recentMode);
+  }
+
+  recentSortStorageKey() {
+    if (this.host === null || this.host === undefined) return null;
+    return `${RECENT_SORT_KEY_PREFIX}${this.host || "local"}`;
+  }
+
+  loadRecentSort() {
+    const key = this.recentSortStorageKey();
+    if (!key) return;
+    const saved = storageGet(key);
+    this.recentSort = saved && Recent.RECENT_SORT_MODES.includes(saved) ? saved : "recent";
+  }
+
+  saveRecentSort() {
+    const key = this.recentSortStorageKey();
+    if (!key) return;
+    storageSet(key, this.recentSort);
+  }
+
+  reviewedStorageKey() {
+    if (this.host === null || this.host === undefined) return null;
+    return `${REVIEWED_KEY_PREFIX}${this.host || "local"}`;
+  }
+
+  loadReviewedKeys() {
+    const key = this.reviewedStorageKey();
+    if (!key) return;
+    const saved = loadJsonStorage(key, null);
+    if (!Array.isArray(saved)) return;
+    const valid = saved.filter((v) => typeof v === "string" && v.length > 0);
+    const trimmed = valid.length > MAX_PERSISTED_REVIEWED
+      ? valid.slice(valid.length - MAX_PERSISTED_REVIEWED)
+      : valid;
+    this.reviewedKeys = new Set(trimmed);
+  }
+
+  saveReviewedKeys() {
+    const key = this.reviewedStorageKey();
+    if (!key) return;
+    const arr = [...this.reviewedKeys];
+    const trimmed = arr.length > MAX_PERSISTED_REVIEWED
+      ? arr.slice(arr.length - MAX_PERSISTED_REVIEWED)
+      : arr;
+    if (trimmed.length !== arr.length) {
+      this.reviewedKeys = new Set(trimmed);
+    }
+    storageSet(key, JSON.stringify(trimmed));
   }
 
   filterStorageKey() {
@@ -566,7 +726,6 @@ export class Panel {
   }
 
   resolveAgent(space) {
-    if (typeof Recent === "undefined") return null;
     const terms = liveTerminals();
     const workspaces = this.tree?.workspaces ?? [];
     const paneList = panes() ?? [];
@@ -596,7 +755,7 @@ export class Panel {
   }
 
   pollTurnCheckpoints(cx) {
-    if (typeof Recent === "undefined" || typeof PX.sendCheckpoint !== "function") return;
+    if (typeof PX.sendCheckpoint !== "function") return;
     const terms = liveTerminals();
     if (!terms.length && this.termSnapshotMap.size === 0) return;
 
@@ -723,6 +882,7 @@ export class Panel {
     try {
       // Zero-daemon background turn checkpointing runs even while the sidecar panel is hidden.
       this.pollTurnCheckpoints(cx);
+      if (this.loaded) this.pollSharedRequests(cx);
       if (!this.isShown()) { this.visible = false; return; }
       const actionErr = shared(ACTION_ERROR);
       const actionErrAt = actionErr?.at ?? 0;
@@ -789,6 +949,8 @@ export class Panel {
       this.reset();
       this.loadFilters();
       this.loadRecentMode();
+      this.loadRecentSort();
+      this.loadReviewedKeys();
       this.again = false;
       if (switchingHost) cx.notify();
     } else {
@@ -828,8 +990,7 @@ export class Panel {
           if (this.recentMode === "all" && !this.selKey && !this.picked) {
             const first = this.firstFileEntry();
             if (first) {
-              this.select(first);
-              this.loadDiff(cx);
+              this.autoSelectEntry(first, cx);
             }
           }
         } else {
@@ -914,17 +1075,34 @@ export class Panel {
         this.rebuildRecent();
         changed = true;
 
-        if (this.recentMode !== "all" && this.selKey && this.selKey.startsWith("rf:")) {
-          const still = this.recentFileBy.get(this.selKey);
-          if (!still) {
-            this.select(null);
-          } else {
-            this.syncSelection(still);
-            const nextTurnId = this.recentData?.turn?.id ?? null;
-            if (force || prevTurnId !== nextTurnId || this.diff.error) {
-              this.loadDiff(cx);
+        if (this.recentMode !== "all") {
+          if (this.selKey && this.selKey.startsWith("rf:")) {
+            const still = this.recentFileBy.get(this.selKey);
+            if (!still) {
+              if (this.recentRows.length > 0 && !this.userClosedDiffInRecent) {
+                this.autoSelectEntry(this.recentRows[0], cx);
+              } else {
+                this.select(null);
+              }
+            } else {
+              this.syncSelection(still);
+              this.syncNavState();
+              const nextTurnId = this.recentData?.turn?.id ?? null;
+              if (force || prevTurnId !== nextTurnId || this.diff.error) {
+                this.loadDiff(cx);
+              }
             }
+          } else if (
+            (!this.selKey || !this.recentFileBy.has(this.selKey)) &&
+            this.recentRows.length > 0 &&
+            !this.userClosedDiffInRecent
+          ) {
+            this.autoSelectEntry(this.recentRows[0], cx);
+          } else {
+            this.syncNavState();
           }
+        } else {
+          this.syncNavState();
         }
       } catch (e) {
         if (!live()) return;
@@ -946,10 +1124,12 @@ export class Panel {
     const files = Array.isArray(data?.files) ? data.files : [];
     const keySet = new Set();
     const byKey = new Map();
+    const wsIds = new Set();
     const rows = [];
 
     for (const rf of files) {
       if (!rf || !rf.workspace_id || !rf.rel_path) continue;
+      wsIds.add(rf.workspace_id);
       keySet.add(`${rf.workspace_id}\0${rf.rel_path}`);
       if (rf.depot_path) {
         keySet.add(fileKey(rf.workspace_id, rf.depot_path));
@@ -987,15 +1167,23 @@ export class Panel {
       rows.push(entry);
     }
 
+    const sortedRows = Recent.sortRecentFiles(rows, this.recentSort);
+
+    this.recentHasMultiWs = wsIds.size > 1;
     this.recentFileKeySet = keySet;
     this.recentFileBy = byKey;
-    this.recentRows = rows;
-    this.recentSizes = rows.map(() => RECENT_FILE_ROW);
+    this.recentRows = sortedRows;
+    this.recentSizes = sortedRows.map(() => RECENT_FILE_ROW);
+    this.syncNavState();
   }
 
   getEntry(key) {
     if (!key) return null;
     return this.fileBy.get(key) ?? this.recentFileBy.get(key) ?? null;
+  }
+
+  isLatestRecentSnapshot() {
+    return Boolean(this.recentData?.turn) && !this.isViewingHistoricalTurn();
   }
 
   isRecentFile(wsId, relPath, depotPath) {
@@ -1007,35 +1195,37 @@ export class Panel {
 
   availableRecentBasis(entry) {
     if (!entry || !this.recentData) return null;
+    if (this.recentMode === "all" && !this.isLatestRecentSnapshot()) return null;
+    const data = this.recentData;
+    const isRollingMode = this.recentMode !== "all" && this.recentMode !== "last-turn";
+    if (isRollingMode && (Boolean(data.turn) || data.effective_window !== this.recentMode)) {
+      return null;
+    }
     const wsId = entry.ws?.workspace_id;
     const relPath = entry.f?.rel_path || null;
     const depotPath = entry.f?.depot_path || null;
     const inRecent = entry.kind === "recent" || this.isRecentFile(wsId, relPath, depotPath);
     if (!inRecent) return null;
 
-    const data = this.recentData;
-    const fmt = (b) => (typeof Recent !== "undefined" ? Recent.formatBasisLabel(b) : "Recent");
-    const winDur = (w) => (typeof Recent !== "undefined" ? Recent.windowDurationMs(w) : null);
-
-    if (data.turn && data.turn.id != null) {
+    if ((this.recentMode === "last-turn" || this.recentMode === "all") && data.turn && data.turn.id != null) {
       const turn = data.turn;
       return {
         turnId: turn.id,
         sinceMs: null,
-        label: fmt({ kind: "turn", turn: turn.logical_turn, live: turn.is_live }),
+        label: Recent.formatBasisLabel({ kind: "turn", turn: turn.logical_turn, live: turn.is_live }),
         relPath,
       };
     }
 
-    const effWin = data.effective_window || (this.recentMode !== "all" ? this.recentMode : null);
-    const durMs = winDur(effWin);
+    const effWin = isRollingMode ? this.recentMode : (data.effective_window || null);
+    const durMs = Recent.windowDurationMs(effWin);
     if (durMs) {
       const parsedGen = data.generated_at ? Date.parse(data.generated_at) : NaN;
       const anchorMs = Number.isFinite(parsedGen) ? parsedGen : (this.lastRecentPoll || Date.now());
       return {
         turnId: null,
         sinceMs: Math.max(0, anchorMs - durMs),
-        label: fmt(effWin),
+        label: Recent.formatBasisLabel(effWin),
         relPath,
       };
     }
@@ -1055,11 +1245,50 @@ export class Panel {
     };
   }
 
+  buildSelectionBasisMeta(entry) {
+    const avail = this.availableRecentBasis(entry);
+    if (!avail) return null;
+    const turn = this.recentData?.turn ?? null;
+    const availTurns = Array.isArray(this.recentData?.available_turns) ? this.recentData.available_turns : [];
+    const pos = turn ? Recent.describeTurnPosition(turn, availTurns) : null;
+    const isHistorical = Boolean(
+      avail.turnId != null && (this.recentTurnId !== null || pos?.isHistorical)
+    );
+    const turnStatus = avail.turnId != null
+      ? (turn?.status ?? (pos?.isLive ? "working" : "done"))
+      : null;
+    const turnPosition = avail.turnId != null ? (pos?.positionLabel || null) : null;
+    const rfHit = entry?.rf ?? (entry?.ws?.workspace_id && entry?.f?.rel_path
+      ? this.recentFileBy.get(`rf:${entry.ws.workspace_id}\0${entry.f.rel_path}`)?.rf
+      : null);
+    const baselineSource = rfHit?.baseline_source ?? entry?.f?.baseline_source ?? null;
+    return {
+      isHistorical,
+      turnStatus,
+      turnPosition,
+      baselineSource,
+    };
+  }
+
+  isViewingHistoricalTurn() {
+    if (this.recentTurnId !== null) return true;
+    const turn = this.recentData?.turn ?? null;
+    const availTurns = Array.isArray(this.recentData?.available_turns) ? this.recentData.available_turns : [];
+    if (!turn || availTurns.length <= 1) {
+      return false;
+    }
+    return Recent.describeTurnPosition(turn, availTurns).isHistorical;
+  }
+
   setRecentMode(mode, cx) {
-    if (!recentModes().includes(mode)) return;
+    if (!Recent.RECENT_MODES.includes(mode)) return;
     if (this.recentMode === mode) return;
+    const prevMode = this.recentMode;
+    const wasHistorical = this.isViewingHistoricalTurn();
+    const hadTurn = Boolean(this.recentData?.turn);
     this.recentMode = mode;
     this.recentTurnId = null;
+    this.userClosedDiffInRecent = false;
     this.saveRecentMode();
 
     const curEntry = this.getEntry(this.selKey);
@@ -1069,29 +1298,76 @@ export class Panel {
           ? this.fileBy.get(fileKey(curEntry.ws.workspace_id, curEntry.f.depot_path))
           : null;
         if (treeHit) {
-          this.select(treeHit);
-          this.loadDiff(cx);
+          let foldChanged = false;
+          if (this.isWsCollapsed(treeHit.ws.workspace_id)) {
+            this.collapsed[this.wsFoldKey(treeHit.ws.workspace_id)] = false;
+            foldChanged = true;
+          }
+          if (this.isClCollapsed(treeHit.ws.workspace_id, treeHit.cl)) {
+            this.collapsed[this.clFoldKey(treeHit.ws.workspace_id, treeHit.cl.change)] = false;
+            foldChanged = true;
+          }
+          if (foldChanged) {
+            this.saveFold();
+            this.rebuild();
+          }
+          if (this.visibleFileKeys.has(treeHit.fk)) {
+            this.autoSelected = false;
+            this.select(treeHit);
+            this.loadDiff(cx);
+            this.scrollToRowKey("file", treeHit.fk);
+          } else {
+            const first = this.firstFileEntry();
+            if (first) {
+              this.autoSelected = false;
+              this.select(first);
+              this.loadDiff(cx);
+            } else {
+              this.select(null);
+            }
+          }
         } else {
           this.select(null);
         }
       }
+      if (wasHistorical || prevMode !== "last-turn" || !hadTurn) {
+        this.refreshRecent(cx, true);
+      }
     } else {
-      if (curEntry && curEntry.kind !== "recent") {
+      const isRollingWindow = mode !== "last-turn";
+      if (
+        isRollingWindow &&
+        (!this.recentData || Boolean(this.recentData.turn) || this.recentData.effective_window !== mode)
+      ) {
+        this.recentData = null;
+        this.recentRows = [];
+        this.recentSizes = [];
+        this.recentFileBy = new Map();
+        this.recentFileKeySet = new Set();
+        this.recentHasMultiWs = false;
+        this.select(null);
+      } else if (curEntry && curEntry.kind !== "recent") {
         const rfHit = this.recentFileBy.get(`rf:${curEntry.ws.workspace_id}\0${curEntry.f.rel_path}`);
         if (rfHit) {
+          this.autoSelected = false;
           this.select(rfHit);
           this.loadDiff(cx);
+        } else if (this.recentRows.length > 0) {
+          this.autoSelectEntry(this.recentRows[0], cx);
         } else {
           this.select(null);
         }
+      } else if ((!this.selKey || !this.recentFileBy.has(this.selKey)) && this.recentRows.length > 0) {
+        this.autoSelectEntry(this.recentRows[0], cx);
       }
       this.refreshRecent(cx, true);
     }
+    this.syncNavState();
     cx.notify();
   }
 
-  cycleAgent(cx) {
-    if (typeof Recent === "undefined") return;
+  selectAgentByAddr(full, cx) {
+    if (!full) return;
     const space = spaces().find((s) => s.active) ?? null;
     const candidates = Recent.listHostAgents({
       activeSpace: space,
@@ -1099,16 +1375,99 @@ export class Panel {
       workspaces: this.tree?.workspaces ?? [],
       pathUnder: PX.pathUnder,
     });
-    if (!candidates.length) return;
-    const curIdx = this.activeAgent
-      ? candidates.findIndex((a) => a.full === this.activeAgent.full)
-      : -1;
-    const next = candidates[(curIdx + 1) % candidates.length];
-    this.pinnedAgentAddr = next.full;
-    this.activeAgent = next;
+    const hit = candidates.find((a) => a.full === full);
+    if (!hit) return;
+    this.pinnedAgentAddr = hit.full;
+    this.activeAgent = hit;
     this.recentTurnId = null;
+    this.userClosedDiffInRecent = false;
     this.refreshRecent(cx, true);
+    this.syncNavState();
     cx.notify();
+  }
+
+  unpinAgent(cx) {
+    this.pinnedAgentAddr = null;
+    const space = spaces().find((s) => s.active) ?? null;
+    this.activeAgent = this.resolveAgent(space);
+    this.recentTurnId = null;
+    this.userClosedDiffInRecent = false;
+    this.refreshRecent(cx, true);
+    this.syncNavState();
+    cx.notify();
+  }
+
+  openAgentPicker(hostAgents = null) {
+    const space = spaces().find((s) => s.active) ?? null;
+    const hk = this.host ?? PX.hostKey(this.target?.on ?? null);
+    const list = Array.isArray(hostAgents)
+      ? hostAgents
+      : Recent.listHostAgents({
+          activeSpace: space,
+          terminals: liveTerminals(),
+          workspaces: this.tree?.workspaces ?? [],
+          pathUnder: PX.pathUnder,
+        });
+    const items = [];
+    if (this.checkpointError) {
+      items.push(
+        { header: true, label: "Checkpoint Warning" },
+        {
+          label: "Dismiss checkpoint warning",
+          sublabel: this.checkpointError,
+          badge: "Dismiss",
+          icon: "alert",
+          action: "dismiss-checkpoint-error",
+          host: hk,
+          payload: {},
+        },
+      );
+    }
+    items.push(
+      { header: true, label: "Active Agent" },
+      {
+        label: "Auto-latch active terminal",
+        sublabel: this.pinnedAgentAddr
+          ? "Pinned to a specific terminal — click to follow focus"
+          : "Automatically follows active coding agent",
+        badge: !this.pinnedAgentAddr ? "Active" : "",
+        icon: "refresh",
+        active: !this.pinnedAgentAddr,
+        action: "unpin-agent",
+        host: hk,
+        payload: {},
+      },
+    );
+    if (list.length > 0) {
+      items.push({ header: true, label: `Live Agents (${list.length})` });
+      for (const a of list) {
+        const isCurrent = this.activeAgent?.full === a.full;
+        const isPinned = this.pinnedAgentAddr === a.full;
+        const short = String(a.agent || a.name || "agent").split(/[\s/\\]/)[0];
+        const subParts = [
+          a.status || "idle",
+          a.turn ? `Turn #${a.turn}` : "",
+          a.workspaceName || "",
+        ].filter(Boolean);
+        items.push({
+          label: `${short} · ${a.localId}`,
+          sublabel: subParts.join(" · "),
+          badge: isPinned ? "Pinned" : (isCurrent ? "Current" : ""),
+          icon: a.status === "working" ? "spinner" : a.status === "blocked" ? "lock" : a.status === "error" ? "alert" : "check",
+          active: isCurrent,
+          action: "select-agent",
+          host: hk,
+          payload: { full: a.full },
+        });
+      }
+    }
+    openOverlay({
+      mod: MOD,
+      kind: "popup",
+      width: 300,
+      height: Math.min(360, menuOverlayHeight(items)),
+      props: { menu: items },
+    });
   }
 
   stepTurn(direction, cx) {
@@ -1121,21 +1480,288 @@ export class Panel {
     // available_turns is newest-first: direction < 0 steps older (baseIdx + 1), direction > 0 steps newer (baseIdx - 1)
     const nextIdx = direction < 0 ? baseIdx + 1 : baseIdx - 1;
     if (nextIdx < 0 || nextIdx >= turns.length) return;
+    this.userClosedDiffInRecent = false;
     this.recentTurnId = nextIdx === 0 ? null : turns[nextIdx].id;
     this.refreshRecent(cx, true);
+    this.syncNavState();
     cx.notify();
   }
 
-  toggleDiffBasis(cx) {
+  jumpToLatestTurn(cx) {
+    if (this.recentMode !== "last-turn") return;
+    this.userClosedDiffInRecent = false;
+    if (this.recentTurnId === null && !this.isViewingHistoricalTurn()) return;
+    this.recentTurnId = null;
+    this.refreshRecent(cx, true);
+    this.syncNavState();
+    cx.notify();
+  }
+
+  selectTurnById(turnId, cx) {
+    this.userClosedDiffInRecent = false;
+    const turns = Array.isArray(this.recentData?.available_turns) ? this.recentData.available_turns : [];
+    const isNewest = turns.length > 0 && turns[0]?.id === turnId;
+    this.recentMode = "last-turn";
+    this.saveRecentMode();
+    this.recentTurnId = (turnId == null || isNewest) ? null : turnId;
+    this.refreshRecent(cx, true);
+    this.syncNavState();
+    cx.notify();
+  }
+
+  openTurnPicker() {
+    const availTurns = Array.isArray(this.recentData?.available_turns) ? this.recentData.available_turns : [];
+    if (!availTurns.length) return;
+    const curId = this.recentTurnId ?? this.recentData?.turn?.id ?? availTurns[0]?.id;
+    const isHistorical = this.isViewingHistoricalTurn();
+    const items = [{ header: true, label: `Turn History (${availTurns.length})` }];
+    if (isHistorical) {
+      items.push({
+        label: "Jump to Latest",
+        icon: "clock",
+        shortcut: "0",
+        action: "select-turn",
+        host: this.host,
+        payload: { turnId: null },
+      });
+    }
+    for (let i = 0; i < availTurns.length; i++) {
+      const turn = availTurns[i];
+      const isCurrent = turn.id === curId;
+      const isLatest = i === 0;
+      const fmt = Recent.formatTurnPickerItem(turn, { isCurrent, isLatest });
+      items.push({
+        label: fmt.label,
+        sublabel: fmt.sublabel,
+        badge: fmt.badge,
+        icon: fmt.statusKind === "live" ? "spinner" : fmt.statusKind === "blocked" ? "lock" : "clock",
+        active: isCurrent,
+        action: "select-turn",
+        host: this.host,
+        payload: { turnId: isLatest ? null : turn.id },
+      });
+    }
+    openOverlay({
+      mod: MOD,
+      kind: "popup",
+      width: 320,
+      height: Math.min(380, menuOverlayHeight(items)),
+      props: { menu: items },
+    });
+  }
+
+  cycleRecentSort(cx) {
+    const modes = Recent.RECENT_SORT_MODES;
+    const idx = modes.indexOf(this.recentSort);
+    this.recentSort = modes[(idx + 1) % modes.length];
+    this.saveRecentSort();
+    this.rebuildRecent();
+    this.syncNavState();
+    cx.notify();
+  }
+
+  reviewKeyForEntry(entry) {
+    if (!entry) return null;
+    const wsId = entry.ws?.workspace_id ?? entry.rf?.workspace_id ?? "";
+    const relPath = entry.f?.rel_path ?? entry.rf?.rel_path ?? entry.f?.depot_path ?? "";
+    if (!wsId || !relPath) return null;
+    const turnId = this.recentMode === "last-turn"
+      ? (this.recentTurnId ?? this.recentData?.turn?.id ?? null)
+      : null;
+    return Recent.makeReviewKey({ turnId, mode: this.recentMode, wsId, relPath });
+  }
+
+  isFileReviewed(entry) {
+    const k = this.reviewKeyForEntry(entry);
+    return Boolean(k && this.reviewedKeys.has(k));
+  }
+
+  reviewedProgress(list = null) {
+    const rows = Array.isArray(list) ? list : this.recentRows;
+    let reviewedCount = 0;
+    for (const r of rows) {
+      if (this.isFileReviewed(r)) reviewedCount++;
+    }
+    return { reviewedCount, total: rows.length };
+  }
+
+  toggleReviewed(entryOrKey, cx) {
+    if (this.recentMode === "all") return;
+    const entry = typeof entryOrKey === "string"
+      ? this.getEntry(entryOrKey)
+      : (entryOrKey ?? this.getEntry(this.selKey));
+    if (!entry) return;
+    const k = this.reviewKeyForEntry(entry);
+    if (!k) return;
+    if (this.reviewedKeys.has(k)) this.reviewedKeys.delete(k);
+    else this.reviewedKeys.add(k);
+    this.saveReviewedKeys();
+    this.syncNavState();
+    if (cx) cx.notify();
+  }
+
+  syncNavState() {
+    const hk = this.host ?? PX.hostKey(this.target?.on ?? null);
+    const inRecent = this.recentMode !== "all";
+    const list = inRecent
+      ? this.recentRows
+      : this.rows.filter((r) => r.kind === "file");
+    const total = list.length;
+    const index = this.selKey ? list.findIndex((r) => r.fk === this.selKey) : -1;
+    const canPrev = total > 0 && index > 0;
+    const canNext = total > 0 && index < total - 1;
+    const selEntry = this.getEntry(this.selKey);
+    const reviewed = inRecent && Boolean(selEntry && this.isFileReviewed(selEntry));
+    const reviewedCount = inRecent ? this.reviewedProgress(list).reviewedCount : 0;
+
+    const payload = {
+      index,
+      total,
+      mode: this.recentMode,
+      canPrev,
+      canNext,
+      reviewed,
+      reviewedCount,
+    };
+    const sig = JSON.stringify([hk, payload]);
+    if (sig === this.lastNavStateSig) return;
+    this.lastNavStateSig = sig;
+
+    const prev = shared(NAV_STATE);
+    const next = prev && typeof prev === "object" ? { ...prev } : {};
+    const byHost = next.byHost && typeof next.byHost === "object" ? { ...next.byHost } : {};
+    byHost[hk] = payload;
+    next.byHost = byHost;
+    setShared(NAV_STATE, next);
+  }
+
+  pollSharedRequests(cx) {
+    const hk = this.host ?? PX.hostKey(this.target?.on ?? null);
+
+    const navReq = shared(NAV_REQUEST);
+    if (navReq && typeof navReq === "object" && navReq.nonce && navReq.nonce !== this.lastNavRequestNonce) {
+      const reqHost = PX.hostKey(navReq.hostKey ?? navReq.host ?? navReq.on ?? null);
+      if (reqHost === hk) {
+        this.lastNavRequestNonce = navReq.nonce;
+        if (navReq.action === "prev") this.command("prev", cx);
+        else if (navReq.action === "next") this.command("next", cx);
+        else if (navReq.action === "toggle_reviewed") this.toggleReviewed(this.selKey, cx);
+      }
+    }
+
+    const panelAct = shared(PANEL_ACTION);
+    if (panelAct && typeof panelAct === "object" && panelAct.nonce && panelAct.nonce !== this.lastPanelActionNonce) {
+      const actHost = PX.hostKey(panelAct.hostKey ?? panelAct.host ?? panelAct.on ?? null);
+      if (actHost === hk) {
+        this.lastPanelActionNonce = panelAct.nonce;
+        this.applyPanelAction(panelAct, cx);
+      }
+    }
+  }
+
+  applyPanelAction(act, cx) {
+    if (!act || !act.action) return;
+    if (act.action === "select-turn") {
+      this.selectTurnById(act.turnId ?? null, cx);
+    } else if (act.action === "select-agent") {
+      this.selectAgentByAddr(act.full ?? null, cx);
+    } else if (act.action === "unpin-agent") {
+      this.unpinAgent(cx);
+    } else if (act.action === "reveal-all-cls") {
+      const prevMode = this.recentMode;
+      const wasHistorical = this.isViewingHistoricalTurn();
+      const hadTurn = Boolean(this.recentData?.turn);
+      const treeEntry = act.fk ? this.fileBy.get(act.fk) : null;
+      if (prevMode !== "all") {
+        this.recentMode = "all";
+        this.recentTurnId = null;
+        this.userClosedDiffInRecent = false;
+        this.saveRecentMode();
+        if (wasHistorical || prevMode !== "last-turn" || !hadTurn) {
+          this.refreshRecent(cx, true);
+        }
+      }
+      if (treeEntry) {
+        this.jumpToFile(treeEntry, cx);
+      } else if (prevMode !== "all") {
+        this.select(null);
+        this.syncNavState();
+        cx.notify();
+      }
+    } else if (act.action === "toggle-reviewed") {
+      this.toggleReviewed(act.fk ?? this.selKey, cx);
+    } else if (act.action === "select-file") {
+      const entry = this.getEntry(act.fk);
+      if (entry) {
+        this.picked = true;
+        this.autoSelected = false;
+        this.userClosedDiffInRecent = false;
+        if (this.selKey !== entry.fk) {
+          this.select(entry);
+          this.loadDiff(cx);
+        } else {
+          this.syncNavState();
+        }
+        cx.notify();
+      }
+    } else if (act.action === "dismiss-checkpoint-error") {
+      this.checkpointError = null;
+      cx.notify();
+    }
+  }
+
+  openShortcutsOverlay() {
+    const items = [
+      { header: true, label: "Navigation" },
+      { label: "Next / previous file", shortcut: "↑ / ↓ · j / k" },
+      { label: "First / last file", shortcut: "Home / End" },
+      { label: "Fold / unfold CL or workspace", shortcut: "← / → · h / l" },
+      { label: "Open wide diff pane", shortcut: "Enter" },
+      { label: "Close diff → All CLs → Clear filters", shortcut: "Esc" },
+      { header: true, label: "Recent & Turn History" },
+      { label: "Toggle Last Turn / All CLs", shortcut: "t" },
+      { label: "Open turn history picker", shortcut: "T" },
+      { label: "Open agent picker", shortcut: "g" },
+      { label: "Older / newer agent turn", shortcut: ", / ." },
+      { label: "Jump to latest turn", shortcut: "0" },
+      { label: "Toggle turn delta vs P4 Have / Full File", shortcut: "d" },
+      { label: "Cycle recent file sort order", shortcut: "o" },
+      { label: "Mark / unmark file reviewed", shortcut: "v" },
+      { header: true, label: "Diff, Alerts & Display" },
+      { label: "Previous / next diff hunk", shortcut: "[ / ] · p / n" },
+      { label: "Next / previous alert file", shortcut: "a / A" },
+      { label: "Cycle filter preset", shortcut: "f" },
+      { label: "Toggle colorblind-safe palette", shortcut: "c" },
+      { label: "Refresh workspaces", shortcut: "r" },
+      { label: "Show keyboard shortcuts", shortcut: "?" },
+    ];
+    openOverlay({
+      mod: MOD,
+      kind: "popup",
+      width: 340,
+      height: Math.min(560, menuOverlayHeight(items)),
+      props: { menu: items },
+    });
+  }
+
+  setDiffBasis(mode, cx) {
+    this.handle.focus();
     const entry = this.getEntry(this.selKey);
     if (!entry) return;
     const avail = this.availableRecentBasis(entry);
     if (!avail) return;
-    this.diffBasisMode = this.diffBasisMode === "p4_have" ? "recent" : "p4_have";
+    const next = mode === "p4_have" ? "p4_have" : "recent";
+    if (this.diffBasisMode === next) return;
+    this.diffBasisMode = next;
     this.diff = emptyDiff(true);
     this.syncSelection(entry);
     this.loadDiff(cx);
     cx.notify();
+  }
+
+  toggleDiffBasis(cx) {
+    const next = this.diffBasisMode === "p4_have" ? "recent" : "p4_have";
+    this.setDiffBasis(next, cx);
   }
 
   wsFoldKey(wsId) { return `ws:${wsId}`; }
@@ -1428,6 +2054,7 @@ export class Panel {
     this.filterCounts = counts;
     this.rows = rows;
     this.sizes = rows.map((r) => (r.kind === "ws" ? WS_ROW : r.kind === "cl" ? CL_ROW : FILE_ROW));
+    this.syncNavState();
   }
 
   jumpToFile(entry, cx) {
@@ -1467,6 +2094,8 @@ export class Panel {
     if (filtersChanged || foldChanged) this.rebuild();
 
     this.picked = true;
+    this.autoSelected = false;
+    this.userClosedDiffInRecent = false;
     this.select(entry);
     this.loadDiff(cx);
     this.scrollToRowKey("file", entry.fk);
@@ -1569,7 +2198,12 @@ export class Panel {
     const byHost = { ...(all.byHost && typeof all.byHost === "object" ? all.byHost : {}) };
     const hk = this.host ?? PX.hostKey(this.target?.on ?? null);
     if (entry && this.target) {
-      const payload = selectionPayload(entry, this.target, this.buildSelectionBasis(entry));
+      const payload = selectionPayload(
+        entry,
+        this.target,
+        this.buildSelectionBasis(entry),
+        this.buildSelectionBasisMeta(entry),
+      );
       byHost[hk] = payload;
       if (this.space) all[this.space] = payload;
     } else {
@@ -1582,18 +2216,36 @@ export class Panel {
 
   select(entry) {
     this.selKey = entry ? entry.fk : null;
-    if (entry) {
+    if (!entry) {
+      this.autoSelected = false;
+    } else {
       this.diffBasisMode = entry.kind === "recent" ? "recent" : "p4_have";
     }
     this.diff = emptyDiff(Boolean(entry));
     this.syncSelection(entry);
+    this.syncNavState();
+  }
+
+  autoSelectEntry(entry, cx) {
+    if (!entry) return;
+    this.autoSelected = true;
+    this.select(entry);
+    if (cx) this.loadDiff(cx);
   }
 
   pick(entry, cx) {
     this.picked = true;
+    this.userClosedDiffInRecent = false;
     if (this.selKey === entry.fk) {
-      this.select(null);
+      if (this.autoSelected) {
+        this.autoSelected = false;
+        this.syncNavState();
+      } else {
+        if (this.recentMode !== "all") this.userClosedDiffInRecent = true;
+        this.select(null);
+      }
     } else {
+      this.autoSelected = false;
       this.select(entry);
       this.loadDiff(cx);
     }
@@ -1690,7 +2342,7 @@ export class Panel {
 
   itemMenu(key) {
     const show = (items) => openOverlay({
-      mod: MOD, kind: "popup", width: 260, height: items.length * 29 + 10, props: { menu: items },
+      mod: MOD, kind: "popup", width: 260, height: Math.min(380, menuOverlayHeight(items)), props: { menu: items },
     });
     if (key.startsWith("ws:")) {
       const ws = this.wsBy.get(key.slice(3));
@@ -1746,7 +2398,14 @@ export class Panel {
             action: "open-diff",
             icon: "expand",
             space: this.space,
-            selection: selectionPayload(hit, this.target, this.buildSelectionBasis(hit)),
+            fk: hit.fk,
+            host: this.host ?? PX.hostKey(this.target?.on ?? null),
+            selection: selectionPayload(
+              hit,
+              this.target,
+              this.buildSelectionBasis(hit),
+              this.buildSelectionBasisMeta(hit),
+            ),
           });
         }
         items.push(
@@ -1768,9 +2427,34 @@ export class Panel {
             action: "open-diff",
             icon: "expand",
             space: this.space,
-            selection: selectionPayload(hit, this.target, this.buildSelectionBasis(hit)),
+            fk: hit.fk,
+            host: this.host ?? PX.hostKey(this.target?.on ?? null),
+            selection: selectionPayload(
+              hit,
+              this.target,
+              this.buildSelectionBasis(hit),
+              this.buildSelectionBasisMeta(hit),
+            ),
           });
         }
+        const treeFk = hit.f.depot_path ? fileKey(hit.ws.workspace_id, hit.f.depot_path) : null;
+        if (treeFk && this.fileBy.has(treeFk)) {
+          items.push({
+            label: "Reveal in All CLs",
+            action: "reveal-all-cls",
+            icon: "perforce",
+            host: this.host,
+            payload: { fk: treeFk },
+          });
+        }
+        items.push({
+          label: this.isFileReviewed(hit) ? "Unmark reviewed" : "Mark as reviewed",
+          action: "toggle-reviewed",
+          icon: "check",
+          shortcut: "v",
+          host: this.host,
+          payload: { fk: hit.fk },
+        });
         items.push(
           ...(hit.f.depot_path ? [{ label: "Copy depot path", text: hit.f.depot_path }] : []),
           ...(hit.f.rel_path ? [{ label: "Copy relative path", text: hit.f.rel_path }] : []),
@@ -1783,14 +2467,25 @@ export class Panel {
   }
 
   // Keyboard: ↑/↓ (k/j) across files, Home/End first/last, ←/→ (h/l) fold/unfold,
-  // t toggle Last Turn / All CLs, d toggle diff basis, ,/. older/newer turn,
+  // t toggle Last Turn / All CLs, T turn history picker, g agent picker, d toggle diff basis,
+  // ,/. older/newer turn, 0 latest turn, o cycle recent sort, v mark reviewed, ? shortcuts overlay,
   // a/A next/prev alert file, [/] (p/n) prev/next diff hunk, f cycle filter preset,
   // c toggle CVD, Esc close diff / return to All CLs / clear filters, Enter wide diff, r refresh.
   key(e, cx) {
     if (e.modifiers?.control || e.modifiers?.alt || e.modifiers?.platform) return;
+    if (e.key === "?" || (e.key === "/" && e.modifiers?.shift)) {
+      cx.stop_propagation();
+      this.command("shortcuts", cx);
+      return;
+    }
     if (e.key === "A" || (e.key === "a" && e.modifiers?.shift)) {
       cx.stop_propagation();
       this.command("prev_alert", cx);
+      return;
+    }
+    if (e.key === "T" || (e.key === "t" && e.modifiers?.shift)) {
+      cx.stop_propagation();
+      this.command("open_turn_picker", cx);
       return;
     }
     const map = {
@@ -1809,9 +2504,13 @@ export class Panel {
       f: "cycle_filter",
       c: "toggle_cvd",
       t: "toggle_recent",
+      g: "open_agent_picker",
       d: "toggle_basis",
       ",": "older_turn",
       ".": "newer_turn",
+      "0": "latest_turn",
+      o: "cycle_recent_sort",
+      v: "toggle_reviewed",
     };
     const c = map[e.key];
     if (!c) return;
@@ -1834,6 +2533,21 @@ export class Panel {
       this.setRecentMode(this.recentMode === "all" ? "last-turn" : "all", cx);
       return;
     }
+    if (c === "open_turn_picker") {
+      this.openTurnPicker();
+      return;
+    }
+    if (c === "open_agent_picker") {
+      const activeSpace = spaces().find((s) => s.active) ?? null;
+      const hostAgents = Recent.listHostAgents({
+        activeSpace,
+        terminals: liveTerminals(),
+        workspaces: this.tree?.workspaces ?? [],
+        pathUnder: PX.pathUnder,
+      });
+      this.openAgentPicker(hostAgents);
+      return;
+    }
     if (c === "toggle_basis") {
       if (this.selKey) this.toggleDiffBasis(cx);
       return;
@@ -1846,6 +2560,23 @@ export class Panel {
       this.stepTurn(1, cx);
       return;
     }
+    if (c === "latest_turn") {
+      this.jumpToLatestTurn(cx);
+      return;
+    }
+    if (c === "cycle_recent_sort") {
+      if (this.recentMode !== "all") this.cycleRecentSort(cx);
+      return;
+    }
+    if (c === "toggle_reviewed") {
+      if (this.recentMode === "all") return;
+      if (this.selKey) this.toggleReviewed(this.selKey, cx);
+      return;
+    }
+    if (c === "shortcuts") {
+      this.openShortcutsOverlay();
+      return;
+    }
     if (c === "expand") {
       if (this.selKey) this.expand();
       return;
@@ -1853,6 +2584,8 @@ export class Panel {
     if (c === "escape") {
       if (this.selKey) {
         this.picked = true;
+        this.autoSelected = false;
+        if (this.recentMode !== "all") this.userClosedDiffInRecent = true;
         this.select(null);
         cx.notify();
       } else if (this.recentMode !== "all") {
@@ -1902,6 +2635,8 @@ export class Panel {
         if (to === at) return;
         const entry = list[to];
         this.picked = true;
+        this.autoSelected = false;
+        this.userClosedDiffInRecent = false;
         this.select(entry);
         this.loadDiff(cx);
         this.recentScroll.scroll_to_item(to, "center");
@@ -1919,6 +2654,7 @@ export class Panel {
       if (to === at) return;
       const [row, idx] = files[to];
       this.picked = true;
+      this.autoSelected = false;
       this.select({ ws: row.ws, cl: row.cl, f: row.f, fk: row.fk });
       this.loadDiff(cx);
       this.scroll.scroll_to_item(idx, "center");
@@ -2075,7 +2811,7 @@ export class Panel {
     const added = f.added ?? 0;
     const deleted = f.deleted ?? 0;
     const hasStats = added + deleted > 0;
-    const inRecentTurn = this.isRecentFile(row.ws.workspace_id, f.rel_path, f.depot_path);
+    const inRecentTurn = this.isLatestRecentSnapshot() && this.isRecentFile(row.ws.workspace_id, f.rel_path, f.depot_path);
     const lastTurnNum = this.recentData?.turn?.logical_turn ?? null;
     const recentTip = lastTurnNum != null ? `Changed in Turn #${lastTurnNum}` : "Changed in recent turn";
 
@@ -2120,7 +2856,11 @@ export class Panel {
             .when(!dir, (e) => e.flex_1())
             .truncate().text_size(11.5).text_color(String(f.action || "").includes("delete") ? t.muted : t.foreground).child(name)))
         .when(inRecentTurn, (e) => e.child(
-          div().size(5).flex_none().rounded(3).bg(t.ansi4).tooltip(recentTip)
+          h_flex().flex_none().h(15).px(4).gap(2).items_center().rounded(4)
+            .bg(t.ansi4 + "20").text_size(9).font_semibold().text_color(t.ansi4)
+            .tooltip(recentTip)
+            .child(svg(PX.icon("clock")).size(9.5).flex_none())
+            .child(lastTurnNum != null ? `T#${lastTurnNum}` : "Δ")
         ))
         .when(outdated, (e) => e.child(mark("outdated", t.ansi3, `Out of date: have #${f.have_rev}, head #${f.head_rev}`)))
         .when(unresolved, (e) => e.child(mark("alert", t.ansi1, "Needs resolve")))
@@ -2145,17 +2885,40 @@ export class Panel {
     const dir = parts.length ? parts.join("/") + "/" : "";
     const unopened = !rf.is_opened;
     const binary = Boolean(rf.is_binary || PX.isBinary(f.file_type));
+    const outdated = !unopened && isOutdated(f);
+    const unresolved = Boolean(f.unresolved);
+    const hasLock = Boolean(f.exclusive || f.our_lock || f.other_lock);
+    const overlapCount = f.overlaps?.length ?? 0;
+    const isFallback = rf.baseline_source === "p4_have";
+    const reviewed = this.isFileReviewed(row);
     const added = rf.added ?? 0;
     const deleted = rf.deleted ?? 0;
     const hasStats = !binary && added + deleted > 0;
-    const modTime = formatRelTime(rf.modified_at_ms);
+    const modTime = Recent.formatRelativeTime(rf.modified_at_ms);
+
+    const clChange = unopened ? "" : (cl?.change || rf.cl || "default");
+    const clPillLabel = unopened ? "unopened" : (clChange === "default" ? "default" : `CL #${clChange}`);
+    const lockTip = f.other_lock
+      ? "Locked by another user"
+      : f.our_lock
+        ? "Locked by you"
+        : `Exclusive checkout (+l · ${f.file_type || "file"})`;
 
     const tip = [
       f.depot_path || f.rel_path,
-      `${f.action} · ${unopened ? "unopened (local)" : (cl?.change === "default" ? "default CL" : `CL #${cl?.change || rf.cl || "default"}`)}${rf.baseline_source ? ` · basis: ${rf.baseline_source}` : ""}`,
+      `${f.action} · ${unopened ? "unopened (local)" : (clChange === "default" ? "default CL" : `CL #${clChange}`)}${rf.baseline_source ? ` · basis: ${rf.baseline_source}` : ""}`,
       `${ws.name}${ws.p4client ? ` (${ws.p4client})` : ""}`,
       ...(modTime ? [`Modified ${modTime}`] : []),
+      ...(reviewed ? ["Marked reviewed (press v to toggle)"] : []),
+      ...(isFallback ? ["No local turn snapshot — fell back to P4 have"] : []),
+      ...(outdated ? [`Out of date: have #${f.have_rev}, head #${f.head_rev}`] : []),
+      ...(unresolved ? ["Needs resolve"] : []),
+      ...(hasLock ? [lockTip] : []),
+      ...(overlapCount > 0 ? [`Overlap with: ${f.overlaps.join(", ")}`] : []),
     ].join("\n");
+
+    const mark = (iconName, color, markTip) =>
+      div().flex_none().tooltip(markTip).child(svg(PX.icon(iconName)).size(11.5).text_color(color));
 
     return h_flex().w_full().overflow_hidden().h(RECENT_FILE_ROW).flex_none().pr(8).items_center().rounded(5).cursor_pointer()
       .when(selected, (e) => e.bg(t.selected))
@@ -2164,6 +2927,9 @@ export class Panel {
       .child(div().w(3).h_full().flex_none().when(selected, (e) => e.bg(t.ansi4)))
       .child(h_flex().flex_1().min_w(0).pl(7).gap(5).items_center()
         .child(PX.actionBadge(f.action, t))
+        .when(reviewed, (e) => e.child(
+          div().flex_none().tooltip("Reviewed (v to unmark)").child(svg(PX.icon("check")).size(11).text_color(t.ansi2))
+        ))
         .child(h_flex().flex_1().min_w(0).overflow_hidden().items_center()
           .when(Boolean(dir), (e) => e.child(
             div().min_w(0).flex_shrink(1).truncate().text_ellipsis_start().text_size(11.5).text_color(t.dim).child(dir)
@@ -2172,8 +2938,33 @@ export class Panel {
             .when(Boolean(dir), (e) => e.flex_shrink(0).max_w(180))
             .when(!dir, (e) => e.flex_1())
             .truncate().text_size(11.5).text_color(String(f.action || "").includes("delete") ? t.muted : t.foreground).child(name)))
-        .when(unopened, (e) => e.child(
-          div().flex_none().px(4).py(0.5).rounded(4).bg(t.ansi3 + "22").text_size(9.5).font_semibold().text_color(t.ansi3).child("unopened")
+        .when(this.recentHasMultiWs && Boolean(ws.name), (e) => e.child(
+          div().flex_none().px(4).py(0.5).rounded(4).bg(t.raised).border_1().border_color(t.border)
+            .text_size(9.5).text_color(t.muted).child(ws.name)
+        ))
+        .child(div().flex_none().px(4).py(0.5).rounded(4).text_size(9.5)
+          .when(unopened, (p) => p.bg(t.ansi3 + "22").font_semibold().text_color(t.ansi3))
+          .when(!unopened && clChange === "default", (p) => p.bg(t.raised).text_color(t.dim))
+          .when(!unopened && clChange !== "default", (p) => p.bg(t.ansi4 + "1c").text_color(t.ansi4))
+          .child(clPillLabel))
+        .when(outdated, (e) => e.child(mark("outdated", t.ansi3, `Out of date: have #${f.have_rev}, head #${f.head_rev}`)))
+        .when(unresolved, (e) => e.child(mark("alert", t.ansi1, "Needs resolve")))
+        .when(hasLock, (e) => e.child(mark("lock", f.other_lock ? t.ansi1 : t.ansi3, lockTip)))
+        .when(overlapCount > 0, (e) => e.child(
+          h_flex().flex_none().gap(2).items_center().text_size(10).font_semibold().text_color(t.ansi1)
+            .tooltip(`Overlap with: ${f.overlaps.join(", ")}`)
+            .child(svg(PX.icon("users")).size(11.5))
+            .child(String(overlapCount))
+        ))
+        .when(isFallback, (e) => e.child(
+          h_flex().flex_none().h(15).px(4).gap(2).items_center().rounded(4)
+            .bg(t.ansi3 + "22").text_size(9).font_semibold().text_color(t.ansi3)
+            .tooltip("No local turn snapshot — fell back to P4 have")
+            .child(svg(PX.icon("clock")).size(9.5).flex_none())
+            .child("P4~")
+        ))
+        .when(Boolean(modTime), (e) => e.child(
+          div().flex_none().text_size(9.5).text_color(t.dim).child(modTime)
         ))
         .when(binary, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child("bin")))
         .when(!binary, (e) => e
@@ -2182,27 +2973,47 @@ export class Panel {
   }
 
   renderModeStrip(t) {
-    const modes = recentModes();
+    const modes = Recent.RECENT_MODES;
     const agent = this.activeAgent;
-    const dotColor = agent
+    const activeSpace = spaces().find((s) => s.active) ?? null;
+    const hostAgents = Recent.listHostAgents({
+      activeSpace,
+      terminals: liveTerminals(),
+      workspaces: this.tree?.workspaces ?? [],
+      pathUnder: PX.pathUnder,
+    });
+    const agentIdx = agent ? hostAgents.findIndex((a) => a.full === agent.full) : -1;
+
+    const isLatestRecentSnapshot = this.isLatestRecentSnapshot();
+    const availTurns = Array.isArray(this.recentData?.available_turns) ? this.recentData.available_turns : [];
+    const lastTurnFileCount = isLatestRecentSnapshot
+      ? (this.recentData?.turn?.file_count ?? this.recentData?.files?.length ?? 0)
+      : (this.recentMode === "last-turn" && availTurns.length > 0
+          ? (availTurns[0]?.file_count ?? 0)
+          : 0);
+    const agentWorking = agent?.status === "working";
+
+    const agentStatusIcon = agent
       ? (agent.status === "working"
-        ? t.ansi4
+        ? svg(PX.icon("spinner")).size(10).spin(900).flex_none().text_color(t.ansi4)
         : agent.status === "blocked"
-          ? t.ansi3
+          ? svg(PX.icon("lock")).size(10).flex_none().text_color(t.ansi3)
           : agent.status === "error"
-            ? t.ansi1
-            : t.ansi2)
-      : t.dim;
+            ? svg(PX.icon("alert")).size(10).flex_none().text_color(t.ansi1)
+            : svg(PX.icon("check")).size(10).flex_none().text_color(t.ansi2))
+      : null;
     const agentShort = agent ? String(agent.agent || agent.name || "agent").split(/[\s/\\]/)[0] : "";
-    const chipLabel = agent ? `${agentShort} · ${agent.localId}` : "";
+    const multiSuffix = hostAgents.length > 1 && agentIdx >= 0 ? ` (${agentIdx + 1}/${hostAgents.length})` : "";
+    const chipLabel = agent ? `${agentShort} · ${agent.localId}${multiSuffix}` : "";
     const agentTip = agent
       ? [
           `${agent.agent || agent.name || "agent"} (${agent.full})`,
           `status: ${agent.status || "idle"}${agent.turn ? ` · turn #${agent.turn}` : ""}`,
           ...(agent.workspaceName ? [`workspace: ${agent.workspaceName}`] : []),
           ...(agent.cwd ? [`cwd: ${agent.cwd}`] : []),
+          ...(this.pinnedAgentAddr ? ["Pinned (click to unpin or switch agent)"] : []),
           ...(this.checkpointError ? [`Checkpoint warning: ${this.checkpointError}`] : []),
-          "Click to cycle live agents on this host",
+          "Click to choose agent or restore auto-latch",
         ].join("\n")
       : "";
 
@@ -2217,22 +3028,58 @@ export class Panel {
         h_flex().id("px-mode-scroll").flex_1().min_w(0).h_full().gap(3).items_center().overflow_x_scrollbar()
           .children(modes.map((mode) => {
             const on = this.recentMode === mode;
-            return h_flex().id(`px-mode-${mode}`).h(20).px(6).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+            const isLastTurn = mode === "last-turn";
+            return h_flex().id(`px-mode-${mode}`).h(20).px(6).gap(4).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
               .when(on, (e) => e.bg(t.selected).font_semibold().text_color(t.foreground))
               .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
               .tooltip(modeTip(mode))
               .on_click((_e, cx) => this.setRecentMode(mode, cx))
-              .child(recentModeLabel(mode));
+              .when(isLastTurn && agentWorking, (e) => e.child(
+                svg(PX.icon("spinner")).size(10).spin(900).flex_none().text_color(t.ansi4)
+              ))
+              .child(recentModeLabel(mode))
+              .when(isLastTurn && lastTurnFileCount > 0, (e) => e.child(
+                div().px(3.5).rounded(4)
+                  .bg((on ? t.ansi4 : t.muted) + "24")
+                  .text_size(9).font_semibold()
+                  .text_color(on ? t.ansi4 : t.muted)
+                  .child(String(lastTurnFileCount))
+              ));
           }))
       )
       .when(Boolean(agent), (e) => e.child(
-        h_flex().id("px-agent-chip").h(20).px(6).gap(4).flex_none().max_w(128).items_center().rounded(5).cursor_pointer()
-          .border_1().border_color(this.pinnedAgentAddr ? t.ansi4 + "88" : t.border).bg(t.background)
+        h_flex().id("px-agent-chip").h(20).px(6).gap(4).flex_none().max_w(152).items_center().rounded(5).cursor_pointer()
+          .border_1().border_color(this.checkpointError ? t.ansi3 + "88" : (this.pinnedAgentAddr ? t.ansi4 + "88" : t.border))
+          .bg(t.background)
           .hover((s) => s.bg(t.hover))
           .tooltip(agentTip)
-          .on_click((_e, cx) => this.cycleAgent(cx))
-          .child(div().size(6).flex_none().rounded(3).bg(dotColor))
+          .on_click(() => this.openAgentPicker(hostAgents))
+          .child(agentStatusIcon)
+          .when(Boolean(this.checkpointError), (el) => el.child(
+            svg(PX.icon("alert")).size(10).flex_none().text_color(t.ansi3)
+          ))
           .child(div().min_w(0).truncate().text_size(10).text_color(t.foreground).child(chipLabel))
+          .child(svg(PX.icon("chevron-down")).size(9.5).flex_none().text_color(t.dim))
+      ))
+      .when(!agent && Boolean(this.checkpointError), (e) => e.child(
+        h_flex().id("px-checkpoint-warn").h(20).px(6).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
+          .border_1().border_color(t.ansi3 + "88").bg(t.ansi3 + "1a")
+          .hover((s) => s.bg(t.ansi3 + "2c"))
+          .tooltip(`Checkpoint warning: ${this.checkpointError}\nClick to dismiss`)
+          .on_click((_e, cx) => {
+            this.checkpointError = null;
+            cx.notify();
+          })
+          .child(svg(PX.icon("alert")).size(10).flex_none().text_color(t.ansi3))
+          .child(div().text_size(10).font_semibold().text_color(t.ansi3).child("Checkpoint err"))
+          .child(svg(PX.icon("x")).size(9.5).flex_none().text_color(t.ansi3))
+      ))
+      .when(!agent && this.recentMode !== "all", (e) => e.child(
+        h_flex().id("px-no-agent-chip").h(20).px(6).gap(4).flex_none().items_center().rounded(5)
+          .border_1().border_color(t.border).bg(t.background)
+          .tooltip("No active agent detected on this host.\nStart a Herdr agent terminal (OSC 7501 / hc) in a registered workspace to latch automatically.")
+          .child(svg(PX.icon("clock")).size(10).flex_none().text_color(t.dim))
+          .child(div().text_size(10).text_color(t.dim).child("No active agent"))
       ));
   }
 
@@ -2242,37 +3089,82 @@ export class Panel {
     const fileCount = files.length;
     const totalAdded = files.reduce((s, f) => s + (f.added ?? 0), 0);
     const totalDeleted = files.reduce((s, f) => s + (f.deleted ?? 0), 0);
-    const turn = this.recentMode === "last-turn" ? (data?.turn ?? null) : null;
     const availTurns = Array.isArray(data?.available_turns) ? data.available_turns : [];
+    let turn = this.recentMode === "last-turn" ? (data?.turn ?? null) : null;
+    let isSwitchingTurn = false;
+    if (this.recentMode === "last-turn" && this.recentBusy) {
+      if (this.recentTurnId !== null && this.recentTurnId !== turn?.id) {
+        const targetTurn = availTurns.find((x) => x.id === this.recentTurnId);
+        if (targetTurn) {
+          turn = targetTurn;
+          isSwitchingTurn = true;
+        }
+      } else if (this.recentTurnId === null && availTurns.length > 0 && turn && turn.id !== availTurns[0].id) {
+        turn = availTurns[0];
+        isSwitchingTurn = true;
+      }
+    }
+    const displayFileCount = isSwitchingTurn
+      ? (turn?.file_count != null ? turn.file_count : null)
+      : fileCount;
+    const displayAdded = isSwitchingTurn ? 0 : totalAdded;
+    const displayDeleted = isSwitchingTurn ? 0 : totalDeleted;
+    const pos = turn
+      ? Recent.describeTurnPosition(turn, availTurns)
+      : {
+          index: -1,
+          total: availTurns.length,
+          positionLabel: "",
+          isLatest: this.recentTurnId === null,
+          isHistorical: this.recentTurnId !== null,
+          statusLabel: "Done",
+          isLive: false,
+        };
+    const isHistorical = Boolean(turn && (this.recentTurnId !== null || pos.isHistorical));
     const showSteppers = Boolean(turn) && availTurns.length > 1;
-    const curIdx = turn ? availTurns.findIndex((x) => x.id === turn.id) : -1;
+    const curIdx = pos.index >= 0 ? pos.index : (turn ? availTurns.findIndex((x) => x.id === turn.id) : -1);
     const hasOlder = curIdx >= 0 && curIdx < availTurns.length - 1;
     const hasNewer = curIdx > 0;
+    const { reviewedCount } = this.reviewedProgress();
+    const allReviewed = fileCount > 0 && reviewedCount === fileCount;
 
     let labelEl;
     if (turn) {
-      const relTime = formatRelTime(turn.ended_at_ms ?? turn.started_at_ms);
+      const relTime = Recent.formatRelativeTime(turn.ended_at_ms ?? turn.started_at_ms);
+      const posPart = availTurns.length > 1 && pos.positionLabel ? ` · ${pos.positionLabel}` : "";
+      const agentMeta = [turn.agent_name, turn.terminal_id].filter(Boolean).join(" · ");
+      const agentPart = agentMeta ? ` (${agentMeta})` : "";
+      let inner;
+      let tip;
       if (turn.status === "working") {
-        labelEl = h_flex().flex_1().min_w(0).gap(4).items_center()
-          .child(div().size(6).flex_none().rounded(3).bg(t.ansi4))
+        tip = `Turn #${turn.logical_turn}${posPart} is currently running${agentPart}${availTurns.length > 0 ? "\nClick to open turn history" : ""}`;
+        inner = h_flex().min_w(0).gap(4).items_center()
+          .child(svg(PX.icon("spinner")).size(10).spin(900).flex_none().text_color(t.ansi4))
           .child(div().min_w(0).truncate().text_size(10.5).font_semibold().text_color(t.ansi4)
-            .tooltip(`Turn #${turn.logical_turn} is currently running (${turn.agent_name} · ${turn.terminal_id})`)
-            .child(`Turn #${turn.logical_turn} · Live (working)`));
+            .child(`Turn #${turn.logical_turn}${posPart} · Live`));
       } else if (turn.status === "blocked") {
-        labelEl = h_flex().flex_1().min_w(0).gap(4).items_center()
-          .child(div().size(6).flex_none().rounded(3).bg(t.ansi3))
+        tip = `Turn #${turn.logical_turn}${posPart} awaiting approval${agentPart}${availTurns.length > 0 ? "\nClick to open turn history" : ""}`;
+        inner = h_flex().min_w(0).gap(4).items_center()
+          .child(svg(PX.icon("lock")).size(10).flex_none().text_color(t.ansi3))
           .child(div().min_w(0).truncate().text_size(10.5).font_semibold().text_color(t.ansi3)
-            .tooltip(`Turn #${turn.logical_turn} awaiting approval (${turn.agent_name} · ${turn.terminal_id})`)
-            .child(`Turn #${turn.logical_turn} · Blocked (awaiting approval)`));
+            .child(`Turn #${turn.logical_turn}${posPart} · Blocked`));
       } else {
-        const text = `Turn #${turn.logical_turn}${relTime ? ` · ${relTime}` : ""}`;
-        labelEl = div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted)
-          .tooltip(`${text} (${turn.agent_name} · ${turn.terminal_id})`)
-          .child(text);
+        const text = `Turn #${turn.logical_turn}${posPart}${relTime ? ` · ${relTime}` : ""}`;
+        tip = `${text}${agentPart}${availTurns.length > 0 ? "\nClick to open turn history" : ""}`;
+        inner = div().min_w(0).truncate().text_size(10.5).text_color(t.muted).child(text);
       }
+
+      labelEl = availTurns.length > 0
+        ? h_flex().id("px-turn-picker-trigger").flex_1().min_w(0).h(20).px(4).gap(3).items_center().rounded(4).cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .tooltip(tip)
+            .on_click(() => this.openTurnPicker())
+            .child(inner)
+            .when(availTurns.length > 1, (e) => e.child(svg(PX.icon("chevron-down")).size(10).flex_none().text_color(t.dim)))
+        : h_flex().flex_1().min_w(0).items_center().tooltip(tip).child(inner);
     } else {
       const effWin = data?.effective_window || this.recentMode;
-      const winLabel = typeof Recent !== "undefined" ? Recent.formatBasisLabel(effWin) : recentModeLabel(effWin);
+      const winLabel = Recent.formatBasisLabel(effWin);
       const fallbackNote = data?.fallback_note || "";
       labelEl = h_flex().flex_1().min_w(0).gap(4).items_center()
         .child(svg(PX.icon("clock")).size(11).flex_none().text_color(t.dim))
@@ -2281,27 +3173,65 @@ export class Panel {
           .child(fallbackNote ? `${winLabel} · ${fallbackNote}` : winLabel));
     }
 
-    return h_flex().id("px-turn-bar").h(26).flex_none().px(8).gap(5).items_center().border_b(1).border_color(t.border).bg(t.raised)
+    return h_flex().id("px-turn-bar").h(26).flex_none().px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.raised)
       .when(showSteppers, (e) => e
         .child(div().id("px-turn-older").size(18).flex_none().flex().items_center().justify_center().rounded(4)
-          .text_size(9.5)
-          .when(hasOlder, (b) => b.cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .border_1()
+          .when(hasOlder, (b) => b.cursor_pointer().border_color(t.border).bg(t.background).text_color(t.foreground)
+            .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.stepTurn(-1, cx)))
-          .when(!hasOlder, (b) => b.text_color(t.dim))
-          .tooltip("Older turn (,)")
-          .child("◀"))
+          .when(!hasOlder, (b) => b.border_color(t.border + "55").text_color(t.dim).opacity(0.45))
+          .tooltip(hasOlder ? "Older turn (,)" : "At oldest recorded turn")
+          .child(svg(PX.icon("chevron-left")).size(11.5)))
         .child(div().id("px-turn-newer").size(18).flex_none().flex().items_center().justify_center().rounded(4)
-          .text_size(9.5)
-          .when(hasNewer, (b) => b.cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .border_1()
+          .when(hasNewer, (b) => b.cursor_pointer().border_color(t.border).bg(t.background).text_color(t.foreground)
+            .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.stepTurn(1, cx)))
-          .when(!hasNewer, (b) => b.text_color(t.dim))
-          .tooltip("Newer turn (.)")
-          .child("▶")))
+          .when(!hasNewer, (b) => b.border_color(t.border + "55").text_color(t.dim).opacity(0.45))
+          .tooltip(hasNewer ? "Newer turn (.)" : "At latest turn")
+          .child(svg(PX.icon("chevron-right")).size(11.5))))
       .child(labelEl)
-      .when(this.recentBusy && !data, (e) => e.child(svg(PX.icon("spinner")).size(11).spin(900).flex_none().text_color(t.dim)))
+      .when(isHistorical, (e) => e
+        .child(h_flex().id("px-turn-historical").h(18).px(5).gap(3).flex_none().items_center().rounded(4)
+          .bg(t.ansi5 + "22").text_size(9.5).font_semibold().text_color(t.ansi5)
+          .tooltip("Inspecting a historical turn snapshot — press 0 or click Latest to return")
+          .child(svg(PX.icon("clock")).size(10).flex_none())
+          .child("Historical"))
+        .child(h_flex().id("px-turn-latest").h(18).px(5).flex_none().items_center().rounded(4).cursor_pointer()
+          .bg(t.ansi4 + "22").border_1().border_color(t.ansi4 + "66")
+          .text_size(9.5).font_semibold().text_color(t.ansi4)
+          .hover((s) => s.bg(t.ansi4 + "33"))
+          .tooltip("Jump back to latest turn (0)")
+          .on_click((_e, cx) => this.jumpToLatestTurn(cx))
+          .child("Latest")))
+      .when(this.recentBusy, (e) => e.child(
+        div().id("px-turn-loading").flex_none().flex().items_center()
+          .tooltip("Refreshing turn snapshot…")
+          .child(svg(PX.icon("spinner")).size(11).spin(900).flex_none().text_color(t.ansi4))
+      ))
+      .when(!isSwitchingTurn && fileCount > 0 && reviewedCount > 0, (e) => e.child(
+        h_flex().id("px-reviewed-progress").h(18).px(5).gap(3).flex_none().items_center().rounded(4)
+          .border_1()
+          .when(allReviewed, (p) => p.bg(t.ansi2 + "22").border_color(t.ansi2 + "66").text_color(t.ansi2).font_semibold())
+          .when(!allReviewed, (p) => p.bg(t.background).border_color(t.border).text_color(t.muted))
+          .text_size(9.5)
+          .tooltip(allReviewed ? "All files in this view marked reviewed" : `${reviewedCount} of ${fileCount} files reviewed (press v to toggle)`)
+          .child(svg(PX.icon("check")).size(10).flex_none())
+          .child(`${reviewedCount}/${fileCount}`)
+      ))
+      .when(!isSwitchingTurn && fileCount > 0, (e) => e.child(
+        h_flex().id("px-recent-sort").h(18).px(5).flex_none().items_center().rounded(4).cursor_pointer()
+          .border_1().border_color(t.border).bg(t.background)
+          .text_size(9.5).text_color(t.muted)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Sort files: Alerts/Recent → CL / Path → Largest Δ (o)")
+          .on_click((_e, cx) => this.cycleRecentSort(cx))
+          .child(recentSortLabel(this.recentSort))
+      ))
       .child(h_flex().flex_none().gap(4).items_center()
-        .child(div().flex_none().text_size(10).text_color(t.muted).child(`${fileCount}f`))
-        .children(PX.statChips(totalAdded, totalDeleted, t, c)));
+        .child(div().flex_none().text_size(10).text_color(t.muted).child(displayFileCount != null ? `${displayFileCount}f` : "…"))
+        .children(PX.statChips(displayAdded, displayDeleted, t, c)));
   }
 
   renderRecentEmpty(t) {
@@ -2328,7 +3258,7 @@ export class Panel {
 
     if (this.recentMode === "last-turn") {
       if (turn) {
-        const relTime = formatRelTime(turn.ended_at_ms ?? turn.started_at_ms);
+        const relTime = Recent.formatRelativeTime(turn.ended_at_ms ?? turn.started_at_ms);
         const headline = turn.is_live
           ? `Turn #${turn.logical_turn} is active with no file edits yet`
           : `Turn #${turn.logical_turn} completed${relTime ? ` ${relTime}` : ""} with no file edits`;
@@ -2345,9 +3275,7 @@ export class Panel {
               .bg(t.selected).border_1().border_color(t.border).text_size(10.5).font_semibold().text_color(t.foreground)
               .hover((s) => s.bg(t.hover))
               .on_click((_e, cx) => {
-                this.recentTurnId = earlierWithEdits.id;
-                this.refreshRecent(cx, true);
-                cx.notify();
+                this.selectTurnById(earlierWithEdits.id, cx);
               })
               .child(`Jump to Turn #${earlierWithEdits.logical_turn} (${earlierWithEdits.file_count} file${earlierWithEdits.file_count === 1 ? "" : "s"})`)
           ))
@@ -2544,17 +3472,53 @@ export class Panel {
     if (f.unresolved) flags.push("Needs resolve");
     if ((f.overlaps?.length ?? 0) > 0) flags.push(`Overlaps: ${f.overlaps.join(", ")}`);
 
+    const selBasis = this.availableRecentBasis(sel);
+    const showingRecentBasis = Boolean(selBasis) && this.diffBasisMode !== "p4_have";
     const isDiffErr = Boolean(this.diff.error || this.diff.note?.startsWith("Cannot load"));
     const headline = this.diff.isBinary
       ? "Binary file — text diff unavailable"
-      : (this.diff.note || (!isOpened ? "No content changes in this turn/window" : "No content changes against have revision"));
+      : (this.diff.note || (
+          selBasis && showingRecentBasis
+            ? `No content changes in ${selBasis.label}`
+            : (!isOpened ? "No content changes recorded for this unopened local file." : "No content changes against have revision")
+        ));
     const statusIcon = this.diff.isBinary ? "lock" : (isDiffErr ? "alert" : "perforce");
     const statusColor = isDiffErr ? t.ansi1 : t.dim;
+    const switchBasisLabel = selBasis
+      ? (showingRecentBasis
+        ? (isOpened ? "Compare against P4 Have" : "Show Full File")
+        : `Switch to Δ ${selBasis.label}`)
+      : null;
 
     return v_flex().p(12).gap(8)
       .child(h_flex().gap(6).items_center()
         .child(svg(PX.icon(statusIcon)).size(13).flex_none().text_color(statusColor))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.foreground).child(headline)))
+      .when(isDiffErr, (e) => e.child(
+        h_flex().gap(6).items_center()
+          .child(h_flex().id("px-diff-empty-retry").h(24).px(8).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
+            .bg(t.selected).border_1().border_color(t.border)
+            .text_size(10.5).font_semibold().text_color(t.foreground)
+            .hover((s) => s.bg(t.hover))
+            .tooltip("Retry loading diff")
+            .on_click((_e, cx) => {
+              this.diff = emptyDiff(true);
+              this.loadDiff(cx);
+              cx.notify();
+            })
+            .child(svg(PX.icon("refresh")).size(11).flex_none())
+            .child("Retry"))
+      ))
+      .when(!isDiffErr && Boolean(switchBasisLabel) && !this.diff.isBinary, (e) => e.child(
+        h_flex().gap(6).items_center()
+          .child(h_flex().id("px-diff-empty-switch-basis").h(24).px(8).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
+            .bg(t.selected).border_1().border_color(t.border)
+            .text_size(10.5).font_semibold().text_color(t.foreground)
+            .hover((s) => s.bg(t.hover))
+            .tooltip(`${switchBasisLabel} (d)`)
+            .on_click((_e, cx) => this.toggleDiffBasis(cx))
+            .child(switchBasisLabel))
+      ))
       .child(v_flex().px(10).py(8).gap(4).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(10.5)
         .child(h_flex().gap(8).items_center()
           .child(div().text_color(t.muted).child(`Action: ${f.action}`))
@@ -2566,90 +3530,55 @@ export class Panel {
         .child(div().text_color(t.dim).truncate().tooltip(displayPath).child(displayPath)));
   }
 
-  render(cx) {
-    this.pullSharedPrefs();
-    const activeSpace = spaces().find((s) => s.active) ?? null;
-    const nextTarget = PX.activeTarget(activeSpace, this.target);
-    const nextHost = PX.hostKey(nextTarget?.on ?? null);
-    const hostChanged = this.host === null || nextHost !== this.host;
-    if (!hostChanged) {
-      this.syncSpaceContext(activeSpace, nextTarget);
-    }
-    const idle = !this.busy && Date.now() - this.lastPoll;
-    if (
-      this.isShown() &&
-      (
-        !this.visible ||
-        hostChanged ||
-        (!this.loaded && idle > 2000) ||
-        (this.isActive() && idle > POLL_MS)
-      )
-    ) {
-      this.tick(cx, false);
-    }
-
-    const t = theme();
-    const c = PX.palette(settings().dark !== false, this.cvd ? "cvd" : "default");
-    const workspaces = this.tree?.workspaces ?? [];
-    const overlaps = this.tree?.active_overlaps ?? [];
-    const approvals = this.tree?.pending_approvals ?? [];
-    const totalFiles = workspaces.reduce((acc, w) => acc + (w.opened_total ?? 0), 0);
-    const sel = this.getEntry(this.selKey);
-    const inRecentView = this.recentMode !== "all";
-    const activeFilters = this.hasActiveFilters();
-    const showModeStrip = this.loaded;
-    const showWsStrip = this.loaded && !inRecentView && workspaces.length > 1;
-    const showFacetStrip = this.loaded && !inRecentView && (totalFiles > 0 || activeFilters);
-    const showTurnBar = this.loaded && inRecentView;
-    const actionErr = shared(ACTION_ERROR);
-    const actionErrorMsg = actionErr?.message ? String(actionErr.message) : null;
-    if ((actionErr?.at ?? 0) !== this.lastActionErrorAt) {
-      this.lastActionErrorAt = actionErr?.at ?? 0;
-    }
-    const alerts = this.renderAlerts(overlaps, approvals, t);
-    const alertOverhead = alerts ? alerts.height : 0;
-    const diffHeaderOverhead = sel ? 32 : 0;
-    const diffNoteOverhead = sel && this.diff.note && this.diff.rows.length > 0 ? 24 : 0;
-
-    const overhead = 40
-      + (showModeStrip ? 28 : 0)
-      + (showWsStrip ? 28 : 0)
-      + (showFacetStrip ? 28 : 0)
-      + (showTurnBar ? 26 : 0)
-      + (this.error ? 28 : 0)
-      + (actionErrorMsg ? 28 : 0)
-      + alertOverhead
-      + diffHeaderOverhead
-      + diffNoteOverhead;
-    const avail = Math.max(200, this.size.height - overhead);
-    const activeSizes = inRecentView ? this.recentSizes : this.sizes;
-    const listContent = activeSizes.reduce((a, b) => a + b, 0) + 8;
-    const splitRatio = this.tallDiff ? 0.26 : 0.45;
-    const minList = this.tallDiff ? 84 : 110;
-    const listH = sel ? Math.max(minList, Math.min(listContent, Math.max(minList + 12, Math.round(avail * splitRatio)))) : null;
-
-    const useEntryStats = this.diff.loading || (this.diff.meta == null && !this.diff.rows.length);
-    const selAdded = useEntryStats ? (sel?.f?.added ?? 0) : (this.diff.added ?? 0);
-    const selDeleted = useEntryStats ? (sel?.f?.deleted ?? 0) : (this.diff.deleted ?? 0);
-    const selPathStr = sel ? (sel.f.rel_path || sel.f.depot_path || "") : "";
-    const selName = selPathStr ? selPathStr.split("/").pop() : "";
-    const selIsOpened = sel ? (sel.isOpened !== false && sel.f?.is_opened !== false && Boolean(sel.f?.depot_path)) : true;
-    const altBasisLabel = selIsOpened ? "P4 Have" : "Full File";
-    const selBasis = sel ? this.availableRecentBasis(sel) : null;
-    const showingRecentBasis = Boolean(selBasis) && this.diffBasisMode !== "p4_have";
-    const basisPillLabel = selBasis ? (showingRecentBasis ? `Δ ${selBasis.label}` : altBasisLabel) : "";
-    const hunkCount = this.diff.hunkIndices.length;
-    const hunkPos = hunkCount > 0 ? Math.max(1, this.diff.hunkCursor + 1) : 0;
+  renderHeader(t, workspaces, totalFiles, inRecentView) {
     const allFolded = this.allCollapsed();
     const spinning = this.manual || (this.busy && !this.loaded);
-    const counts = this.filterCounts;
-    const nonWsFilterActive = this.kindFilter.size > 0 || this.statusFilter.size > 0 || this.actionFilter.size > 0;
-    const showActionEdit = counts.action.edit > 0 || this.actionFilter.has("edit");
-    const showActionAdd = counts.action.add > 0 || this.actionFilter.has("add");
-    const showActionDelete = counts.action.delete > 0 || this.actionFilter.has("delete");
-    const showActionMove = counts.action.move > 0 || this.actionFilter.has("move");
-    const hasActionPills = showActionEdit || showActionAdd || showActionDelete || showActionMove;
+    return h_flex().h(40).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(svg(PX.icon("perforce")).size(14).flex_none().text_color(t.ansi4))
+      .child(div().flex_none().font_semibold().text_size(12.5).child("P4 Sidecar"))
+      .when(Boolean(this.host), (e) => e.child(
+        div().flex_none().px(5).py(1).rounded(4).bg(t.ansi4 + "20").text_size(10).font_semibold().text_color(t.ansi4).child(this.host)
+      ))
+      .when(this.loaded, (e) => e.child(
+        div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted)
+          .child(`${workspaces.length} ws · ${totalFiles}f`)
+      ))
+      .child(div().flex_1())
+      .when(!inRecentView && workspaces.length > 0, (e) => e.child(
+        this.iconButton(
+          "px-fold-all",
+          allFolded ? "unfold" : "fold",
+          allFolded ? "Expand all workspaces and changelists" : "Collapse all workspaces",
+          (_e, cx) => this.toggleAllFold(cx),
+          t,
+        )
+      ))
+      .child(this.iconButton(
+        "px-shortcuts-btn",
+        "help",
+        "Keyboard shortcuts (?)",
+        () => this.openShortcutsOverlay(),
+        t,
+      ))
+      .child(this.iconButton(
+        "px-cvd-toggle",
+        "eye",
+        this.cvd ? "Colorblind-safe diff palette (Blue/Amber) — click for default" : "Switch to colorblind-safe diff palette (Blue/Amber)",
+        (_e, cx) => this.toggleCvd(cx),
+        t,
+        { active: this.cvd, activeColor: t.ansi4 },
+      ))
+      .child(this.iconButton(
+        "px-refresh",
+        spinning ? "spinner" : "refresh",
+        "Refresh all workspaces (r)",
+        (_e, cx) => { this.manual = true; this.tick(cx, true); cx.notify(); },
+        t,
+        { spin: spinning ? 900 : 0 },
+      ));
+  }
 
+  renderWsStrip(t, workspaces, counts, nonWsFilterActive) {
     const wsPill = (ws) => {
       const on = this.wsFilter.has(ws.workspace_id);
       const isCurrent = Boolean(this.activeWsId) && this.activeWsId === ws.workspace_id;
@@ -2664,10 +3593,32 @@ export class Panel {
         .when(dimmed, (e) => e.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.muted)))
         .tooltip(tip)
         .on_click((_e, cx) => this.toggleWsFilter(ws.workspace_id, cx))
-        .when(meta.hasOverlaps, (e) => e.child(div().size(5).flex_none().rounded(3).bg(t.ansi1)))
+        .when(meta.hasOverlaps, (e) => e.child(svg(PX.icon("users")).size(10).flex_none().text_color(t.ansi1)))
         .child(ws.name)
         .child(div().text_size(9.5).text_color(on ? t.muted : t.dim).child(String(countNum)));
     };
+
+    return h_flex().id("px-ws-strip").h(28).flex_none().px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.raised)
+      .child(
+        h_flex().id("px-ws-scroll").flex_1().min_w(0).h_full().gap(4).items_center().overflow_x_scrollbar()
+          .child(
+            h_flex().id("px-ws-pill-all").h(20).px(6).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+              .when(this.wsFilter.size === 0, (el) => el.bg(t.selected).font_semibold().text_color(t.foreground))
+              .when(this.wsFilter.size > 0, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+              .tooltip("Show all workspaces")
+              .on_click((_e, cx) => this.clearWsFilter(cx))
+              .child("All")
+          )
+          .children(workspaces.map(wsPill))
+      );
+  }
+
+  renderFacetStrip(t, counts, activeFilters) {
+    const showActionEdit = counts.action.edit > 0 || this.actionFilter.has("edit");
+    const showActionAdd = counts.action.add > 0 || this.actionFilter.has("add");
+    const showActionDelete = counts.action.delete > 0 || this.actionFilter.has("delete");
+    const showActionMove = counts.action.move > 0 || this.actionFilter.has("move");
+    const hasActionPills = showActionEdit || showActionAdd || showActionDelete || showActionMove;
 
     const facetPill = (id, label, count, on, onClick, opts = {}) => {
       const dimmed = !on && count === 0;
@@ -2688,232 +3639,264 @@ export class Panel {
         ));
     };
 
+    return h_flex().id("px-facet-strip").h(28).flex_none().px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.raised)
+      .child(
+        h_flex().id("px-facet-scroll").flex_1().min_w(0).h_full().gap(3).items_center().overflow_x_scrollbar()
+          .child(facetPill("px-filter-alerts", "Alerts", counts.status.alerts, this.statusFilter.has("alerts"), (_e, cx) => this.toggleStatusFilter("alerts", cx), { alertBadge: true, badgeColor: t.ansi1 }))
+          .child(facetPill("px-filter-overlaps", "Overlaps", counts.status.overlaps, this.statusFilter.has("overlaps"), (_e, cx) => this.toggleStatusFilter("overlaps", cx), { alertBadge: true, badgeColor: t.ansi1 }))
+          .child(facetPill("px-filter-locked", "Locks", counts.status.locked, this.statusFilter.has("locked"), (_e, cx) => this.toggleStatusFilter("locked", cx), { alertBadge: true, badgeColor: t.ansi3 }))
+          .child(facetPill("px-filter-outdated", "Outdated", counts.status.outdated, this.statusFilter.has("outdated"), (_e, cx) => this.toggleStatusFilter("outdated", cx), { alertBadge: true, badgeColor: t.ansi3 }))
+          .when(counts.status.unresolved > 0 || this.statusFilter.has("unresolved"), (el) => el.child(
+            facetPill("px-filter-unresolved", "Unresolved", counts.status.unresolved, this.statusFilter.has("unresolved"), (_e, cx) => this.toggleStatusFilter("unresolved", cx), { alertBadge: true, badgeColor: t.ansi1 })
+          ))
+          .when(counts.status.binary > 0 || this.statusFilter.has("binary"), (el) => el.child(
+            facetPill("px-filter-binary", "Binary", counts.status.binary, this.statusFilter.has("binary"), (_e, cx) => this.toggleStatusFilter("binary", cx))
+          ))
+          .child(div().w(1).h(14).mx(2).flex_none().bg(t.border))
+          .child(facetPill("px-filter-work", "Work", counts.kind.work, this.kindFilter.has("work"), (_e, cx) => this.toggleKindFilter("work", cx)))
+          .child(facetPill("px-filter-review", "Review", counts.kind.review, this.kindFilter.has("review"), (_e, cx) => this.toggleKindFilter("review", cx), { activeColor: t.ansi5 }))
+          .child(facetPill("px-filter-shelved", "Shelved", counts.kind.shelved, this.kindFilter.has("shelved"), (_e, cx) => this.toggleKindFilter("shelved", cx)))
+          .when(counts.kind.default > 0 || this.kindFilter.has("default"), (el) => el.child(
+            facetPill("px-filter-default", "Default", counts.kind.default, this.kindFilter.has("default"), (_e, cx) => this.toggleKindFilter("default", cx))
+          ))
+          .when(hasActionPills, (el) => el
+            .child(div().w(1).h(14).mx(2).flex_none().bg(t.border))
+            .when(showActionEdit, (a) => a.child(
+              facetPill("px-filter-action-edit", "Edit", counts.action.edit, this.actionFilter.has("edit"), (_e, cx) => this.toggleActionFilter("edit", cx))
+            ))
+            .when(showActionAdd, (a) => a.child(
+              facetPill("px-filter-action-add", "Add", counts.action.add, this.actionFilter.has("add"), (_e, cx) => this.toggleActionFilter("add", cx))
+            ))
+            .when(showActionDelete, (a) => a.child(
+              facetPill("px-filter-action-delete", "Delete", counts.action.delete, this.actionFilter.has("delete"), (_e, cx) => this.toggleActionFilter("delete", cx))
+            ))
+            .when(showActionMove, (a) => a.child(
+              facetPill("px-filter-action-move", "Move/Int", counts.action.move, this.actionFilter.has("move"), (_e, cx) => this.toggleActionFilter("move", cx))
+            ))
+          )
+      )
+      .when(activeFilters, (el) => el.child(
+        h_flex().id("px-filter-reset").h(20).px(6).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+          .text_color(t.ansi4).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Reset all active filters (Esc)")
+          .on_click((_e, cx) => this.clearFilters(cx))
+          .child(svg(PX.icon("x")).size(10).flex_none())
+          .child("Reset")
+      ));
+  }
+
+  renderDiffBasisBar(sel, selBasis, selIsOpened, altBasisLabel, showingRecentBasis, prov, t) {
+    const resolvedProv = prov ?? (selBasis
+      ? Recent.formatBasisProvenance({
+          meta: this.diff.meta
+            ? { ...this.diff.meta, have_rev: this.diff.meta.have_rev ?? sel.f?.have_rev ?? null }
+            : (sel.f?.have_rev != null ? { have_rev: sel.f.have_rev } : null),
+          selBasis: { ...selBasis, ...(this.buildSelectionBasisMeta(sel) ?? {}) },
+          isOpened: selIsOpened,
+          showingRecent: showingRecentBasis,
+        })
+      : null);
+
+    return h_flex().id("px-diff-basis-bar").h(24).flex_none().px(10).gap(5).items_center()
+      .border_b(1).border_color(t.border).bg(t.background)
+      .child(
+        h_flex().h(20).p(1).gap(1).flex_none().items_center().rounded(5)
+          .bg(t.raised).border_1().border_color(t.border)
+          .child(
+            h_flex().id(showingRecentBasis ? "px-diff-basis-toggle" : "px-diff-basis-alt")
+              .h(16).px(5).flex_none().items_center().rounded(4).cursor_pointer().text_size(9.5)
+              .when(showingRecentBasis, (b) => b.bg(t.ansi4 + "22").text_color(t.ansi4).font_semibold())
+              .when(!showingRecentBasis, (b) => b.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+              .tooltip(showingRecentBasis
+                ? `Active basis: ${selBasis.label} delta (click ${altBasisLabel} or press d to switch)`
+                : `Switch to Δ ${selBasis.label} (d)`)
+              .on_click((_e, cx) => this.setDiffBasis("recent", cx))
+              .child(`Δ ${selBasis.label}`)
+          )
+          .child(
+            h_flex().id(!showingRecentBasis ? "px-diff-basis-toggle" : "px-diff-basis-alt")
+              .h(16).px(5).flex_none().items_center().rounded(4).cursor_pointer().text_size(9.5)
+              .when(!showingRecentBasis, (b) => b.bg(t.selected).text_color(t.foreground).font_semibold())
+              .when(showingRecentBasis, (b) => b.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+              .tooltip(!showingRecentBasis
+                ? `Active basis: ${altBasisLabel} (click Δ ${selBasis.label} or press d to switch)`
+                : `Switch to ${altBasisLabel} (d)`)
+              .on_click((_e, cx) => this.setDiffBasis("p4_have", cx))
+              .child(altBasisLabel)
+          )
+      )
+      .child(div().flex_1().min_w(0))
+      .when(Boolean(resolvedProv), (p) => p.child(
+        h_flex().id("px-diff-provenance").h(18).px(5).gap(3).flex_none().max_w(170).items_center().rounded(4).text_size(9.5)
+          .when(resolvedProv.isFallback, (b) => b.bg(t.ansi3 + "1e").text_color(t.ansi3).font_semibold())
+          .when(!resolvedProv.isFallback && resolvedProv.isHistorical && showingRecentBasis, (b) => b.bg(t.ansi5 + "20").text_color(t.ansi5).font_semibold())
+          .when(!resolvedProv.isFallback && !(resolvedProv.isHistorical && showingRecentBasis), (b) => b.text_color(t.dim))
+          .tooltip(resolvedProv.detail)
+          .when(resolvedProv.isFallback, (b) => b.child(svg(PX.icon("alert")).size(10).flex_none()))
+          .when(!resolvedProv.isFallback && resolvedProv.isHistorical && showingRecentBasis, (b) => b.child(svg(PX.icon("clock")).size(10).flex_none()))
+          .child(div().min_w(0).truncate().child(showingRecentBasis ? resolvedProv.shortLabel : resolvedProv.comparisonText))
+      ));
+  }
+
+  renderInlineDiff(sel, inRecentView, selBasis, selIsOpened, altBasisLabel, showingRecentBasis, prov, t, c) {
+    const useEntryStats = this.diff.loading || (this.diff.meta == null && !this.diff.rows.length);
+    const selAdded = useEntryStats ? (sel.f?.added ?? 0) : (this.diff.added ?? 0);
+    const selDeleted = useEntryStats ? (sel.f?.deleted ?? 0) : (this.diff.deleted ?? 0);
+    const selPathStr = sel.f.rel_path || sel.f.depot_path || "";
+    const selName = selPathStr ? selPathStr.split("/").pop() : "";
+    const hunkCount = this.diff.hunkIndices.length;
+    const hunkPos = hunkCount > 0 ? Math.max(1, this.diff.hunkCursor + 1) : 0;
+
+    return v_flex().flex_1().min_h(0)
+      .child(h_flex().h(32).flex_none().pl(10).pr(6).gap(5).items_center().border_b(1).border_color(t.border).bg(t.raised)
+        .child(PX.actionBadge(sel.f.action, t))
+        .when(!inRecentView, (el) => el.child(
+          div().flex_none().px(5).py(0.5).rounded(4).bg(t.background).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(sel.ws.name)
+        ))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().tooltip(`${sel.ws.p4client || sel.ws.name}\n${sel.f.depot_path || sel.f.rel_path}`).child(selName))
+        .children(PX.statChips(selAdded, selDeleted, t, c))
+        .when(hunkCount > 0, (h) => h
+          .child(this.iconButton("px-prev-hunk", "chevron-up", "Previous hunk ([ or p)", (_e, cx) => this.jumpHunk(-1, cx), t, { size: 22, iconSize: 12 }))
+          .child(div().flex_none().text_size(10).text_color(t.dim).child(`${hunkPos}/${hunkCount}`))
+          .child(this.iconButton("px-next-hunk", "chevron-down", "Next hunk (] or n)", (_e, cx) => this.jumpHunk(1, cx), t, { size: 22, iconSize: 12 })))
+        .child(this.iconButton(
+          "px-diff-height",
+          this.tallDiff ? "fold" : "unfold",
+          this.tallDiff ? "Restore normal diff split" : "Expand inline diff height",
+          (_e, cx) => { this.tallDiff = !this.tallDiff; cx.notify(); },
+          t,
+          { active: this.tallDiff, activeColor: t.foreground },
+        ))
+        .child(this.iconButton("px-expand", "expand", "Open wide diff pane (Enter)", () => this.expand(), t))
+        .child(this.iconButton("px-close-diff", "x", "Close inline diff (Esc)", (_e, cx) => {
+          this.picked = true;
+          this.autoSelected = false;
+          if (this.recentMode !== "all") this.userClosedDiffInRecent = true;
+          this.select(null);
+          cx.notify();
+        }, t)))
+      .when(Boolean(selBasis), (el) => el.child(
+        this.renderDiffBasisBar(sel, selBasis, selIsOpened, altBasisLabel, showingRecentBasis, prov, t)
+      ))
+      .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(11)
+        .when(this.diff.rows.length > 0, (d) => d
+          .child(div().id("px-diff-x").size_full().overflow_x_scrollbar()
+            .child(div().w_full().min_w(this.diff.width).h_full().child(
+              v_virtual_list(
+                "px-diff",
+                this.diff.rows.length,
+                this.diff.sizes,
+                (i) => String(i),
+                (range) => this.diff.rows.slice(range.start, range.end).map((row) => PX.diffRow(row, t, false, c))
+              )
+                .track_scroll(this.diffScroll)
+                .size_full()
+            )))
+          .child(Scrollbar.vertical("px-diff").viewport_from_layout().absolute().inset_0()))
+        .when(this.diff.rows.length === 0, (d) => d.child(this.renderDiffEmpty(sel, t))))
+      .when(Boolean(this.diff.note) && this.diff.rows.length > 0, (d) => {
+        const truncated = Boolean(this.diff.meta?.truncated);
+        return d
+          .child(div().w_full().h(1).flex_none().bg(truncated ? t.ansi3 + "55" : t.border))
+          .child(h_flex().w_full().flex_none().px(10).py(4).gap(6).items_center().bg(t.raised).text_size(10.5)
+            .text_color(truncated ? t.ansi3 : t.dim)
+            .when(truncated, (n) => n.child(svg(PX.icon("alert")).size(11).flex_none().text_color(t.ansi3)))
+            .child(div().flex_1().min_w(0).truncate().tooltip(this.diff.note).child(this.diff.note)));
+      });
+  }
+
+  render(cx) {
+    this.pullSharedPrefs();
+    const activeSpace = spaces().find((s) => s.active) ?? null;
+    const nextTarget = PX.activeTarget(activeSpace, this.target);
+    const nextHost = PX.hostKey(nextTarget?.on ?? null);
+    const hostChanged = this.host === null || nextHost !== this.host;
+    if (!hostChanged) {
+      this.syncSpaceContext(activeSpace, nextTarget);
+      this.pollSharedRequests(cx);
+    }
+    const idle = !this.busy && Date.now() - this.lastPoll;
+    if (this.isShown() && (!this.visible || hostChanged || (!this.loaded && idle > 2000) || (this.isActive() && idle > POLL_MS))) {
+      this.tick(cx, false);
+    }
+
+    const t = theme();
+    const c = PX.palette(settings().dark !== false, this.cvd ? "cvd" : "default");
+    const workspaces = this.tree?.workspaces ?? [];
+    const totalFiles = workspaces.reduce((acc, w) => acc + (w.opened_total ?? 0), 0);
+    const sel = this.getEntry(this.selKey);
+    const inRecentView = this.recentMode !== "all";
+    const activeFilters = this.hasActiveFilters();
+    const showWsStrip = this.loaded && !inRecentView && workspaces.length > 1;
+    const showFacetStrip = this.loaded && !inRecentView && (totalFiles > 0 || activeFilters);
+    const showTurnBar = this.loaded && inRecentView;
+    const actionErr = shared(ACTION_ERROR);
+    const actionErrorMsg = actionErr?.message ? String(actionErr.message) : null;
+    if ((actionErr?.at ?? 0) !== this.lastActionErrorAt) this.lastActionErrorAt = actionErr?.at ?? 0;
+
+    const alerts = this.renderAlerts(this.tree?.active_overlaps ?? [], this.tree?.pending_approvals ?? [], t);
+    const selIsOpened = sel ? (sel.isOpened !== false && sel.f?.is_opened !== false && Boolean(sel.f?.depot_path)) : true;
+    const altBasisLabel = selIsOpened ? "P4 Have" : "Full File";
+    const selBasis = sel ? this.availableRecentBasis(sel) : null;
+    const showingRecentBasis = Boolean(selBasis) && this.diffBasisMode !== "p4_have";
+
+    const overhead = 40
+      + (this.loaded ? 28 : 0) + (showWsStrip ? 28 : 0) + (showFacetStrip ? 28 : 0) + (showTurnBar ? 26 : 0)
+      + (this.error ? 28 : 0) + (actionErrorMsg ? 28 : 0) + (alerts ? alerts.height : 0)
+      + (sel ? 32 : 0) + (sel && selBasis ? 24 : 0) + (sel && this.diff.note && this.diff.rows.length > 0 ? 24 : 0);
+    const avail = Math.max(200, this.size.height - overhead);
+    const listContent = (inRecentView ? this.recentSizes : this.sizes).reduce((a, b) => a + b, 0) + 8;
+    const minList = this.tallDiff ? 84 : 110;
+    const listH = sel ? Math.max(minList, Math.min(listContent, Math.max(minList + 12, Math.round(avail * (this.tallDiff ? 0.26 : 0.45))))) : null;
+    const nonWsFilterActive = this.kindFilter.size > 0 || this.statusFilter.size > 0 || this.actionFilter.size > 0;
+
     return v_flex().id("perforce-sidecar").size_full().min_h(0).rounded(10).overflow_hidden()
       .bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(12.5)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
-      // Header (40px)
-      .child(h_flex().h(40).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
-        .child(svg(PX.icon("perforce")).size(14).flex_none().text_color(t.ansi4))
-        .child(div().flex_none().font_semibold().text_size(12.5).child("P4 Sidecar"))
-        .when(Boolean(this.host), (e) => e.child(div().flex_none().px(5).py(1).rounded(4).bg(t.ansi4 + "20").text_size(10).font_semibold().text_color(t.ansi4).child(this.host)))
-        .when(this.loaded, (e) => e.child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted)
-          .child(`${workspaces.length} ws · ${totalFiles}f`)))
-        .child(div().flex_1())
-        .when(!inRecentView && workspaces.length > 0, (e) => e.child(
-          this.iconButton(
-            "px-fold-all",
-            allFolded ? "unfold" : "fold",
-            allFolded ? "Expand all workspaces and changelists" : "Collapse all workspaces",
-            (_e, cx) => this.toggleAllFold(cx),
-            t,
-          )
-        ))
-        .child(this.iconButton(
-          "px-cvd-toggle",
-          "eye",
-          this.cvd ? "Colorblind-safe diff palette (Blue/Amber) — click for default" : "Switch to colorblind-safe diff palette (Blue/Amber)",
-          (_e, cx) => this.toggleCvd(cx),
-          t,
-          { active: this.cvd, activeColor: t.ansi4 },
-        ))
-        .child(this.iconButton(
-          "px-refresh",
-          spinning ? "spinner" : "refresh",
-          "Refresh all workspaces (r)",
-          (_e, cx) => { this.manual = true; this.tick(cx, true); cx.notify(); },
-          t,
-          { spin: spinning ? 900 : 0 },
-        )))
-      // Mode + Agent Strip (28px, shown when loaded)
-      .when(showModeStrip, (e) => e.child(this.renderModeStrip(t)))
-      // Turn Context Sub-bar (26px, shown in recent modes; replaces Workspace + Facet strips)
+      .child(this.renderHeader(t, workspaces, totalFiles, inRecentView))
+      .when(this.loaded, (e) => e.child(this.renderModeStrip(t)))
       .when(showTurnBar, (e) => e.child(this.renderTurnBar(t, c)))
-      // Workspace Filter Strip (28px, shown in All CLs mode when >1 workspaces)
-      .when(showWsStrip, (e) => e.child(
-        h_flex().id("px-ws-strip").h(28).flex_none().px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.raised)
-          .child(
-            h_flex().id("px-ws-scroll").flex_1().min_w(0).h_full().gap(4).items_center().overflow_x_scrollbar()
-              .child(
-                h_flex().id("px-ws-pill-all").h(20).px(6).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
-                  .when(this.wsFilter.size === 0, (el) => el.bg(t.selected).font_semibold().text_color(t.foreground))
-                  .when(this.wsFilter.size > 0, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-                  .tooltip("Show all workspaces")
-                  .on_click((_e, cx) => this.clearWsFilter(cx))
-                  .child("All")
-              )
-              .children(workspaces.map(wsPill))
-          )
-      ))
-      // Facet Filter Strip (28px, Status + CL Kind + Action + pinned Reset, shown in All CLs mode)
-      .when(showFacetStrip, (e) => e.child(
-        h_flex().id("px-facet-strip").h(28).flex_none().px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.raised)
-          .child(
-            h_flex().id("px-facet-scroll").flex_1().min_w(0).h_full().gap(3).items_center().overflow_x_scrollbar()
-              .child(facetPill("px-filter-alerts", "Alerts", counts.status.alerts, this.statusFilter.has("alerts"), (_e, cx) => this.toggleStatusFilter("alerts", cx), { alertBadge: true, badgeColor: t.ansi1 }))
-              .child(facetPill("px-filter-overlaps", "Overlaps", counts.status.overlaps, this.statusFilter.has("overlaps"), (_e, cx) => this.toggleStatusFilter("overlaps", cx), { alertBadge: true, badgeColor: t.ansi1 }))
-              .child(facetPill("px-filter-locked", "Locks", counts.status.locked, this.statusFilter.has("locked"), (_e, cx) => this.toggleStatusFilter("locked", cx), { alertBadge: true, badgeColor: t.ansi3 }))
-              .child(facetPill("px-filter-outdated", "Outdated", counts.status.outdated, this.statusFilter.has("outdated"), (_e, cx) => this.toggleStatusFilter("outdated", cx), { alertBadge: true, badgeColor: t.ansi3 }))
-              .when(counts.status.unresolved > 0 || this.statusFilter.has("unresolved"), (el) => el.child(
-                facetPill("px-filter-unresolved", "Unresolved", counts.status.unresolved, this.statusFilter.has("unresolved"), (_e, cx) => this.toggleStatusFilter("unresolved", cx), { alertBadge: true, badgeColor: t.ansi1 })
-              ))
-              .when(counts.status.binary > 0 || this.statusFilter.has("binary"), (el) => el.child(
-                facetPill("px-filter-binary", "Binary", counts.status.binary, this.statusFilter.has("binary"), (_e, cx) => this.toggleStatusFilter("binary", cx))
-              ))
-              .child(div().w(1).h(14).mx(2).flex_none().bg(t.border))
-              .child(facetPill("px-filter-work", "Work", counts.kind.work, this.kindFilter.has("work"), (_e, cx) => this.toggleKindFilter("work", cx)))
-              .child(facetPill("px-filter-review", "Review", counts.kind.review, this.kindFilter.has("review"), (_e, cx) => this.toggleKindFilter("review", cx), { activeColor: t.ansi5 }))
-              .child(facetPill("px-filter-shelved", "Shelved", counts.kind.shelved, this.kindFilter.has("shelved"), (_e, cx) => this.toggleKindFilter("shelved", cx)))
-              .when(counts.kind.default > 0 || this.kindFilter.has("default"), (el) => el.child(
-                facetPill("px-filter-default", "Default", counts.kind.default, this.kindFilter.has("default"), (_e, cx) => this.toggleKindFilter("default", cx))
-              ))
-              .when(hasActionPills, (el) => el
-                .child(div().w(1).h(14).mx(2).flex_none().bg(t.border))
-                .when(showActionEdit, (a) => a.child(
-                  facetPill("px-filter-action-edit", "Edit", counts.action.edit, this.actionFilter.has("edit"), (_e, cx) => this.toggleActionFilter("edit", cx))
-                ))
-                .when(showActionAdd, (a) => a.child(
-                  facetPill("px-filter-action-add", "Add", counts.action.add, this.actionFilter.has("add"), (_e, cx) => this.toggleActionFilter("add", cx))
-                ))
-                .when(showActionDelete, (a) => a.child(
-                  facetPill("px-filter-action-delete", "Delete", counts.action.delete, this.actionFilter.has("delete"), (_e, cx) => this.toggleActionFilter("delete", cx))
-                ))
-                .when(showActionMove, (a) => a.child(
-                  facetPill("px-filter-action-move", "Move/Int", counts.action.move, this.actionFilter.has("move"), (_e, cx) => this.toggleActionFilter("move", cx))
-                ))
-              )
-          )
-          .when(activeFilters, (el) => el.child(
-            h_flex().id("px-filter-reset").h(20).px(6).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
-              .text_color(t.ansi4).hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .tooltip("Reset all active filters (Esc)")
-              .on_click((_e, cx) => this.clearFilters(cx))
-              .child(svg(PX.icon("x")).size(10).flex_none())
-              .child("Reset")
-          ))
-      ))
-      // Error banner
+      .when(showWsStrip, (e) => e.child(this.renderWsStrip(t, workspaces, this.filterCounts, nonWsFilterActive)))
+      .when(showFacetStrip, (e) => e.child(this.renderFacetStrip(t, this.filterCounts, activeFilters)))
       .when(Boolean(this.error), (e) => e.child(
         h_flex().flex_none().px(10).py(5).gap(6).items_center().border_b(1).border_color(t.border).bg(t.ansi1 + "18").text_color(t.ansi1).text_size(11)
           .child(svg(PX.icon("alert")).size(12).flex_none())
           .child(div().flex_1().min_w(0).truncate().tooltip(this.error).child(this.error))
       ))
-      // Action error banner (e.g. external review tool launch failure)
       .when(Boolean(actionErrorMsg), (e) => e.child(
         h_flex().flex_none().px(10).py(5).gap(6).items_center().border_b(1).border_color(t.border).bg(t.ansi1 + "18").text_color(t.ansi1).text_size(11)
           .child(svg(PX.icon("alert")).size(12).flex_none())
           .child(div().flex_1().min_w(0).truncate().tooltip(actionErrorMsg).child(actionErrorMsg))
-          .child(this.iconButton(
-            "px-dismiss-action-error",
-            "x",
-            "Dismiss error",
-            (_e, cx) => { setShared(ACTION_ERROR, null); this.lastActionErrorAt = 0; cx.notify(); },
-            t,
-            { size: 18, iconSize: 11 },
-          ))
+          .child(this.iconButton("px-dismiss-action-error", "x", "Dismiss error",
+            (_e, cx) => { setShared(ACTION_ERROR, null); this.lastActionErrorAt = 0; cx.notify(); }, t, { size: 18, iconSize: 11 }))
       ))
-      // Consolidated collapsible alert strip (overlaps + policy gates)
       .when(Boolean(alerts), (e) => e.child(alerts.el))
-      // Collapsible Workspace -> CL -> File tree OR flat Recent Changes list
       .child(div().relative().min_h(0).border_b(sel ? 1 : 0).border_color(t.border)
         .when(listH !== null, (e) => e.h(listH).flex_none())
         .when(listH === null, (e) => e.flex_1())
         .when(!inRecentView && this.rows.length > 0, (e) => e
           .child(v_virtual_list(
-            "px-tree",
-            this.rows.length,
-            this.sizes,
+            "px-tree", this.rows.length, this.sizes,
             (i) => {
               const r = this.rows[i];
-              if (r.kind === "ws") return `ws:${r.ws.workspace_id}`;
-              if (r.kind === "cl") return `cl:${r.ws.workspace_id}\0${r.cl.change}`;
-              return `f:${r.fk}`;
+              return r.kind === "ws" ? `ws:${r.ws.workspace_id}` : r.kind === "cl" ? `cl:${r.ws.workspace_id}\0${r.cl.change}` : `f:${r.fk}`;
             },
-            (range) => this.rows.slice(range.start, range.end).map((r) => {
-              if (r.kind === "ws") return this.wsRow(r, t);
-              if (r.kind === "cl") return this.clRow(r, t);
-              return this.fileRow(r, t, c);
-            })
-          )
-            .track_scroll(this.scroll)
-            .on_item_click((key, cx) => this.itemClick(key, cx))
-            .on_item_secondary_click((key) => this.itemMenu(key))
-            .size_full())
+            (range) => this.rows.slice(range.start, range.end).map((r) => (r.kind === "ws" ? this.wsRow(r, t) : r.kind === "cl" ? this.clRow(r, t) : this.fileRow(r, t, c)))
+          ).track_scroll(this.scroll).on_item_click((key, cx) => this.itemClick(key, cx)).on_item_secondary_click((key) => this.itemMenu(key)).size_full())
           .child(Scrollbar.vertical("px-tree").absolute().inset_0()))
         .when(!inRecentView && !this.rows.length && !this.error, (e) => e.child(this.renderTreeEmpty(t)))
         .when(inRecentView && this.recentRows.length > 0, (e) => e
           .child(v_virtual_list(
-            "px-recent-list",
-            this.recentRows.length,
-            this.recentSizes,
+            "px-recent-list", this.recentRows.length, this.recentSizes,
             (i) => this.recentRows[i].fk,
             (range) => this.recentRows.slice(range.start, range.end).map((r) => this.recentFileRow(r, t, c))
-          )
-            .track_scroll(this.recentScroll)
-            .on_item_click((key, cx) => this.itemClick(key, cx))
-            .on_item_secondary_click((key) => this.itemMenu(key))
-            .size_full())
+          ).track_scroll(this.recentScroll).on_item_click((key, cx) => this.itemClick(key, cx)).on_item_secondary_click((key) => this.itemMenu(key)).size_full())
           .child(Scrollbar.vertical("px-recent-list").absolute().inset_0()))
         .when(inRecentView && !this.recentRows.length && !this.error, (e) => e.child(this.renderRecentEmpty(t))))
-      // Inline unified diff viewer (bottom half)
-      .when(Boolean(sel), (e) => e
-        .child(h_flex().h(32).flex_none().pl(10).pr(6).gap(5).items_center().border_b(1).border_color(t.border).bg(t.raised)
-          .child(PX.actionBadge(sel.f.action, t))
-          .when(!inRecentView, (el) => el.child(
-            div().flex_none().px(5).py(0.5).rounded(4).bg(t.background).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(sel.ws.name)
-          ))
-          .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().tooltip(`${sel.ws.p4client || sel.ws.name}\n${sel.f.depot_path || sel.f.rel_path}`).child(selName))
-          .when(Boolean(selBasis), (el) => el.child(
-            h_flex().id("px-diff-basis-toggle").h(20).px(5).flex_none().items_center().rounded(4).cursor_pointer().text_size(10)
-              .border_1()
-              .when(showingRecentBasis, (b) => b.bg(t.ansi4 + "22").border_color(t.ansi4 + "66").text_color(t.ansi4).font_semibold())
-              .when(!showingRecentBasis, (b) => b.bg(t.background).border_color(t.border).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-              .tooltip(showingRecentBasis
-                ? `Showing ${selBasis.label} delta — click or press d for ${altBasisLabel}`
-                : `Showing ${altBasisLabel} — click or press d for ${selBasis.label} delta`)
-              .on_click((_e, cx) => this.toggleDiffBasis(cx))
-              .child(basisPillLabel)
-          ))
-          .children(PX.statChips(selAdded, selDeleted, t, c))
-          .when(hunkCount > 0, (h) => h
-            .child(this.iconButton("px-prev-hunk", "chevron-up", "Previous hunk ([ or p)", (_e, cx) => this.jumpHunk(-1, cx), t, { size: 22, iconSize: 12 }))
-            .child(div().flex_none().text_size(10).text_color(t.dim).child(`${hunkPos}/${hunkCount}`))
-            .child(this.iconButton("px-next-hunk", "chevron-down", "Next hunk (] or n)", (_e, cx) => this.jumpHunk(1, cx), t, { size: 22, iconSize: 12 })))
-          .child(this.iconButton(
-            "px-diff-height",
-            this.tallDiff ? "fold" : "unfold",
-            this.tallDiff ? "Restore normal diff split" : "Expand inline diff height",
-            (_e, cx) => { this.tallDiff = !this.tallDiff; cx.notify(); },
-            t,
-            { active: this.tallDiff, activeColor: t.foreground },
-          ))
-          .child(this.iconButton("px-expand", "expand", "Open wide diff pane (Enter)", () => this.expand(), t))
-          .child(this.iconButton("px-close-diff", "x", "Close inline diff (Esc)", (_e, cx) => { this.picked = true; this.select(null); cx.notify(); }, t)))
-        .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(11)
-          .when(this.diff.rows.length > 0, (d) => d
-            .child(div().id("px-diff-x").size_full().overflow_x_scrollbar()
-              .child(div().w_full().min_w(this.diff.width).h_full().child(
-                v_virtual_list(
-                  "px-diff",
-                  this.diff.rows.length,
-                  this.diff.sizes,
-                  (i) => String(i),
-                  (range) => this.diff.rows.slice(range.start, range.end).map((row) => PX.diffRow(row, t, false, c))
-                )
-                  .track_scroll(this.diffScroll)
-                  .size_full()
-              )))
-            .child(Scrollbar.vertical("px-diff").viewport_from_layout().absolute().inset_0()))
-          .when(this.diff.rows.length === 0, (d) => d.child(this.renderDiffEmpty(sel, t))))
-        .when(Boolean(this.diff.note) && this.diff.rows.length > 0, (d) => {
-          const truncated = Boolean(this.diff.meta?.truncated);
-          return d
-            .child(div().w_full().h(1).flex_none().bg(truncated ? t.ansi3 + "55" : t.border))
-            .child(h_flex().w_full().flex_none().px(10).py(4).gap(6).items_center().bg(t.raised).text_size(10.5)
-              .text_color(truncated ? t.ansi3 : t.dim)
-              .when(truncated, (n) => n.child(svg(PX.icon("alert")).size(11).flex_none().text_color(t.ansi3)))
-              .child(div().flex_1().min_w(0).truncate().tooltip(this.diff.note).child(this.diff.note)));
-        }));
+      .when(Boolean(sel), (e) => e.child(
+        this.renderInlineDiff(sel, inRecentView, selBasis, selIsOpened, altBasisLabel, showingRecentBasis, null, t, c)
+      ));
   }
 }

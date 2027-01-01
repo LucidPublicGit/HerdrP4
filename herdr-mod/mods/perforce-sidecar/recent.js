@@ -581,3 +581,472 @@ export function formatBasisLabel(basis) {
 
   return "P4 Have";
 }
+
+/* -------------------------------------------------------------------------- */
+/* Turn Timeline & Picker Helpers                                             */
+/* -------------------------------------------------------------------------- */
+
+function resolveTurnStatus(turn) {
+  const status = String(turn?.status ?? "").trim().toLowerCase();
+  if (status === "working") {
+    return { statusKind: "live", statusLabel: "Live", isLive: true };
+  }
+  if (status === "blocked") {
+    return { statusKind: "blocked", statusLabel: "Blocked", isLive: true };
+  }
+  if (Boolean(turn?.is_live)) {
+    return { statusKind: "live", statusLabel: "Live", isLive: true };
+  }
+  return { statusKind: "done", statusLabel: "Done", isLive: false };
+}
+
+/**
+ * Describe a turn's position within a newest-first `availableTurns` array.
+ * Returns `{ index, total, positionLabel, isLatest, isHistorical, statusLabel, isLive }`.
+ */
+export function describeTurnPosition(turn, availableTurns) {
+  const list = Array.isArray(availableTurns) ? availableTurns : [];
+  const total = list.length;
+
+  let index = -1;
+  if (turn && typeof turn === "object" && total > 0) {
+    if (turn.id != null) {
+      index = list.findIndex((item) => item && item.id != null && item.id === turn.id);
+    }
+    if (index < 0 && turn.logical_turn != null) {
+      index = list.findIndex(
+        (item) => item && item.logical_turn != null && item.logical_turn === turn.logical_turn
+      );
+    }
+  }
+
+  const matched = index >= 0 ? list[index] : null;
+  const effectiveTurn = turn && typeof turn === "object"
+    ? {
+        status: turn.status ?? matched?.status ?? null,
+        is_live: turn.is_live ?? matched?.is_live ?? false,
+      }
+    : matched;
+
+  const { statusLabel, isLive } = resolveTurnStatus(effectiveTurn);
+  const isHistorical = index > 0;
+  const isLatest = !isHistorical;
+
+  let positionLabel;
+  if (index > 0) {
+    positionLabel = `${index + 1}/${total}`;
+  } else if (index === 0) {
+    positionLabel = total > 1 ? `1/${total}` : "Latest";
+  } else {
+    positionLabel = turn ? "Latest" : "";
+  }
+
+  return {
+    index,
+    total,
+    positionLabel,
+    isLatest,
+    isHistorical,
+    statusLabel,
+    isLive,
+  };
+}
+
+/**
+ * Format a turn record into concise display fields for the Turn History Picker overlay.
+ * Returns `{ label, sublabel, badge, statusKind }`.
+ */
+export function formatTurnPickerItem(t, opts = {}) {
+  const { isCurrent = false, isLatest = false, nowMs = Date.now() } = opts || {};
+  if (!t || typeof t !== "object") {
+    return { label: "Turn", sublabel: "", badge: "", statusKind: "done" };
+  }
+
+  const { statusKind, statusLabel } = resolveTurnStatus(t);
+  const turnNum = t.logical_turn ?? t.turn ?? t.id;
+  const turnTitle = turnNum != null && turnNum !== "" ? `Turn #${turnNum}` : "Turn";
+
+  const timeMs = statusKind === "done"
+    ? (t.ended_at_ms ?? t.started_at_ms ?? null)
+    : (t.started_at_ms ?? t.ended_at_ms ?? null);
+  const relTime = formatRelativeTime(timeMs, nowMs);
+
+  const rawCount = t.file_count;
+  const parsedCount =
+    rawCount != null && rawCount !== "" && typeof rawCount !== "boolean" ? Number(rawCount) : NaN;
+  const filePart = Number.isFinite(parsedCount) && parsedCount >= 0
+    ? `${Math.floor(parsedCount)}f`
+    : null;
+
+  const parts = [turnTitle];
+  if (statusKind === "live" || statusKind === "blocked") {
+    parts.push(statusLabel);
+  } else if (relTime) {
+    parts.push(relTime);
+  }
+  if (filePart !== null) {
+    parts.push(filePart);
+  }
+
+  let badge = "";
+  let suffix = "";
+  if (isCurrent && isLatest) {
+    badge = "Current · Latest";
+    suffix = " (Current)";
+  } else if (isCurrent) {
+    badge = "Current";
+    suffix = " (Current)";
+  } else if (isLatest) {
+    badge = "Latest";
+    suffix = " (Latest)";
+  }
+
+  const subParts = [];
+  const agent = nonEmptyString(t.agent_name) || nonEmptyString(t.agent);
+  const term = nonEmptyString(t.terminal_id) || nonEmptyString(t.terminal);
+  if (agent && term) {
+    subParts.push(`${agent} (${term})`);
+  } else if (agent) {
+    subParts.push(agent);
+  } else if (term) {
+    subParts.push(term);
+  }
+  if ((statusKind === "live" || statusKind === "blocked") && relTime) {
+    subParts.push(`started ${relTime}`);
+  } else if (statusKind === "done") {
+    const endState = nonEmptyString(t.end_state);
+    if (endState && endState.toLowerCase() !== "done") {
+      subParts.push(endState);
+    }
+  }
+
+  return {
+    label: `${parts.join(" · ")}${suffix}`,
+    sublabel: subParts.join(" · "),
+    badge,
+    statusKind,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Diff Basis Provenance Parser & Formatter                                   */
+/* -------------------------------------------------------------------------- */
+
+const BASIS_PROVENANCE_MAP = {
+  turn_start: { shortLabel: "Turn snapshot", tone: "ok", isFallback: false },
+  prior_rev: { shortLabel: "Prior snapshot", tone: "ok", isFallback: false },
+  hook_pre: { shortLabel: "Pre-edit hook", tone: "ok", isFallback: false },
+  new_file: { shortLabel: "New file", tone: "ok", isFallback: false },
+  p4_have: { shortLabel: "P4 have fallback", tone: "warn", isFallback: true },
+};
+
+export const CANONICAL_BASIS_SOURCES = Object.freeze(Object.keys(BASIS_PROVENANCE_MAP));
+
+/**
+ * Extract the canonical baseline source token from `px file-diff`'s `basis_label`
+ * (e.g. `"Turn #3 (turn_start)"` -> `"turn_start"`), falling back to `fallbackSource`.
+ */
+export function parseBasisSource(basisLabel, fallbackSource = null) {
+  const s = nonEmptyString(basisLabel);
+  if (s) {
+    const parenMatch = s.match(/\(([^()]+)\)\s*\)*\s*$/);
+    if (parenMatch) {
+      const inner = nonEmptyString(parenMatch[1]);
+      if (inner) return inner.toLowerCase();
+    } else if (/^[a-z0-9][a-z0-9_-]*$/i.test(s)) {
+      return s.toLowerCase();
+    }
+  }
+  const fb = nonEmptyString(fallbackSource);
+  return fb ? fb.toLowerCase() : null;
+}
+
+/**
+ * Build honest UI provenance metadata for the currently displayed diff basis.
+ * Returns `{ source, shortLabel, comparisonText, detail, tone, isFallback, isHistorical }`.
+ */
+export function formatBasisProvenance(opts = {}) {
+  const {
+    meta = null,
+    selBasis = null,
+    isOpened = true,
+    showingRecent = true,
+  } = opts || {};
+
+  const source = parseBasisSource(
+    meta?.basis_label,
+    selBasis?.baselineSource ?? selBasis?.baseline_source ?? null
+  );
+
+  if (!showingRecent) {
+    if (isOpened) {
+      const haveRev = meta?.have_rev ?? meta?.haveRev ?? selBasis?.haveRev ?? null;
+      const hasHaveRev = haveRev != null && haveRev !== "";
+      return {
+        source,
+        shortLabel: "P4 Have",
+        comparisonText: hasHaveRev ? `P4 have #${haveRev} → Working copy` : "P4 have → Working copy",
+        detail: "Cumulative changelist diff against your synced Perforce revision",
+        tone: "muted",
+        isFallback: false,
+        isHistorical: false,
+      };
+    }
+    return {
+      source,
+      shortLabel: "Full File",
+      comparisonText: "Full local file (unopened)",
+      detail: "Local file tracked via edit hooks — not opened in Perforce",
+      tone: "muted",
+      isFallback: false,
+      isHistorical: false,
+    };
+  }
+
+  const isHistorical = Boolean(selBasis?.isHistorical);
+  const mapped = source ? BASIS_PROVENANCE_MAP[source] ?? null : null;
+  const basisLabelText = nonEmptyString(selBasis?.label);
+
+  const shortLabel = mapped ? mapped.shortLabel : (basisLabelText || "Recent delta");
+  const tone = mapped ? mapped.tone : "muted";
+  const isFallback = mapped ? mapped.isFallback : false;
+
+  let comparisonText;
+  if (isHistorical && basisLabelText) {
+    comparisonText = isFallback
+      ? `P4 have → ${basisLabelText} end (fallback)`
+      : `${basisLabelText} start → end (frozen)`;
+  } else if (basisLabelText) {
+    comparisonText = isFallback
+      ? "P4 have → Working copy (fallback)"
+      : `${basisLabelText} → Working copy`;
+  } else {
+    comparisonText = isFallback
+      ? "P4 have → Working copy (fallback)"
+      : "Recent baseline → Working copy";
+  }
+
+  const rawBasisLabel = nonEmptyString(meta?.basis_label);
+  let detail = isFallback
+    ? `${shortLabel}: ${comparisonText} — no local snapshot existed, diff fell back to P4 have`
+    : `${shortLabel}: ${comparisonText}`;
+  if (rawBasisLabel) {
+    detail += ` (${rawBasisLabel})`;
+  }
+
+  return {
+    source,
+    shortLabel,
+    comparisonText,
+    detail,
+    tone,
+    isFallback,
+    isHistorical,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Recent File Sorting & Review Progress Keys                                 */
+/* -------------------------------------------------------------------------- */
+
+export const RECENT_SORT_MODES = ["recent", "path", "delta"];
+
+export const SORT_LABELS = {
+  recent: "Alerts/Recent",
+  path: "CL / Path",
+  delta: "Largest Δ",
+};
+
+function entryFile(e) {
+  return e && typeof e === "object" && e.f && typeof e.f === "object" ? e.f : (e || {});
+}
+
+function entryRf(e) {
+  return e && typeof e === "object" && e.rf && typeof e.rf === "object" ? e.rf : null;
+}
+
+function defaultRiskScore(entry) {
+  const f = entryFile(entry);
+  if ((Array.isArray(f.overlaps) && f.overlaps.length > 0) || Boolean(f.hasOverlap || f.overlap)) {
+    return 4;
+  }
+  if (Boolean(f.unresolved)) {
+    return 3;
+  }
+  if (Boolean(f.other_lock || f.otherLock)) {
+    return 2;
+  }
+  const haveRev = f.have_rev ?? f.haveRev;
+  const headRev = f.head_rev ?? f.headRev;
+  const outdated =
+    Boolean(f.outdated) ||
+    (haveRev != null && headRev != null && Number(haveRev) < Number(headRev));
+  if (outdated || Boolean(f.exclusive) || Boolean(f.our_lock || f.ourLock)) {
+    return 1;
+  }
+  return 0;
+}
+
+function entryModifiedMs(entry) {
+  const f = entryFile(entry);
+  const rf = entryRf(entry);
+  const raw = f.modified_at_ms ?? rf?.modified_at_ms ?? entry?.modified_at_ms ?? entry?.modifiedAtMs ?? null;
+  if (raw == null || raw === "" || typeof raw === "boolean") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function entryRelPath(entry) {
+  const f = entryFile(entry);
+  const rf = entryRf(entry);
+  return String(f.rel_path ?? rf?.rel_path ?? entry?.relPath ?? entry?.rel_path ?? "");
+}
+
+function entryWorkspaceName(entry) {
+  const rf = entryRf(entry);
+  return String(
+    entry?.workspaceName ??
+    entry?.workspace_name ??
+    entry?.ws?.name ??
+    rf?.workspace_name ??
+    entry?.ws?.workspace_id ??
+    entry?.workspace_id ??
+    ""
+  );
+}
+
+function entryIsOpened(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  if (entry.f && typeof entry.f === "object") {
+    if (entry.f.is_opened !== undefined) return Boolean(entry.f.is_opened);
+    return Boolean(entry.f.depot_path);
+  }
+  if (entry.isOpened !== undefined) return Boolean(entry.isOpened);
+  if (entry.is_opened !== undefined) return Boolean(entry.is_opened);
+  const rf = entryRf(entry);
+  if (rf && rf.is_opened !== undefined) return Boolean(rf.is_opened);
+  return Boolean(entry.depot_path ?? entry.depot);
+}
+
+function entryClSortKey(entry) {
+  if (!entryIsOpened(entry)) {
+    return { group: 3, num: 0, text: "" };
+  }
+  const rf = entryRf(entry);
+  const rawCl = entry?.cl && typeof entry.cl === "object"
+    ? entry.cl.change
+    : (entry?.cl ?? rf?.cl ?? "");
+  const s = String(rawCl ?? "").trim();
+  const lower = s.toLowerCase();
+  if (!s || lower === "default") {
+    return { group: 1, num: 0, text: "default" };
+  }
+  if (/^\d+$/.test(s)) {
+    return { group: 0, num: Number(s), text: s };
+  }
+  return { group: 2, num: 0, text: lower };
+}
+
+function entryDeltaSize(entry) {
+  const f = entryFile(entry);
+  const rf = entryRf(entry);
+  const rawAdd = Number(f.added ?? rf?.added ?? entry?.added ?? 0);
+  const rawDel = Number(f.deleted ?? rf?.deleted ?? entry?.deleted ?? 0);
+  const add = Number.isFinite(rawAdd) && rawAdd > 0 ? rawAdd : 0;
+  const del = Number.isFinite(rawDel) && rawDel > 0 ? rawDel : 0;
+  return add + del;
+}
+
+function cmpStringsCI(a, b) {
+  const sa = String(a ?? "");
+  const sb = String(b ?? "");
+  const la = sa.toLowerCase();
+  const lb = sb.toLowerCase();
+  if (la < lb) return -1;
+  if (la > lb) return 1;
+  if (sa < sb) return -1;
+  if (sa > sb) return 1;
+  return 0;
+}
+
+function cmpModifiedDesc(aMs, bMs) {
+  if (aMs === null && bMs === null) return 0;
+  if (aMs === null) return 1;
+  if (bMs === null) return -1;
+  return bMs - aMs;
+}
+
+/**
+ * Return a new array of recent-file entries sorted by `"recent"` (Alerts/Recent),
+ * `"path"` (CL / Path), or `"delta"` (Largest Δ). Never mutates the input array.
+ */
+export function sortRecentFiles(entries, mode = "recent", riskScoreFn = null) {
+  if (!Array.isArray(entries)) return [];
+  const sortMode = RECENT_SORT_MODES.includes(mode) ? mode : "recent";
+  const scoreFn = typeof riskScoreFn === "function" ? riskScoreFn : defaultRiskScore;
+  const safeScore = (entry) => {
+    const val = Number(scoreFn(entry));
+    return Number.isFinite(val) ? val : 0;
+  };
+
+  const out = entries.slice();
+  if (sortMode === "path") {
+    out.sort((a, b) => {
+      const wsCmp = cmpStringsCI(entryWorkspaceName(a), entryWorkspaceName(b));
+      if (wsCmp !== 0) return wsCmp;
+
+      const openCmp = (entryIsOpened(a) ? 0 : 1) - (entryIsOpened(b) ? 0 : 1);
+      if (openCmp !== 0) return openCmp;
+
+      const clA = entryClSortKey(a);
+      const clB = entryClSortKey(b);
+      if (clA.group !== clB.group) return clA.group - clB.group;
+      if (clA.group === 0 && clA.num !== clB.num) return clB.num - clA.num;
+      if (clA.text !== clB.text) return cmpStringsCI(clA.text, clB.text);
+
+      return cmpStringsCI(entryRelPath(a), entryRelPath(b));
+    });
+    return out;
+  }
+
+  if (sortMode === "delta") {
+    out.sort((a, b) => {
+      const deltaCmp = entryDeltaSize(b) - entryDeltaSize(a);
+      if (deltaCmp !== 0) return deltaCmp;
+
+      const modCmp = cmpModifiedDesc(entryModifiedMs(a), entryModifiedMs(b));
+      if (modCmp !== 0) return modCmp;
+
+      return cmpStringsCI(entryRelPath(a), entryRelPath(b));
+    });
+    return out;
+  }
+
+  out.sort((a, b) => {
+    const riskCmp = safeScore(b) - safeScore(a);
+    if (riskCmp !== 0) return riskCmp;
+
+    const modCmp = cmpModifiedDesc(entryModifiedMs(a), entryModifiedMs(b));
+    if (modCmp !== 0) return modCmp;
+
+    return cmpStringsCI(entryRelPath(a), entryRelPath(b));
+  });
+  return out;
+}
+
+/**
+ * Build a stable reviewed-state key scoped to `turnId` (when non-null) or rolling `mode`,
+ * plus `wsId` and `relPath`.
+ */
+export function makeReviewKey(opts = {}) {
+  const {
+    turnId = null,
+    mode = "last-turn",
+    wsId = "",
+    relPath = "",
+  } = opts || {};
+  const scope = turnId != null && turnId !== ""
+    ? `turn:${String(turnId).trim()}`
+    : `mode:${nonEmptyString(mode) || "last-turn"}`;
+  return `${scope}\0${String(wsId ?? "")}\0${String(relPath ?? "")}`;
+}

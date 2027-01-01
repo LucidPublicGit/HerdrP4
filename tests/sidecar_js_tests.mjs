@@ -794,6 +794,7 @@ test("GPUI mod static audit: zero .on_click( calls inside virtual-list row rende
     ["panel.js:fileRow", extractBraceBlock(panelSrc, /\bfileRow\s*\([^)]*\)\s*\{/, "panel.js:fileRow")],
     ["panel.js:recentFileRow", extractBraceBlock(panelSrc, /\brecentFileRow\s*\([^)]*\)\s*\{/, "panel.js:recentFileRow")],
     ["panel.js:renderAlertItem", extractBraceBlock(panelSrc, /\bconst\s+renderAlertItem\s*=\s*\([^)]*\)\s*=>\s*\{/, "panel.js:renderAlertItem")],
+    ["panel.js:renderMenuRow", extractBraceBlock(panelSrc, /\bfunction\s+renderMenuRow\s*\([^)]*\)\s*\{/, "panel.js:renderMenuRow")],
     ["px.js:diffRow", extractBraceBlock(pxSrc, /\bexport\s+function\s+diffRow\s*\([^)]*\)\s*\{/, "px.js:diffRow")],
     ["px.js:splitDiffRow", extractBraceBlock(pxSrc, /\bexport\s+function\s+splitDiffRow\s*\([^)]*\)\s*\{/, "px.js:splitDiffRow")],
     ["px.js:renderHunkRow", extractBraceBlock(pxSrc, /\bfunction\s+renderHunkRow\s*\([^)]*\)\s*\{/, "px.js:renderHunkRow")],
@@ -2103,7 +2104,9 @@ function createFakeGpui() {
       _id: null,
       _children: [],
       _onClick: null,
+      _onItemClick: null,
       _tooltip: null,
+      _roundedFull: false,
       ...meta,
     };
     const proxy = new Proxy(node, {
@@ -2114,7 +2117,9 @@ function createFakeGpui() {
         if (prop === "children") return (arr) => { if (Array.isArray(arr)) target._children.push(...arr); return proxy; };
         if (prop === "when") return (cond, fn) => { if (cond && typeof fn === "function") fn(proxy); return proxy; };
         if (prop === "on_click") return (fn) => { target._onClick = fn; return proxy; };
+        if (prop === "on_item_click") return (fn) => { target._onItemClick = fn; return proxy; };
         if (prop === "tooltip") return (tip) => { target._tooltip = tip; return proxy; };
+        if (prop === "rounded_full") return () => { target._roundedFull = true; return proxy; };
         if (prop === "hover") return () => proxy;
         return () => proxy;
       },
@@ -2142,6 +2147,15 @@ function findNodeById(node, id) {
   return null;
 }
 
+function findAllNodes(node, pred, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (pred(node)) out.push(node);
+  for (const child of node._children ?? []) {
+    findAllNodes(child, pred, out);
+  }
+  return out;
+}
+
 function collectNodeText(node, out = []) {
   if (node === null || node === undefined) return out;
   if (typeof node === "string" || typeof node === "number") {
@@ -2150,6 +2164,17 @@ function collectNodeText(node, out = []) {
   }
   if (typeof node === "object" && Array.isArray(node._children)) {
     for (const child of node._children) collectNodeText(child, out);
+  }
+  return out;
+}
+
+function collectNodeSvgs(node, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (node._tag === "svg" && typeof node._src === "string") {
+    out.push(node._src);
+  }
+  if (Array.isArray(node._children)) {
+    for (const child of node._children) collectNodeSvgs(child, out);
   }
   return out;
 }
@@ -2196,6 +2221,9 @@ function loadPanelModule(opts = {}) {
   const treeFetches = [];
   const recentFetches = [];
   const checkpoints = [];
+  const overlays = [];
+  let closeOverlayCount = 0;
+  let currentProps = opts.props ?? {};
   let spaceList = opts.spaces ?? [{ id: "sp-1", active: true, folder: "/tmp/p1", tabs: [{ id: "t-1", active: true }] }];
   let paneList = opts.panes ?? [];
   let focusedState = opts.focused ?? null;
@@ -2226,11 +2254,11 @@ function loadPanelModule(opts = {}) {
     run: () => {},
     shared: (k) => sharedState.get(k),
     setShared: (k, v) => sharedState.set(k, v),
-    openOverlay: () => {},
-    closeOverlay: () => {},
-    props: () => ({}),
+    openOverlay: (cfg) => { overlays.push(cfg); },
+    closeOverlay: () => { closeOverlayCount++; },
+    props: () => currentProps,
     nextCommand: () => new Promise(() => {}),
-    Recent: opts.Recent !== undefined ? opts.Recent : Recent,
+    Recent: "Recent" in opts ? opts.Recent : Recent,
     PX: {
       ...pxReal,
       fetchTree: async (target, cached) => {
@@ -2274,7 +2302,7 @@ function loadPanelModule(opts = {}) {
     console,
   };
 
-  const wrapped = `${stripped}\n;({ clKind, Panel });`;
+  const wrapped = `${stripped}\n;({ clKind, copyMenu, Panel });`;
   const exports = vm.runInNewContext(wrapped, mockEnv, { filename: "panel.js" });
   return {
     ...exports,
@@ -2284,6 +2312,9 @@ function loadPanelModule(opts = {}) {
     treeFetches,
     recentFetches,
     checkpoints,
+    overlays,
+    get closeOverlays() { return closeOverlayCount; },
+    setProps: (next) => { currentProps = next; },
     setSpaces: (next) => { spaceList = next; },
     setPanes: (next) => { paneList = next; },
     setFocused: (next) => { focusedState = next; },
@@ -2303,6 +2334,7 @@ function loadDiffModule(opts = {}) {
   const sharedWrites = [];
   const storage = opts.storage ?? new Map();
   const diffLoads = [];
+  const overlays = [];
   let spaceList = opts.spaces ?? [{ id: "sp-1", active: true, tabs: [{ id: "t-1", active: true }] }];
   let paneProps = opts.props ?? { view: "diff", space: "sp-1" };
 
@@ -2324,7 +2356,9 @@ function loadDiffModule(opts = {}) {
       sharedWrites.push({ key: k, value: v });
       sharedState.set(k, v);
     },
+    openOverlay: "openOverlay" in opts ? opts.openOverlay : ((cfg) => { overlays.push(cfg); }),
     props: () => paneProps,
+    Recent: "Recent" in opts ? opts.Recent : Recent,
     PX: {
       ...pxReal,
       fetchFileDiff: async (target, wsId, depot, limit, shelved, basis) => {
@@ -2355,6 +2389,7 @@ function loadDiffModule(opts = {}) {
     sharedWrites,
     storage,
     diffLoads,
+    overlays,
     setSpaces: (next) => { spaceList = next; },
     setProps: (next) => { paneProps = next; },
   };
@@ -3962,4 +3997,2722 @@ test("GPUI panel.js & diff.js: unopened files label alternate basis 'Full File',
   const ps1Src = fs.readFileSync(path.resolve(__dirname, "../shims/hooks/recent-edit-hook.ps1"), "utf8");
   assert.equal(ps1Src.includes("[ValidateSet("), false, "recent-edit-hook.ps1 must not use [ValidateSet(...)] which fails closed");
   assert.match(ps1Src, /-notin\s+@\(\s*"pre",\s*"post",\s*"stop"\s*\)/, "recent-edit-hook.ps1 must fail-open on unknown phase");
+});
+
+/* -------------------------------------------------------------------------- */
+/* 17. Wave 3B: Pure recent.js Unit Tests (Timeline, Provenance, Sort, Review)*/
+/* -------------------------------------------------------------------------- */
+
+test("recent.js: describeTurnPosition handles latest, historical k/N, single turn, empty/unmatched, and status labels", () => {
+  const turns = [
+    { id: 30, logical_turn: 3, status: "working", is_live: true },
+    { id: 20, logical_turn: 2, status: "blocked", is_live: false },
+    { id: 10, logical_turn: 1, status: "done", is_live: false },
+  ];
+
+  // Latest in multi-turn list (index 0 -> 1/3, isLatest: true, working -> Live)
+  assert.deepEqual(Recent.describeTurnPosition(turns[0], turns), {
+    index: 0,
+    total: 3,
+    positionLabel: "1/3",
+    isLatest: true,
+    isHistorical: false,
+    statusLabel: "Live",
+    isLive: true,
+  });
+
+  // Historical index 1 -> 2/3, blocked -> Blocked (isLive: true)
+  assert.deepEqual(Recent.describeTurnPosition(turns[1], turns), {
+    index: 1,
+    total: 3,
+    positionLabel: "2/3",
+    isLatest: false,
+    isHistorical: true,
+    statusLabel: "Blocked",
+    isLive: true,
+  });
+
+  // Oldest historical index 2 -> 3/3, done -> Done (isLive: false)
+  assert.deepEqual(Recent.describeTurnPosition(turns[2], turns), {
+    index: 2,
+    total: 3,
+    positionLabel: "3/3",
+    isLatest: false,
+    isHistorical: true,
+    statusLabel: "Done",
+    isLive: false,
+  });
+
+  // Match by logical_turn when id is omitted
+  const byLogical = Recent.describeTurnPosition({ logical_turn: 2 }, turns);
+  assert.equal(byLogical.index, 1);
+  assert.equal(byLogical.positionLabel, "2/3");
+  assert.equal(byLogical.statusLabel, "Blocked");
+
+  // Single turn -> "Latest"
+  assert.deepEqual(Recent.describeTurnPosition(turns[2], [turns[2]]), {
+    index: 0,
+    total: 1,
+    positionLabel: "Latest",
+    isLatest: true,
+    isHistorical: false,
+    statusLabel: "Done",
+    isLive: false,
+  });
+
+  // Empty/unmatched fallback
+  assert.deepEqual(Recent.describeTurnPosition({ id: 99, status: "done" }, []), {
+    index: -1,
+    total: 0,
+    positionLabel: "Latest",
+    isLatest: true,
+    isHistorical: false,
+    statusLabel: "Done",
+    isLive: false,
+  });
+  assert.deepEqual(Recent.describeTurnPosition(null, turns), {
+    index: -1,
+    total: 3,
+    positionLabel: "",
+    isLatest: true,
+    isHistorical: false,
+    statusLabel: "Done",
+    isLive: false,
+  });
+});
+
+test("recent.js: formatTurnPickerItem formats Live, Blocked, Done, 0f, missing timestamps, and Current/Latest badges", () => {
+  const now = 1_700_000_000_000;
+
+  const live = Recent.formatTurnPickerItem(
+    {
+      id: 30,
+      logical_turn: 3,
+      status: "working",
+      file_count: 4,
+      started_at_ms: now - 15_000,
+      agent_name: "claude",
+      terminal_id: "t1",
+    },
+    { isCurrent: true, isLatest: true, nowMs: now },
+  );
+  assert.deepEqual(live, {
+    label: "Turn #3 · Live · 4f (Current)",
+    sublabel: "claude (t1) · started 15s ago",
+    badge: "Current · Latest",
+    statusKind: "live",
+  });
+
+  const blocked = Recent.formatTurnPickerItem(
+    {
+      id: 25,
+      logical_turn: 2,
+      status: "blocked",
+      file_count: 0,
+      started_at_ms: null,
+      agent_name: "codex",
+    },
+    { isCurrent: false, isLatest: true, nowMs: now },
+  );
+  assert.deepEqual(blocked, {
+    label: "Turn #2 · Blocked · 0f (Latest)",
+    sublabel: "codex",
+    badge: "Latest",
+    statusKind: "blocked",
+  });
+
+  const done = Recent.formatTurnPickerItem(
+    {
+      id: 10,
+      logical_turn: 1,
+      status: "done",
+      end_state: "aborted",
+      file_count: 2,
+      ended_at_ms: now - 180_000,
+      agent_name: "claude",
+      terminal_id: "t1",
+    },
+    { isCurrent: true, isLatest: false, nowMs: now },
+  );
+  assert.deepEqual(done, {
+    label: "Turn #1 · 3m ago · 2f (Current)",
+    sublabel: "claude (t1) · aborted",
+    badge: "Current",
+    statusKind: "done",
+  });
+
+  // Missing timestamp + 0f + neither current nor latest
+  const minimal = Recent.formatTurnPickerItem(
+    { id: 5, logical_turn: 5, status: "done", file_count: 0 },
+    { isCurrent: false, isLatest: false, nowMs: now },
+  );
+  assert.deepEqual(minimal, {
+    label: "Turn #5 · 0f",
+    sublabel: "",
+    badge: "",
+    statusKind: "done",
+  });
+
+  // Null input degrades cleanly
+  assert.deepEqual(Recent.formatTurnPickerItem(null), {
+    label: "Turn",
+    sublabel: "",
+    badge: "",
+    statusKind: "done",
+  });
+});
+
+test("recent.js: parseBasisSource and formatBasisProvenance cover all canonical Rust sources, unknown fallback, historical frozen, and non-recent modes", () => {
+  assert.equal(Recent.parseBasisSource("Turn #3 (turn_start)"), "turn_start");
+  assert.equal(Recent.parseBasisSource("Turn #3 (p4_have)"), "p4_have");
+  assert.equal(Recent.parseBasisSource("Since 14:22:00 UTC (prior_rev)"), "prior_rev");
+  assert.equal(Recent.parseBasisSource("hook_pre"), "hook_pre");
+  assert.equal(Recent.parseBasisSource("", "new_file"), "new_file");
+  assert.equal(Recent.parseBasisSource(null, null), null);
+
+  const sourceCases = [
+    ["turn_start", "Turn snapshot", "ok", false],
+    ["prior_rev", "Prior snapshot", "ok", false],
+    ["hook_pre", "Pre-edit hook", "ok", false],
+    ["new_file", "New file", "ok", false],
+    ["p4_have", "P4 have fallback", "warn", true],
+  ];
+
+  for (const [src, shortLabel, tone, isFallback] of sourceCases) {
+    const prov = Recent.formatBasisProvenance({
+      meta: { basis_label: `Turn #3 (${src})` },
+      selBasis: { label: "Turn #3", isHistorical: false },
+      isOpened: true,
+      showingRecent: true,
+    });
+    assert.equal(prov.source, src, `source for ${src}`);
+    assert.equal(prov.shortLabel, shortLabel, `shortLabel for ${src}`);
+    assert.equal(prov.tone, tone, `tone for ${src}`);
+    assert.equal(prov.isFallback, isFallback, `isFallback for ${src}`);
+    assert.equal(prov.isHistorical, false);
+    if (isFallback) {
+      assert.equal(prov.comparisonText, "P4 have → Working copy (fallback)");
+      assert.match(prov.detail, /fell back to P4 have/i);
+    } else {
+      assert.equal(prov.comparisonText, "Turn #3 → Working copy");
+    }
+  }
+
+  // Rolling-window Rust basis_label format ("Since 14:22:00 UTC (prior_rev)")
+  const windowProv = Recent.formatBasisProvenance({
+    meta: { basis_label: "Since 14:22:00 UTC (prior_rev)" },
+    selBasis: { label: "Last 15m", isHistorical: false, baselineSource: "prior_rev" },
+    isOpened: true,
+    showingRecent: true,
+  });
+  assert.equal(windowProv.source, "prior_rev");
+  assert.equal(windowProv.shortLabel, "Prior snapshot");
+  assert.equal(windowProv.tone, "ok");
+  assert.equal(windowProv.isFallback, false);
+  assert.equal(windowProv.comparisonText, "Last 15m → Working copy");
+
+  // Graceful unknown-source fallback (tone: "muted", no crash)
+  const unknownWithLabel = Recent.formatBasisProvenance({
+    meta: { basis_label: "Turn #3 (future_source)" },
+    selBasis: { label: "Turn #3", isHistorical: false },
+    isOpened: true,
+    showingRecent: true,
+  });
+  assert.equal(unknownWithLabel.source, "future_source");
+  assert.equal(unknownWithLabel.shortLabel, "Turn #3");
+  assert.equal(unknownWithLabel.tone, "muted");
+  assert.equal(unknownWithLabel.isFallback, false);
+
+  const unknownNoLabel = Recent.formatBasisProvenance({
+    meta: { basis_label: "custom_unmapped" },
+    selBasis: null,
+    isOpened: true,
+    showingRecent: true,
+  });
+  assert.equal(unknownNoLabel.source, "custom_unmapped");
+  assert.equal(unknownNoLabel.shortLabel, "Recent delta");
+  assert.equal(unknownNoLabel.tone, "muted");
+  assert.equal(unknownNoLabel.isFallback, false);
+
+  // Historical frozen-at-turn-end (exact & fallback)
+  const histExact = Recent.formatBasisProvenance({
+    meta: { basis_label: "Turn #2 (turn_start)" },
+    selBasis: { label: "Turn #2", isHistorical: true },
+    isOpened: true,
+    showingRecent: true,
+  });
+  assert.equal(histExact.isHistorical, true);
+  assert.equal(histExact.comparisonText, "Turn #2 start → end (frozen)");
+  assert.equal(histExact.tone, "ok");
+
+  const histFallback = Recent.formatBasisProvenance({
+    meta: null,
+    selBasis: { label: "Turn #2", isHistorical: true, baselineSource: "p4_have" },
+    isOpened: true,
+    showingRecent: true,
+  });
+  assert.equal(histFallback.isHistorical, true);
+  assert.equal(histFallback.isFallback, true);
+  assert.equal(histFallback.tone, "warn");
+  assert.equal(histFallback.comparisonText, "P4 have → Turn #2 end (fallback)");
+
+  // Non-recent modes: opened P4 Have (with and without have_rev) + unopened Full File
+  const p4WithRev = Recent.formatBasisProvenance({
+    meta: { have_rev: 7 },
+    selBasis: { label: "Turn #3" },
+    isOpened: true,
+    showingRecent: false,
+  });
+  assert.equal(p4WithRev.shortLabel, "P4 Have");
+  assert.equal(p4WithRev.comparisonText, "P4 have #7 → Working copy");
+  assert.equal(p4WithRev.isFallback, false);
+
+  const p4NoRev = Recent.formatBasisProvenance({
+    meta: null,
+    selBasis: null,
+    isOpened: true,
+    showingRecent: false,
+  });
+  assert.equal(p4NoRev.shortLabel, "P4 Have");
+  assert.equal(p4NoRev.comparisonText, "P4 have → Working copy");
+
+  const fullFile = Recent.formatBasisProvenance({
+    meta: null,
+    selBasis: { label: "Turn #3" },
+    isOpened: false,
+    showingRecent: false,
+  });
+  assert.equal(fullFile.shortLabel, "Full File");
+  assert.equal(fullFile.comparisonText, "Full local file (unopened)");
+  assert.equal(fullFile.isFallback, false);
+});
+
+test("recent.js: sortRecentFiles supports recent, path, and delta modes without mutating input", () => {
+  const entries = [
+    {
+      id: "clean-new",
+      ws: { name: "ws-alpha" },
+      cl: { change: "401" },
+      f: { rel_path: "src/b.cpp", is_opened: true, added: 5, deleted: 5, modified_at_ms: 5000 },
+    },
+    {
+      id: "unopened-big",
+      ws: { name: "ws-alpha" },
+      cl: { change: "" },
+      f: { rel_path: "notes/a.md", is_opened: false, added: 80, deleted: 20, modified_at_ms: 4000 },
+    },
+    {
+      id: "overlap-old",
+      ws: { name: "ws-beta" },
+      cl: { change: "300" },
+      f: { rel_path: "src/z.cpp", is_opened: true, overlaps: ["dev2"], added: 1, deleted: 0, modified_at_ms: 1000 },
+    },
+    {
+      id: "unresolved",
+      ws: { name: "ws-alpha" },
+      cl: { change: "502" },
+      f: { rel_path: "src/c.cpp", is_opened: true, unresolved: true, added: 15, deleted: 15, modified_at_ms: 2000 },
+    },
+    {
+      id: "other-lock",
+      ws: { name: "ws-alpha" },
+      cl: { change: "default" },
+      f: { rel_path: "src/d.cpp", is_opened: true, other_lock: true, added: 2, deleted: 2, modified_at_ms: 6000 },
+    },
+    {
+      id: "outdated",
+      ws: { name: "ws-alpha" },
+      cl: { change: "502" },
+      f: { rel_path: "src/a.cpp", is_opened: true, have_rev: 1, head_rev: 3, added: 30, deleted: 0, modified_at_ms: 3000 },
+    },
+  ];
+  const origIds = entries.map((e) => e.id);
+
+  // "recent": risk score DESC (overlap 4 > unresolved 3 > other_lock 2 > outdated 1 > clean 0) -> mtime DESC -> path ASC
+  const byRecent = Recent.sortRecentFiles(entries, "recent");
+  assert.deepEqual(
+    byRecent.map((e) => e.id),
+    ["overlap-old", "unresolved", "other-lock", "outdated", "clean-new", "unopened-big"],
+  );
+
+  // "path": ws ASC -> opened before unopened -> numeric CL DESC (502 > 401) -> default -> unopened -> rel_path ASC
+  const byPath = Recent.sortRecentFiles(entries, "path");
+  assert.deepEqual(
+    byPath.map((e) => e.id),
+    ["outdated", "unresolved", "clean-new", "other-lock", "unopened-big", "overlap-old"],
+  );
+
+  // "delta": (added + deleted) DESC (100 > 30 [mtime 3000] > 30 [mtime 2000] > 10 > 4 > 1)
+  const byDelta = Recent.sortRecentFiles(entries, "delta");
+  assert.deepEqual(
+    byDelta.map((e) => e.id),
+    ["unopened-big", "outdated", "unresolved", "clean-new", "other-lock", "overlap-old"],
+  );
+
+  // Non-mutating invariant
+  assert.deepEqual(entries.map((e) => e.id), origIds, "sortRecentFiles must never mutate the input array");
+});
+
+test("recent.js: makeReviewKey isolates turn-scoped and rolling-window-scoped keys cleanly", () => {
+  const t30 = Recent.makeReviewKey({ turnId: 30, mode: "last-turn", wsId: "ws-1", relPath: "src/a.cpp" });
+  const t20 = Recent.makeReviewKey({ turnId: 20, mode: "last-turn", wsId: "ws-1", relPath: "src/a.cpp" });
+  const t0 = Recent.makeReviewKey({ turnId: 0, mode: "last-turn", wsId: "ws-1", relPath: "src/a.cpp" });
+  const w15 = Recent.makeReviewKey({ turnId: null, mode: "15m", wsId: "ws-1", relPath: "src/a.cpp" });
+  const w1h = Recent.makeReviewKey({ turnId: null, mode: "1h", wsId: "ws-1", relPath: "src/a.cpp" });
+
+  assert.equal(t30, "turn:30\0ws-1\0src/a.cpp");
+  assert.equal(t20, "turn:20\0ws-1\0src/a.cpp");
+  assert.equal(t0, "turn:0\0ws-1\0src/a.cpp");
+  assert.equal(w15, "mode:15m\0ws-1\0src/a.cpp");
+  assert.equal(w1h, "mode:1h\0ws-1\0src/a.cpp");
+  assert.equal(new Set([t30, t20, t0, w15, w1h]).size, 5);
+});
+
+/* -------------------------------------------------------------------------- */
+/* 18. Wave 3B: Panel UI/UX End-to-End Behavioral & Regression Tests          */
+/* -------------------------------------------------------------------------- */
+
+function makePanelFixture(opts = {}) {
+  const now = Date.now();
+  const turns = opts.turns ?? [
+    { id: 30, logical_turn: 3, status: "done", is_live: false, file_count: 2, ended_at_ms: now - 30_000, agent_name: "claude", terminal_id: "t1" },
+    { id: 20, logical_turn: 2, status: "done", is_live: false, file_count: 1, ended_at_ms: now - 120_000, agent_name: "claude", terminal_id: "t1" },
+    { id: 10, logical_turn: 1, status: "done", is_live: false, file_count: 1, ended_at_ms: now - 300_000, agent_name: "claude", terminal_id: "t1" },
+  ];
+  const recentByTurn = opts.recentByTurn ?? {
+    30: {
+      turn: turns[0],
+      available_turns: turns,
+      files: [
+        {
+          workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+          depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp",
+          action: "edit", is_opened: true, added: 6, deleted: 2,
+          modified_at_ms: now - 35_000, baseline_source: "turn_start",
+        },
+        {
+          workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+          depot_path: null, rel_path: "Notes/scratch.md",
+          action: "add", is_opened: false, added: 20, deleted: 0,
+          modified_at_ms: now - 25_000, baseline_source: "new_file",
+        },
+      ],
+    },
+    20: {
+      turn: turns[1],
+      available_turns: turns,
+      files: [
+        {
+          workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+          depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp",
+          action: "edit", is_opened: true, added: 3, deleted: 1,
+          modified_at_ms: now - 125_000, baseline_source: "turn_start",
+        },
+      ],
+    },
+    10: {
+      turn: turns[2],
+      available_turns: turns,
+      files: [
+        {
+          workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+          depot_path: "//depot/Game/Audio.cpp", rel_path: "Game/Audio.cpp",
+          action: "edit", is_opened: true, added: 9, deleted: 0,
+          modified_at_ms: now - 305_000, baseline_source: "p4_have",
+        },
+      ],
+    },
+  };
+
+  const tree = opts.tree ?? {
+    workspaces: [
+      {
+        workspace_id: "ws-1", name: "agent-combat", p4client: "dev_combat", role: "worker",
+        root_path: "/work/ws-1", opened_total: 2,
+        changelists: [
+          {
+            change: "501", kind: "work", description: "Combat tuning", shelved: false,
+            files: [
+              {
+                depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp",
+                action: "edit", file_type: "text", have_rev: 2, head_rev: 4,
+                other_lock: true, unresolved: true, overlaps: ["dev_audio"],
+                added: 6, deleted: 2,
+              },
+            ],
+          },
+          {
+            change: "default", kind: "work", description: "", shelved: false,
+            files: [
+              {
+                depot_path: "//depot/Game/Audio.cpp", rel_path: "Game/Audio.cpp",
+                action: "edit", file_type: "text", have_rev: 1, head_rev: 1,
+                overlaps: [], added: 9, deleted: 0,
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    active_overlaps: [],
+    pending_approvals: [],
+  };
+
+  const sharedState = opts.sharedState ?? new Map();
+  const hostOn = opts.hostOn ?? null;
+  const host = hostOn ?? "";
+  const spaceId = opts.spaceId ?? "sp-1";
+  const env = loadPanelModule({
+    sharedState,
+    storage: opts.storage,
+    spaces: opts.spaces ?? [{ id: spaceId, active: true, machine: hostOn, folder: "/work/ws-1", tabs: [{ id: "t1", active: true }] }],
+    panes: opts.panes ?? [{ pane: "p1", tab: "t1", terminal: hostOn ? `${hostOn}/t1` : "t1", cwd: "/work/ws-1" }],
+    focused: opts.focused ?? { space: spaceId, pane: "p1", terminal: hostOn ? `${hostOn}/t1` : "t1", cwd: "/work/ws-1" },
+    terminals: opts.terminals ?? [{ id: hostOn ? `${hostOn}/t1` : "t1", on: hostOn, agent: "claude", status: "done", turn: 3, cwd: "/work/ws-1" }],
+    fetchRecent: opts.fetchRecent ?? (async (_target, rOpts) => recentByTurn[rOpts?.turnId ?? 30]),
+    fetchFileDiff: opts.fetchFileDiff ?? (async (_target, _wsId, _depot, _limit, _shelved, basis) => ({
+      lines: ["@@ -1,1 +1,2 @@", "+change"],
+      added: 1,
+      deleted: 0,
+      is_binary: false,
+      basis_label: basis?.sinceTurn
+        ? `Turn #${basis.sinceTurn === 20 ? 2 : basis.sinceTurn === 10 ? 1 : 3} (turn_start)`
+        : (basis?.sinceMs != null ? "Since 14:22:00 UTC (prior_rev)" : undefined),
+      have_rev: 2,
+    })),
+    fetchTree: async () => tree,
+  });
+
+  const cx = makeTestCx();
+  cx.clipboard = [];
+  cx.write_to_clipboard = (txt) => { cx.clipboard.push(txt); };
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+
+  panel.host = host;
+  panel.space = spaceId;
+  panel.target = { cwd: "/work/ws-1", on: hostOn };
+  panel.loaded = true;
+  panel.visible = true;
+  panel.lastPoll = Date.now();
+  panel.lastRecentPoll = Date.now();
+  panel.tree = tree;
+  panel.rebuild();
+  panel.activeWsId = "ws-1";
+  panel.activeAgent = {
+    full: hostOn ? `${hostOn}/t1` : "t1",
+    localId: "t1",
+    on: hostOn,
+    agent: "claude",
+    workspaceId: "ws-1",
+    workspaceName: "agent-combat",
+    status: "done",
+    turn: 3,
+    cwd: "/work/ws-1",
+  };
+  panel.recentData = recentByTurn[30];
+  panel.rebuildRecent();
+
+  return { env, panel, cx, turns, recentByTurn };
+}
+
+test("GPUI panel.js: historical turn picker overlay, position 2/3, Historical/Latest anchors, 0 shortcut, and stale-turn All CLs refresh", async () => {
+  const { env, panel, cx } = makePanelFixture();
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+
+  // At latest turn (Turn #3): no Historical/Latest badges
+  let tree = panel.render(cx);
+  assert.equal(findNodeById(tree, "px-turn-historical"), null);
+  assert.equal(findNodeById(tree, "px-turn-latest"), null);
+
+  // Step to older turn (Turn #2, id 20)
+  panel.key({ key: "," }, cx);
+  await cx.flush();
+  assert.equal(panel.recentTurnId, 20);
+
+  tree = panel.render(cx);
+  const histBadge = findNodeById(tree, "px-turn-historical");
+  const latestBtn = findNodeById(tree, "px-turn-latest");
+  const trigger = findNodeById(tree, "px-turn-picker-trigger");
+  assert.ok(histBadge, "expected px-turn-historical badge on historical turn");
+  assert.ok(latestBtn, "expected px-turn-latest button on historical turn");
+  assert.ok(trigger, "expected px-turn-picker-trigger");
+  assert.match(collectNodeText(trigger).join(" "), /Turn #2 · 2\/3/, "turn label must show position 2/3");
+
+  // Click turn picker trigger -> opens overlay with formatted turns + Jump to Latest
+  trigger._onClick({}, cx);
+  assert.equal(env.overlays.length, 1);
+  const pickerMenu = env.overlays[0].props.menu;
+  assert.ok(pickerMenu.some((item) => item.label === "Jump to Latest" && item.shortcut === "0"));
+  const turn1ItemIdx = pickerMenu.findIndex((item) => String(item.label || "").includes("Turn #1"));
+  assert.ok(turn1ItemIdx >= 0, "expected Turn #1 entry in turn picker overlay");
+
+  // Render overlay via copyMenu() and click Turn #1 -> dispatches PANEL_ACTION and jumps directly
+  env.setProps({ menu: pickerMenu, overlay: "ov-turn-picker" });
+  const overlayTree = env.copyMenu();
+  const turn1Row = findNodeById(overlayTree, `px-menu-${turn1ItemIdx}`);
+  assert.ok(turn1Row && typeof turn1Row._onClick === "function");
+  turn1Row._onClick({}, cx);
+  assert.equal(env.closeOverlays, 1);
+  assert.equal(env.sharedState.get("perforce-sidecar.panel-action").action, "select-turn");
+  assert.equal(env.sharedState.get("perforce-sidecar.panel-action").turnId, 10);
+
+  panel.pollSharedRequests(cx);
+  await cx.flush();
+  assert.equal(panel.recentTurnId, 10);
+  tree = panel.render(cx);
+  assert.match(collectNodeText(findNodeById(tree, "px-turn-picker-trigger")).join(" "), /Turn #1 · 3\/3/);
+
+  // Press `0` -> returns to latest turn
+  panel.key({ key: "0" }, cx);
+  await cx.flush();
+  assert.equal(panel.recentTurnId, null);
+  tree = panel.render(cx);
+  assert.equal(findNodeById(tree, "px-turn-historical"), null);
+  assert.equal(findNodeById(tree, "px-turn-latest"), null);
+
+  // Step older again and click px-turn-latest -> returns to latest
+  panel.key({ key: "," }, cx);
+  await cx.flush();
+  assert.equal(panel.recentTurnId, 20);
+  tree = panel.render(cx);
+  findNodeById(tree, "px-turn-latest")._onClick({}, cx);
+  await cx.flush();
+  assert.equal(panel.recentTurnId, null);
+
+  // Step older again, then switch to All CLs -> clears recentTurnId AND immediately refreshes latest turn so All CLs never shows stale badges
+  panel.key({ key: "," }, cx);
+  await cx.flush();
+  assert.equal(panel.recentTurnId, 20);
+  const fetchesBeforeAll = env.recentFetches.length;
+
+  panel.setRecentMode("all", cx);
+  await cx.flush();
+  assert.equal(panel.recentMode, "all");
+  assert.equal(panel.recentTurnId, null, "switching to All CLs must clear recentTurnId");
+  assert.equal(
+    env.recentFetches.length,
+    fetchesBeforeAll + 1,
+    "switching from a historical turn to All CLs must immediately trigger refreshRecent",
+  );
+  assert.equal(env.recentFetches.at(-1).opts.window, "last-turn");
+  assert.equal(env.recentFetches.at(-1).opts.turnId, null);
+});
+
+test("GPUI panel.js: diff basis provenance sub-bar (exact, p4_have fallback, historical) and guided empty-state recovery CTA", async () => {
+  let nextDiffResponse = {
+    lines: ["@@ -1,1 +1,2 @@", "+hi"],
+    added: 1,
+    deleted: 0,
+    is_binary: false,
+    basis_label: "Turn #3 (turn_start)",
+    have_rev: 2,
+  };
+  const { env, panel, cx } = makePanelFixture({
+    fetchFileDiff: async () => nextDiffResponse,
+  });
+
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+
+  // 1) Exact snapshot provenance & spatially fixed [Δ Turn #3 | P4 Have] segments
+  let tree = panel.render(cx);
+  const basisBar = findNodeById(tree, "px-diff-basis-bar");
+  assert.ok(basisBar);
+  assert.equal(collectNodeText(findNodeById(tree, "px-diff-basis-toggle")).join(""), "Δ Turn #3");
+  assert.equal(collectNodeText(findNodeById(tree, "px-diff-basis-alt")).join(""), "P4 Have");
+  let provNode = findNodeById(tree, "px-diff-provenance");
+  assert.equal(collectNodeText(provNode).join(""), "Turn snapshot");
+  assert.equal(collectNodeSvgs(provNode).includes("mods/perforce-sidecar/alert.svg"), false);
+
+  // Toggling to P4 Have keeps Δ Turn #3 on the left and P4 Have on the right (no position swap)
+  panel.setDiffBasis("p4_have", cx);
+  await cx.flush();
+  tree = panel.render(cx);
+  const segChildren = findNodeById(tree, "px-diff-basis-bar")._children[0]._children;
+  assert.equal(collectNodeText(segChildren[0]).join(""), "Δ Turn #3", "left segment must stay Δ Turn #3");
+  assert.equal(collectNodeText(segChildren[1]).join(""), "P4 Have", "right segment must stay P4 Have");
+  assert.equal(collectNodeText(findNodeById(tree, "px-diff-basis-toggle")).join(""), "P4 Have");
+  assert.match(collectNodeText(findNodeById(tree, "px-diff-provenance")).join(""), /P4 have #2/);
+  panel.setDiffBasis("recent", cx);
+  await cx.flush();
+
+  // 2) Amber p4_have fallback provenance
+  nextDiffResponse = {
+    lines: ["@@ -1,1 +1,2 @@", "+hi"],
+    added: 1,
+    deleted: 0,
+    is_binary: false,
+    basis_label: "Turn #3 (p4_have)",
+    have_rev: 2,
+  };
+  panel.loadDiff(cx);
+  await cx.flush();
+  tree = panel.render(cx);
+  provNode = findNodeById(tree, "px-diff-provenance");
+  assert.equal(collectNodeText(provNode).join(""), "P4 have fallback");
+  assert.ok(
+    collectNodeSvgs(provNode).includes("mods/perforce-sidecar/alert.svg"),
+    "p4_have fallback provenance must render visible alert SVG",
+  );
+
+  // 3) Historical frozen turn provenance
+  nextDiffResponse = {
+    lines: ["@@ -1,1 +1,2 @@", "+hist"],
+    added: 1,
+    deleted: 0,
+    is_binary: false,
+    basis_label: "Turn #2 (turn_start)",
+    have_rev: 2,
+  };
+  panel.key({ key: "," }, cx);
+  await cx.flush();
+  tree = panel.render(cx);
+  provNode = findNodeById(tree, "px-diff-provenance");
+  assert.equal(collectNodeText(provNode).join(""), "Turn snapshot");
+  assert.ok(
+    collectNodeSvgs(provNode).includes("mods/perforce-sidecar/clock.svg"),
+    "historical turn provenance must render clock SVG",
+  );
+  assert.match(String(provNode._tooltip || ""), /frozen/i);
+
+  // 4) Guided empty-state recovery CTA (opened file -> Compare against P4 Have; unopened -> Show Full File)
+  panel.key({ key: "0" }, cx);
+  await cx.flush();
+  nextDiffResponse = {
+    lines: [],
+    added: 0,
+    deleted: 0,
+    is_binary: false,
+    note: null,
+    basis_label: "Turn #3 (turn_start)",
+    have_rev: 2,
+  };
+  panel.loadDiff(cx);
+  await cx.flush();
+
+  tree = panel.render(cx);
+  assert.ok(collectNodeText(tree).join(" ").includes("No content changes in Turn #3"));
+  const switchBtn = findNodeById(tree, "px-diff-empty-switch-basis");
+  assert.ok(switchBtn, "expected px-diff-empty-switch-basis CTA");
+  assert.equal(collectNodeText(switchBtn).join(""), "Compare against P4 Have");
+
+  const loadsBefore = env.diffLoads.length;
+  switchBtn._onClick({}, cx);
+  await cx.flush();
+  assert.equal(panel.diffBasisMode, "p4_have");
+  assert.equal(env.diffLoads.length, loadsBefore + 1);
+  assert.equal(env.diffLoads.at(-1).basis, undefined, "switching opened file to P4 Have omits turn basis");
+
+  // Unopened file empty-state CTA shows "Show Full File"
+  panel.itemClick("rf:ws-1\0Notes/scratch.md", cx);
+  await cx.flush();
+  tree = panel.render(cx);
+  const unopenedSwitchBtn = findNodeById(tree, "px-diff-empty-switch-basis");
+  assert.ok(unopenedSwitchBtn);
+  assert.equal(collectNodeText(unopenedSwitchBtn).join(""), "Show Full File");
+  unopenedSwitchBtn._onClick({}, cx);
+  await cx.flush();
+  assert.equal(panel.diffBasisMode, "p4_have");
+  assert.deepEqual(env.diffLoads.at(-1).basis, { relPath: "Notes/scratch.md" });
+});
+
+test("GPUI panel.js: P4 risk/CL continuity in recentFileRow, WCAG non-color fileRow badge, and Reveal in All CLs", async () => {
+  const now = Date.now();
+  const multiWsTree = {
+    workspaces: [
+      {
+        workspace_id: "ws-1", name: "agent-combat", p4client: "dev_combat", role: "worker",
+        root_path: "/work/ws-1", opened_total: 2,
+        changelists: [
+          {
+            change: "501", kind: "work", description: "Combat tuning", shelved: false,
+            files: [{
+              depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp",
+              action: "edit", file_type: "text", have_rev: 2, head_rev: 4,
+              other_lock: true, unresolved: true, overlaps: ["dev_audio"],
+              added: 6, deleted: 2,
+            }],
+          },
+          {
+            change: "default", kind: "work", description: "", shelved: false,
+            files: [{
+              depot_path: "//depot/Game/Audio.cpp", rel_path: "Game/Audio.cpp",
+              action: "edit", file_type: "text", have_rev: 1, head_rev: 1, overlaps: [],
+            }],
+          },
+        ],
+      },
+      {
+        workspace_id: "ws-2", name: "agent-ui", p4client: "dev_ui", role: "worker",
+        root_path: "/work/ws-2", opened_total: 1,
+        changelists: [
+          {
+            change: "600", kind: "work", description: "HUD", shelved: false,
+            files: [{
+              depot_path: "//depot/Game/Hud.cpp", rel_path: "Game/Hud.cpp",
+              action: "edit", file_type: "text", have_rev: 1, head_rev: 1, overlaps: [],
+            }],
+          },
+        ],
+      },
+    ],
+    active_overlaps: [],
+    pending_approvals: [],
+  };
+
+  const turn3 = { id: 30, logical_turn: 3, status: "done", is_live: false, file_count: 4, ended_at_ms: now - 10_000 };
+  const recentData = {
+    turn: turn3,
+    available_turns: [turn3],
+    files: [
+      {
+        workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+        depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp",
+        action: "edit", is_opened: true, added: 6, deleted: 2,
+        modified_at_ms: now - 15_000, baseline_source: "p4_have",
+      },
+      {
+        workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+        depot_path: "//depot/Game/Audio.cpp", rel_path: "Game/Audio.cpp",
+        action: "edit", is_opened: true, added: 2, deleted: 0,
+        modified_at_ms: now - 20_000, baseline_source: "turn_start",
+      },
+      {
+        workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+        depot_path: null, rel_path: "Notes/scratch.md",
+        action: "add", is_opened: false, added: 10, deleted: 0,
+        modified_at_ms: now - 25_000, baseline_source: "new_file",
+      },
+      {
+        workspace_id: "ws-2", workspace_name: "agent-ui", p4client: "dev_ui",
+        depot_path: "//depot/Game/Hud.cpp", rel_path: "Game/Hud.cpp",
+        action: "edit", is_opened: true, added: 4, deleted: 1,
+        modified_at_ms: now - 30_000, baseline_source: "turn_start",
+      },
+    ],
+  };
+
+  const { env, panel, cx } = makePanelFixture({
+    tree: multiWsTree,
+    recentByTurn: { 30: recentData },
+    turns: [turn3],
+  });
+  const c = palette(true, "default");
+
+  assert.equal(panel.recentHasMultiWs, true, "multi-workspace recent list must set recentHasMultiWs");
+
+  // 1) recentFileRow: CL #501, multi-ws pill, inherited overlaps/lock/outdated/unresolved, and p4_have fallback alert
+  const combatRow = panel.recentFileBy.get("rf:ws-1\0Game/Combat.cpp");
+  const combatNode = panel.recentFileRow(combatRow, FAKE_THEME, c);
+  const combatText = collectNodeText(combatNode);
+  const combatSvgs = collectNodeSvgs(combatNode);
+  assert.ok(combatText.includes("CL #501"), "expected numbered CL pill");
+  assert.ok(combatText.includes("agent-combat"), "expected multi-workspace pill when >1 ws");
+  assert.ok(combatSvgs.includes("mods/perforce-sidecar/users.svg"), "expected inherited overlaps icon");
+  assert.ok(combatSvgs.includes("mods/perforce-sidecar/lock.svg"), "expected inherited lock icon");
+  assert.ok(combatSvgs.includes("mods/perforce-sidecar/outdated.svg"), "expected inherited outdated icon");
+  assert.equal(
+    combatSvgs.filter((s) => s === "mods/perforce-sidecar/alert.svg").length,
+    1,
+    "only unresolved should render alert.svg (p4_have fallback uses distinct clock.svg + P4~ pill)",
+  );
+  assert.ok(combatSvgs.includes("mods/perforce-sidecar/clock.svg"), "p4_have fallback must render distinct amber clock.svg");
+  assert.ok(combatText.includes("P4~"), "p4_have fallback must render P4~ pill");
+  assert.match(String(combatNode._tooltip || ""), /fell back to P4 have/i);
+
+  // default CL pill & unopened pill
+  const audioNode = panel.recentFileRow(panel.recentFileBy.get("rf:ws-1\0Game/Audio.cpp"), FAKE_THEME, c);
+  assert.ok(collectNodeText(audioNode).includes("default"), "expected default CL pill");
+  const scratchNode = panel.recentFileRow(panel.recentFileBy.get("rf:ws-1\0Notes/scratch.md"), FAKE_THEME, c);
+  assert.ok(collectNodeText(scratchNode).includes("unopened"), "expected unopened pill");
+
+  // 2) fileRow in All CLs: WCAG non-color-only clock SVG + T#3 badge (and Δ fallback when turn number absent)
+  const treeCombatRow = panel.rows.find((r) => r.kind === "file" && r.fk === "ws-1\0//depot/Game/Combat.cpp");
+  const fileNodeT3 = panel.fileRow(treeCombatRow, FAKE_THEME, c);
+  assert.ok(collectNodeSvgs(fileNodeT3).includes("mods/perforce-sidecar/clock.svg"), "All CLs fileRow must render clock SVG");
+  assert.ok(collectNodeText(fileNodeT3).includes("T#3"), "All CLs fileRow must render non-color T#3 text badge");
+
+  panel.recentData = { ...recentData, turn: { ...recentData.turn, logical_turn: null } };
+  const fileNodeDelta = panel.fileRow(treeCombatRow, FAKE_THEME, c);
+  assert.ok(collectNodeSvgs(fileNodeDelta).includes("mods/perforce-sidecar/clock.svg"));
+  assert.ok(collectNodeText(fileNodeDelta).includes("Δ"), "All CLs fileRow must render Δ when logical_turn is absent");
+  panel.recentData = recentData;
+
+  // 3) itemMenu("rf:...") offers "Reveal in All CLs" -> switches to All CLs, expands collapsed ancestors, selects file
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+  panel.collapsed[panel.wsFoldKey("ws-1")] = true;
+  panel.collapsed[panel.clFoldKey("ws-1", "501")] = true;
+  panel.rebuild();
+
+  panel.itemMenu("rf:ws-1\0Game/Combat.cpp");
+  const ctxMenu = env.overlays.at(-1).props.menu;
+  const revealIdx = ctxMenu.findIndex((m) => m.action === "reveal-all-cls" && m.label === "Reveal in All CLs");
+  assert.ok(revealIdx >= 0, "expected Reveal in All CLs in recent file context menu");
+
+  env.setProps({ menu: ctxMenu, overlay: "ov-ctx" });
+  const ctxTree = env.copyMenu();
+  findNodeById(ctxTree, `px-menu-${revealIdx}`)._onClick({}, cx);
+  panel.pollSharedRequests(cx);
+  await cx.flush();
+
+  assert.equal(panel.recentMode, "all");
+  assert.equal(panel.isWsCollapsed("ws-1"), false, "Reveal in All CLs must expand collapsed workspace");
+  assert.equal(panel.isClCollapsed("ws-1", multiWsTree.workspaces[0].changelists[0]), false, "Reveal in All CLs must expand collapsed CL");
+  assert.equal(panel.selKey, "ws-1\0//depot/Game/Combat.cpp");
+});
+
+test("GPUI panel.js: mode-strip count badge, auto-select confirmation, Esc close guard, sort cycling, and per-turn reviewed checkmarks", async () => {
+  const { env, panel, cx } = makePanelFixture();
+
+  // 1) Mode-strip Last Turn live file count badge renders while in All CLs
+  assert.equal(panel.recentMode, "all");
+  let tree = panel.render(cx);
+  const lastTurnBtn = findNodeById(tree, "px-mode-last-turn");
+  assert.ok(lastTurnBtn);
+  assert.ok(collectNodeText(lastTurnBtn).includes("2"), "px-mode-last-turn must display live file count badge in All CLs");
+
+  // 2) Auto-select on entering last-turn, first click confirms instead of collapsing, second click collapses
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+  const firstFk = panel.recentRows[0].fk;
+  assert.equal(panel.selKey, firstFk);
+  assert.equal(panel.autoSelected, true);
+
+  panel.itemClick(firstFk, cx);
+  assert.equal(panel.selKey, firstFk, "clicking auto-selected row must confirm selection instead of collapsing");
+  assert.equal(panel.autoSelected, false);
+
+  panel.itemClick(firstFk, cx);
+  assert.equal(panel.selKey, null, "clicking confirmed row must collapse inline diff");
+  assert.equal(panel.userClosedDiffInRecent, true);
+
+  // Stepping turns clears userClosedDiffInRecent and auto-selects first file of new turn
+  panel.key({ key: "," }, cx);
+  await cx.flush();
+  assert.equal(panel.userClosedDiffInRecent, false);
+  assert.equal(panel.selKey, "rf:ws-1\0Game/Combat.cpp");
+  assert.equal(panel.autoSelected, true);
+
+  // Pressing Esc sets userClosedDiffInRecent so subsequent refreshRecent does NOT re-open inline diff
+  panel.key({ key: "escape" }, cx);
+  assert.equal(panel.selKey, null);
+  assert.equal(panel.userClosedDiffInRecent, true);
+  panel.refreshRecent(cx, true);
+  await cx.flush();
+  assert.equal(panel.selKey, null, "refreshRecent must respect userClosedDiffInRecent after Esc");
+
+  // Return to Turn #3 (2 files: Combat.cpp [risk=4, delta=8], Notes/scratch.md [risk=0, delta=20])
+  panel.key({ key: "0" }, cx);
+  await cx.flush();
+  assert.equal(panel.recentRows.length, 2);
+
+  // 3) Sort cycling via `o` and clicking px-recent-sort: recent -> path -> delta -> recent + localStorage persistence
+  assert.equal(panel.recentSort, "recent");
+  assert.equal(panel.recentRows[0].f.rel_path, "Game/Combat.cpp");
+
+  panel.key({ key: "o" }, cx);
+  assert.equal(panel.recentSort, "path");
+  assert.equal(env.storage.get("px-sidecar-recent-sort:local"), "path");
+  assert.equal(panel.recentRows[0].f.rel_path, "Game/Combat.cpp"); // opened CL #501 before unopened
+
+  tree = panel.render(cx);
+  const sortBtn = findNodeById(tree, "px-recent-sort");
+  assert.ok(sortBtn);
+  assert.equal(collectNodeText(sortBtn).join(""), "CL / Path");
+  sortBtn._onClick({}, cx);
+  assert.equal(panel.recentSort, "delta");
+  assert.equal(env.storage.get("px-sidecar-recent-sort:local"), "delta");
+  assert.equal(panel.recentRows[0].f.rel_path, "Notes/scratch.md", "delta sort must place +20 file before +6/-2 file");
+
+  panel.key({ key: "o" }, cx);
+  assert.equal(panel.recentSort, "recent");
+  assert.equal(env.storage.get("px-sidecar-recent-sort:local"), "recent");
+
+  // 4) Reviewed checkmarks (`v`), px-reviewed-progress (1/2, 2/2), and independent per-turn persistence
+  panel.itemClick("rf:ws-1\0Game/Combat.cpp", cx);
+  await cx.flush();
+  panel.key({ key: "v" }, cx);
+  assert.equal(panel.isFileReviewed(panel.recentFileBy.get("rf:ws-1\0Game/Combat.cpp")), true);
+
+  const c = palette(true, "default");
+  const reviewedRowNode = panel.recentFileRow(panel.recentFileBy.get("rf:ws-1\0Game/Combat.cpp"), FAKE_THEME, c);
+  assert.ok(collectNodeSvgs(reviewedRowNode).includes("mods/perforce-sidecar/check.svg"));
+
+  tree = panel.render(cx);
+  assert.equal(collectNodeText(findNodeById(tree, "px-reviewed-progress")).join(""), "1/2");
+
+  panel.key({ key: "j" }, cx);
+  await cx.flush();
+  panel.key({ key: "v" }, cx);
+  tree = panel.render(cx);
+  assert.equal(collectNodeText(findNodeById(tree, "px-reviewed-progress")).join(""), "2/2");
+
+  // Step to Turn #2 -> same file Combat.cpp is NOT marked reviewed in Turn #2
+  panel.key({ key: "," }, cx);
+  await cx.flush();
+  assert.equal(panel.isFileReviewed(panel.recentFileBy.get("rf:ws-1\0Game/Combat.cpp")), false);
+  tree = panel.render(cx);
+  assert.equal(findNodeById(tree, "px-reviewed-progress"), null);
+
+  // Return to Turn #3 -> reviewed progress 2/2 is preserved
+  panel.key({ key: "0" }, cx);
+  await cx.flush();
+  tree = panel.render(cx);
+  assert.equal(collectNodeText(findNodeById(tree, "px-reviewed-progress")).join(""), "2/2");
+});
+
+test("GPUI panel.js: agent picker overlay, multi-agent (1/2) chip, visible checkpoint alert icon, pin/unpin, and no-agent chip", async () => {
+  const terminals = [
+    { id: "t1", agent: "claude", status: "working", turn: 3, cwd: "/work/ws-1" },
+    { id: "t2", agent: "codex", status: "done", turn: 5, cwd: "/work/ws-1" },
+  ];
+  const { env, panel, cx } = makePanelFixture({
+    terminals,
+    panes: [
+      { pane: "p1", tab: "t1", terminal: "t1", cwd: "/work/ws-1" },
+      { pane: "p2", tab: "t1", terminal: "t2", cwd: "/work/ws-1" },
+    ],
+    focused: { space: "sp-1", pane: "p1", terminal: "t1", cwd: "/work/ws-1" },
+  });
+
+  panel.checkpointError = "px timed out";
+  let tree = panel.render(cx);
+  const chip = findNodeById(tree, "px-agent-chip");
+  assert.ok(chip, "expected px-agent-chip");
+  assert.match(collectNodeText(chip).join(""), /claude · t1 \(1\/2\)/, "expected (1/2) count with multiple agents");
+  assert.ok(collectNodeSvgs(chip).includes("mods/perforce-sidecar/alert.svg"), "checkpointError must show visible alert SVG");
+  assert.ok(collectNodeSvgs(chip).includes("mods/perforce-sidecar/chevron-down.svg"), "multi-agent chip must show picker chevron");
+  assert.match(String(chip._tooltip || ""), /Checkpoint warning: px timed out/);
+
+  // Click agent chip -> opens Agent Picker overlay with Auto-latch + both live agents
+  chip._onClick({}, cx);
+  assert.equal(env.overlays.length, 1);
+  const pickerMenu = env.overlays[0].props.menu;
+  const unpinIdx = pickerMenu.findIndex((m) => m.action === "unpin-agent" && m.label === "Auto-latch active terminal");
+  const t2Idx = pickerMenu.findIndex((m) => m.action === "select-agent" && m.payload?.full === "t2");
+  assert.ok(unpinIdx >= 0, "expected Auto-latch active terminal row");
+  assert.ok(t2Idx >= 0, "expected codex · t2 row in agent picker");
+
+  // Render overlay via copyMenu() and pin t2 via select-agent
+  env.setProps({ menu: pickerMenu, overlay: "ov-agents" });
+  let menuTree = env.copyMenu();
+  findNodeById(menuTree, `px-menu-${t2Idx}`)._onClick({}, cx);
+  panel.pollSharedRequests(cx);
+  await cx.flush();
+  assert.equal(panel.pinnedAgentAddr, "t2");
+  assert.equal(panel.activeAgent?.full, "t2");
+
+  // Re-open picker and click Auto-latch active terminal -> unpins back to focused agent t1
+  tree = panel.render(cx);
+  findNodeById(tree, "px-agent-chip")._onClick({}, cx);
+  const pickerMenu2 = env.overlays.at(-1).props.menu;
+  const unpinIdx2 = pickerMenu2.findIndex((m) => m.action === "unpin-agent");
+  env.setProps({ menu: pickerMenu2, overlay: "ov-agents-2" });
+  menuTree = env.copyMenu();
+  findNodeById(menuTree, `px-menu-${unpinIdx2}`)._onClick({}, cx);
+  panel.pollSharedRequests(cx);
+  await cx.flush();
+  assert.equal(panel.pinnedAgentAddr, null);
+  assert.equal(panel.activeAgent?.full, "t1");
+
+  // No active agent: px-no-agent-chip appears in last-turn mode, absent in All CLs
+  env.setTerminals([]);
+  env.setFocused(null);
+  panel.activeAgent = null;
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+  tree = panel.render(cx);
+  assert.equal(findNodeById(tree, "px-agent-chip"), null);
+  assert.ok(findNodeById(tree, "px-no-agent-chip"), "expected px-no-agent-chip in last-turn mode when no agent is active");
+
+  panel.setRecentMode("all", cx);
+  await cx.flush();
+  tree = panel.render(cx);
+  assert.equal(findNodeById(tree, "px-no-agent-chip"), null, "px-no-agent-chip must not clutter All CLs mode");
+});
+
+test("GPUI panel.js + diff.js: cross-pane nav contract, nonce dedup, remote-host isolation, and ? shortcuts overlay", async () => {
+  const sharedState = new Map();
+  const localFix = makePanelFixture({ sharedState, hostOn: null, spaceId: "sp-local" });
+  const remoteFix = makePanelFixture({ sharedState, hostOn: "vps", spaceId: "sp-vps" });
+
+  localFix.panel.setRecentMode("last-turn", localFix.cx);
+  remoteFix.panel.setRecentMode("last-turn", remoteFix.cx);
+  await localFix.cx.flush();
+  await remoteFix.cx.flush();
+
+  // Both panels publish host-scoped perforce-sidecar.nav cleanly
+  const navAll = sharedState.get("perforce-sidecar.nav");
+  assert.equal(navAll.byHost[""].total, 2);
+  assert.equal(navAll.byHost[""].index, 0);
+  assert.equal(navAll.byHost.vps.total, 2);
+  assert.equal(navAll.byHost.vps.index, 0);
+
+  // Remote DiffPane sends next / prev / toggle_reviewed -> remote Panel consumes once per nonce, local Panel ignores completely
+  const remoteDiffEnv = loadDiffModule({
+    sharedState,
+    spaces: [{ id: "sp-vps", active: true, machine: "vps", tabs: [{ id: "tv", active: true }] }],
+    props: { view: "diff", space: "sp-vps", on: "vps" },
+  });
+  const remoteDiffPane = new remoteDiffEnv.DiffPane();
+  remoteDiffPane.init(remoteFix.cx);
+
+  const localSelBefore = localFix.panel.selKey;
+  assert.equal(remoteFix.panel.selKey, "rf:ws-1\0Game/Combat.cpp");
+
+  // Remote j (next)
+  remoteDiffPane.key({ key: "j" }, remoteFix.cx);
+  localFix.panel.pollSharedRequests(localFix.cx);
+  remoteFix.panel.pollSharedRequests(remoteFix.cx);
+  await remoteFix.cx.flush();
+  assert.equal(remoteFix.panel.selKey, "rf:ws-1\0Notes/scratch.md", "remote panel must consume remote DiffPane next request");
+  assert.equal(localFix.panel.selKey, localSelBefore, "local panel must NEVER consume remote DiffPane nav requests");
+
+  // Re-polling the exact same nonce must be a no-op
+  remoteFix.panel.pollSharedRequests(remoteFix.cx);
+  assert.equal(remoteFix.panel.selKey, "rf:ws-1\0Notes/scratch.md");
+
+  // Remote v (toggle_reviewed)
+  remoteDiffPane.key({ key: "v" }, remoteFix.cx);
+  localFix.panel.pollSharedRequests(localFix.cx);
+  remoteFix.panel.pollSharedRequests(remoteFix.cx);
+  assert.equal(remoteFix.panel.isFileReviewed(remoteFix.panel.recentFileBy.get("rf:ws-1\0Notes/scratch.md")), true);
+  assert.equal(localFix.panel.reviewedKeys.size, 0, "local panel reviewed state must remain untouched");
+
+  // Re-polling same toggle_reviewed nonce must NOT double-toggle
+  remoteFix.panel.pollSharedRequests(remoteFix.cx);
+  assert.equal(remoteFix.panel.isFileReviewed(remoteFix.panel.recentFileBy.get("rf:ws-1\0Notes/scratch.md")), true);
+
+  // Remote k (prev)
+  remoteDiffPane.key({ key: "k" }, remoteFix.cx);
+  remoteFix.panel.pollSharedRequests(remoteFix.cx);
+  await remoteFix.cx.flush();
+  assert.equal(remoteFix.panel.selKey, "rf:ws-1\0Game/Combat.cpp");
+
+  // Panel `?` shortcut AND px-shortcuts-btn open categorized shortcuts overlay rendered cleanly by copyMenu() without clobbering clipboard
+  localFix.panel.key({ key: "?" }, localFix.cx);
+  assert.equal(localFix.env.overlays.length, 1);
+  const panelTree = localFix.panel.render(localFix.cx);
+  findNodeById(panelTree, "px-shortcuts-btn")._onClick({}, localFix.cx);
+  assert.equal(localFix.env.overlays.length, 2);
+
+  const shortcutsMenu = localFix.env.overlays[0].props.menu;
+  assert.ok(shortcutsMenu.some((m) => m.header && m.label === "Navigation"));
+  assert.ok(shortcutsMenu.some((m) => m.header && m.label === "Recent & Turn History"));
+  assert.ok(shortcutsMenu.some((m) => m.shortcut === "0"));
+  assert.ok(shortcutsMenu.some((m) => m.shortcut === "↑ / ↓ · j / k"));
+  assert.ok(shortcutsMenu.some((m) => m.shortcut === "← / → · h / l"));
+  assert.ok(shortcutsMenu.some((m) => m.shortcut === "T"));
+  assert.ok(shortcutsMenu.some((m) => m.shortcut === "g"));
+
+  localFix.env.setProps({ menu: shortcutsMenu, overlay: "ov-help" });
+  const helpTree = localFix.env.copyMenu();
+  const headerNode = findNodeById(helpTree, "px-menu-0");
+  assert.equal(headerNode._onClick, null, "section headers must not register click handlers");
+  const shortcutRowIdx = shortcutsMenu.findIndex((m) => m.shortcut === "↑ / ↓ · j / k");
+  assert.ok(shortcutRowIdx > 0, "expected ↑ / ↓ · j / k shortcut row");
+  findNodeById(helpTree, `px-menu-${shortcutRowIdx}`)._onClick({}, localFix.cx);
+  assert.equal(localFix.env.closeOverlays, 1);
+  assert.equal(localFix.cx.clipboard.length, 0, "clicking a shortcut row must close overlay without touching clipboard");
+});
+
+/* -------------------------------------------------------------------------- */
+/* 19. Wave 3B: Wide Diff Pane diff.js Provenance, CTAs, Nav & Degradation    */
+/* -------------------------------------------------------------------------- */
+
+test("GPUI diff.js: provenance bar (exact, amber fallback, historical frozen), Review CL badges, and basisMeta merge", async () => {
+  const sharedState = new Map();
+  let diffRes = {
+    lines: ["@@ -1,1 +1,2 @@", "+hello"],
+    added: 1,
+    deleted: 0,
+    is_binary: false,
+    basis_label: "Turn #3 (turn_start)",
+    have_rev: 4,
+  };
+  const env = loadDiffModule({
+    sharedState,
+    spaces: [{ id: "sp-1", active: true, tabs: [{ id: "t1", active: true }] }],
+    props: { view: "diff", space: "sp-1", on: null },
+    fetchFileDiff: async () => diffRes,
+  });
+  const cx = makeTestCx();
+  const pane = new env.DiffPane();
+  pane.init(cx);
+
+  // 1) Exact Turn #3 snapshot + Review CL badges
+  sharedState.set("perforce-sidecar.selection", {
+    byHost: {
+      "": {
+        on: null, cwd: "/work/ws-1", workspaceId: "ws-1", workspaceName: "agent-combat",
+        client: "dev_combat", cl: "501", clKind: "review", clDesc: "Inspect dash",
+        depot: "//depot/Game/Combat.cpp", rel: "Game/Combat.cpp", action: "edit",
+        isOpened: true, haveRev: 4, headRev: 4,
+        diffBasis: { mode: "recent", turnId: 30, sinceMs: null, label: "Turn #3", relPath: "Game/Combat.cpp" },
+        basisMeta: { isHistorical: false, baselineSource: "turn_start" },
+      },
+    },
+  });
+  pane.render(cx);
+  await cx.flush();
+  let tree = pane.render(cx);
+  assert.ok(findNodeById(tree, "pxd-provenance-bar"));
+  assert.equal(collectNodeText(findNodeById(tree, "pxd-comparison")).join(""), "Turn #3 → Working copy");
+  assert.equal(collectNodeText(findNodeById(tree, "pxd-provenance")).join(""), "Turn snapshot");
+  assert.equal(findNodeById(tree, "pxd-review-cl-badge"), null, "duplicate pxd-review-cl-badge must not render in provenance bar");
+  assert.equal(collectNodeText(findNodeById(tree, "pxd-header-review-badge")).join(""), "Review");
+  assert.equal(findNodeById(tree, "pxd-historical-badge"), null);
+
+  // 2) Amber p4_have fallback merged from sel.basisMeta + meta.basis_label
+  diffRes = {
+    lines: ["@@ -1,1 +1,2 @@", "+hello"],
+    added: 1,
+    deleted: 0,
+    is_binary: false,
+    basis_label: "Turn #3 (p4_have)",
+    have_rev: 4,
+  };
+  sharedState.set("perforce-sidecar.selection", {
+    byHost: {
+      "": {
+        on: null, cwd: "/work/ws-1", workspaceId: "ws-1", workspaceName: "agent-combat",
+        client: "dev_combat", cl: "501", clKind: "work",
+        depot: "//depot/Game/Combat.cpp", rel: "Game/Combat.cpp", action: "edit",
+        isOpened: true, haveRev: 4, headRev: 4,
+        diffBasis: { mode: "recent", turnId: 31, sinceMs: null, label: "Turn #3", relPath: "Game/Combat.cpp" },
+        basisMeta: { isHistorical: false, baselineSource: "p4_have" },
+      },
+    },
+  });
+  pane.render(cx);
+  await cx.flush();
+  tree = pane.render(cx);
+  const provBadge = findNodeById(tree, "pxd-provenance");
+  assert.equal(collectNodeText(provBadge).join(""), "P4 have fallback");
+  assert.ok(collectNodeSvgs(provBadge).includes("mods/perforce-sidecar/alert.svg"));
+  assert.equal(collectNodeText(findNodeById(tree, "pxd-comparison")).join(""), "P4 have → Working copy (fallback)");
+
+  // 3) Historical frozen turn from sel.basisMeta.isHistorical
+  diffRes = {
+    lines: ["@@ -1,1 +1,2 @@", "+hist"],
+    added: 1,
+    deleted: 0,
+    is_binary: false,
+    basis_label: "Turn #2 (turn_start)",
+    have_rev: 4,
+  };
+  sharedState.set("perforce-sidecar.selection", {
+    byHost: {
+      "": {
+        on: null, cwd: "/work/ws-1", workspaceId: "ws-1", workspaceName: "agent-combat",
+        client: "dev_combat", cl: "501", clKind: "work",
+        depot: "//depot/Game/Combat.cpp", rel: "Game/Combat.cpp", action: "edit",
+        isOpened: true, haveRev: 4, headRev: 4,
+        diffBasis: { mode: "recent", turnId: 20, sinceMs: null, label: "Turn #2", relPath: "Game/Combat.cpp" },
+        basisMeta: { isHistorical: true, baselineSource: "turn_start" },
+      },
+    },
+  });
+  pane.render(cx);
+  await cx.flush();
+  tree = pane.render(cx);
+  const histBadge = findNodeById(tree, "pxd-historical-badge");
+  assert.ok(histBadge, "expected pxd-historical-badge for historical turn");
+  assert.equal(collectNodeText(histBadge).join(""), "Historical · frozen at turn end");
+  assert.equal(collectNodeText(findNodeById(tree, "pxd-comparison")).join(""), "Turn #2 start → end (frozen)");
+
+  // 4) Rolling-window prior_rev provenance ("Since 14:22:00 UTC (prior_rev)")
+  diffRes = {
+    lines: ["@@ -1,1 +1,2 @@", "+win"],
+    added: 1,
+    deleted: 0,
+    is_binary: false,
+    basis_label: "Since 14:22:00 UTC (prior_rev)",
+    have_rev: 4,
+  };
+  sharedState.set("perforce-sidecar.selection", {
+    byHost: {
+      "": {
+        on: null, cwd: "/work/ws-1", workspaceId: "ws-1", workspaceName: "agent-combat",
+        client: "dev_combat", cl: "501", clKind: "work",
+        depot: "//depot/Game/Combat.cpp", rel: "Game/Combat.cpp", action: "edit",
+        isOpened: true, haveRev: 4, headRev: 4,
+        diffBasis: { mode: "recent", turnId: null, sinceMs: Date.now() - 900_000, label: "Last 15m", relPath: "Game/Combat.cpp" },
+        basisMeta: { isHistorical: false, baselineSource: "prior_rev" },
+      },
+    },
+  });
+  pane.render(cx);
+  await cx.flush();
+  tree = pane.render(cx);
+  assert.equal(collectNodeText(findNodeById(tree, "pxd-provenance")).join(""), "Prior snapshot");
+  assert.equal(collectNodeText(findNodeById(tree, "pxd-comparison")).join(""), "Last 15m → Working copy");
+  assert.equal(collectNodeSvgs(findNodeById(tree, "pxd-provenance")).includes("mods/perforce-sidecar/alert.svg"), false);
+});
+
+test("GPUI diff.js: state card empty turn-delta CTA (without mutating SELECTION) and error retry CTA", async () => {
+  const sharedState = new Map();
+  let shouldFail = false;
+  const env = loadDiffModule({
+    sharedState,
+    spaces: [{ id: "sp-1", active: true, tabs: [{ id: "t1", active: true }] }],
+    props: { view: "diff", space: "sp-1", on: null },
+    fetchFileDiff: async () => {
+      if (shouldFail) throw new Error("p4 server unreachable");
+      return { lines: [], added: 0, deleted: 0, is_binary: false, note: null };
+    },
+  });
+  const cx = makeTestCx();
+  const pane = new env.DiffPane();
+  pane.init(cx);
+
+  sharedState.set("perforce-sidecar.selection", {
+    byHost: {
+      "": {
+        on: null, cwd: "/work/ws-1", workspaceId: "ws-1", workspaceName: "agent-combat",
+        client: "dev_combat", cl: "501", depot: "//depot/Game/Combat.cpp", rel: "Game/Combat.cpp",
+        action: "edit", isOpened: true,
+        diffBasis: { mode: "recent", turnId: 30, sinceMs: null, label: "Turn #3", relPath: "Game/Combat.cpp" },
+      },
+    },
+  });
+
+  pane.render(cx);
+  await cx.flush();
+  let tree = pane.render(cx);
+  const text = collectNodeText(tree).join(" ");
+  assert.ok(text.includes("No Content Changes in Turn #3"), "expected turn-aware empty title");
+  assert.ok(text.includes("No content changes recorded for this file in Turn #3."), "expected turn-aware empty note");
+
+  const switchBtn = findNodeById(tree, "pxd-state-switch-basis");
+  assert.ok(switchBtn, "expected pxd-state-switch-basis CTA button");
+  assert.equal(collectNodeText(switchBtn).join(""), "Compare against P4 Have (d)");
+
+  const selWritesBefore = env.sharedWrites.filter((w) => w.key === "perforce-sidecar.selection").length;
+  switchBtn._onClick({}, cx);
+  await cx.flush();
+  assert.equal(pane.basisOverride, "p4_have");
+  assert.equal(env.diffLoads.length, 2);
+  assert.equal(
+    env.sharedWrites.filter((w) => w.key === "perforce-sidecar.selection").length,
+    selWritesBefore,
+    "clicking pxd-state-switch-basis must never mutate SELECTION",
+  );
+
+  // Error card shows pxd-state-retry CTA button and clicking retries fetchFileDiff
+  shouldFail = true;
+  pane.refresh(cx);
+  await cx.flush();
+  tree = pane.render(cx);
+  assert.ok(collectNodeText(tree).join(" ").includes("Unable to Load Diff"));
+  const retryBtn = findNodeById(tree, "pxd-state-retry");
+  assert.ok(retryBtn, "expected pxd-state-retry CTA button on error card");
+
+  shouldFail = false;
+  const loadsBeforeRetry = env.diffLoads.length;
+  retryBtn._onClick({}, cx);
+  await cx.flush();
+  assert.equal(env.diffLoads.length, loadsBeforeRetry + 1);
+  assert.equal(pane.error, null);
+});
+
+test("GPUI diff.js: pxd-file-nav, pxd-reviewed-toggle, j/k/v write nav-request with ZERO SELECTION writes, plus ? overlay & graceful degradation", async () => {
+  const sharedState = new Map();
+  const env = loadDiffModule({
+    sharedState,
+    spaces: [{ id: "sp-1", active: true, tabs: [{ id: "t1", active: true }] }],
+    props: { view: "diff", space: "sp-1", on: null },
+  });
+  const cx = makeTestCx();
+  cx.clipboard = [];
+  cx.write_to_clipboard = (txt) => { cx.clipboard.push(txt); };
+
+  const pane = new env.DiffPane();
+  pane.init(cx);
+
+  sharedState.set("perforce-sidecar.selection", {
+    byHost: {
+      "": {
+        on: null, cwd: "/work/ws-1", workspaceId: "ws-1", workspaceName: "agent-combat",
+        client: "dev_combat", cl: "501", depot: "//depot/Game/Combat.cpp", rel: "Game/Combat.cpp",
+        action: "edit", isOpened: true,
+        diffBasis: { mode: "recent", turnId: 30, sinceMs: null, label: "Turn #3", relPath: "Game/Combat.cpp" },
+      },
+    },
+  });
+  sharedState.set("perforce-sidecar.nav", {
+    byHost: {
+      "": { index: 1, total: 3, mode: "last-turn", reviewed: false, canPrev: true, canNext: true },
+    },
+  });
+
+  pane.render(cx);
+  await cx.flush();
+  const tree = pane.render(cx);
+
+  const fileNav = findNodeById(tree, "pxd-file-nav");
+  assert.ok(fileNav, "expected pxd-file-nav when nav.total > 1");
+  assert.ok(collectNodeText(fileNav).join(" ").includes("File 2/3"));
+  const prevBtn = findNodeById(tree, "pxd-prev-file");
+  const nextBtn = findNodeById(tree, "pxd-next-file");
+  const revBtn = findNodeById(tree, "pxd-reviewed-toggle");
+  assert.ok(prevBtn && nextBtn && revBtn);
+
+  const assertNavAction = (trigger, expectedAction, prevNonce) => {
+    trigger();
+    const req = sharedState.get("perforce-sidecar.nav-request");
+    assert.equal(req.action, expectedAction);
+    assert.equal(req.hostKey, "");
+    assert.equal(req.host, "");
+    assert.ok(req.nonce > prevNonce, "nav-request nonce must strictly increase");
+    return req.nonce;
+  };
+
+  let lastNonce = 0;
+  lastNonce = assertNavAction(() => prevBtn._onClick({}, cx), "prev", lastNonce);
+  lastNonce = assertNavAction(() => nextBtn._onClick({}, cx), "next", lastNonce);
+  lastNonce = assertNavAction(() => revBtn._onClick({}, cx), "toggle_reviewed", lastNonce);
+  lastNonce = assertNavAction(() => pane.key({ key: "j" }, cx), "next", lastNonce);
+  lastNonce = assertNavAction(() => pane.key({ key: "k" }, cx), "prev", lastNonce);
+  lastNonce = assertNavAction(() => pane.key({ key: "v" }, cx), "toggle_reviewed", lastNonce);
+
+  assert.equal(
+    env.sharedWrites.filter((w) => w.key === "perforce-sidecar.selection").length,
+    0,
+    "DiffPane navigation and reviewed actions must NEVER write to perforce-sidecar.selection",
+  );
+
+  // `?` and `pxd-help` open shortcuts overlay cleanly and render via panel.js copyMenu() without clobbering clipboard
+  pane.key({ key: "?" }, cx);
+  assert.equal(env.overlays.length, 1);
+  findNodeById(tree, "pxd-help")._onClick({}, cx);
+  assert.equal(env.overlays.length, 2);
+
+  const diffHelpMenu = env.overlays[0].props.menu;
+  assert.ok(diffHelpMenu.some((m) => m.header && m.label === "Navigation"));
+  assert.ok(diffHelpMenu.some((m) => m.shortcut === "j / k"));
+
+  const panelEnv = loadPanelModule({ props: { menu: diffHelpMenu, overlay: "ov-diff-help" } });
+  const diffHelpTree = panelEnv.copyMenu();
+  assert.equal(findNodeById(diffHelpTree, "px-menu-0")._onClick, null, "diff shortcuts section header must not be clickable");
+  const rowIdx = diffHelpMenu.findIndex((m) => m.shortcut === "j / k");
+  findNodeById(diffHelpTree, `px-menu-${rowIdx}`)._onClick({}, cx);
+  assert.equal(panelEnv.closeOverlays, 1);
+  assert.equal(cx.clipboard.length, 0, "clicking diff shortcuts row must NOT clobber clipboard");
+
+  // Also verify copyMenu handles legacy action: "noop" safely without clobbering clipboard
+  panelEnv.setProps({ menu: [{ label: "Noop row", action: "noop", text: "should-not-copy" }], overlay: "ov-noop" });
+  findNodeById(panelEnv.copyMenu(), "px-menu-0")._onClick({}, cx);
+  assert.equal(panelEnv.closeOverlays, 2);
+  assert.equal(cx.clipboard.length, 0, "noop menu item must close overlay without writing to clipboard");
+
+  // Graceful degradation when openOverlay is unavailable
+  const degradedShared = new Map();
+  degradedShared.set("perforce-sidecar.selection", {
+    byHost: {
+      "": {
+        on: null, cwd: "/work/ws-1", workspaceId: "ws-1", workspaceName: "agent-combat",
+        client: "dev_combat", cl: "501", depot: "//depot/Game/Combat.cpp", rel: "Game/Combat.cpp",
+        action: "edit", isOpened: true,
+        diffBasis: { mode: "recent", turnId: 20, sinceMs: null, label: "Turn #2", relPath: "Game/Combat.cpp" },
+        basisMeta: { isHistorical: true, baselineSource: "p4_have" },
+      },
+    },
+  });
+  const degradedEnv = loadDiffModule({
+    sharedState: degradedShared,
+    openOverlay: undefined,
+    spaces: [{ id: "sp-1", active: true, tabs: [{ id: "t1", active: true }] }],
+    props: { view: "diff", space: "sp-1", on: null },
+    fetchFileDiff: async () => ({
+      lines: ["@@ -1,1 +1,2 @@", "+fallback"],
+      added: 1,
+      deleted: 0,
+      is_binary: false,
+      basis_label: "Turn #2 (p4_have)",
+    }),
+  });
+  const degradedPane = new degradedEnv.DiffPane();
+  degradedPane.init(cx);
+  degradedPane.render(cx);
+  await cx.flush();
+  const degTree = degradedPane.render(cx);
+  assert.equal(collectNodeText(findNodeById(degTree, "pxd-provenance")).join(""), "P4 have fallback");
+  assert.equal(collectNodeText(findNodeById(degTree, "pxd-comparison")).join(""), "P4 have → Turn #2 end (fallback)");
+  assert.doesNotThrow(() => degradedPane.key({ key: "?" }, cx));
+  assert.doesNotThrow(() => findNodeById(degTree, "pxd-help")._onClick({}, cx));
+});
+
+/* -------------------------------------------------------------------------- */
+/* 20. Round 1 Root-Cause Regression Tests (panel.js & diff.js)               */
+/* -------------------------------------------------------------------------- */
+
+test("GPUI panel.js R1: rolling-window (5m/15m/1h) -> All CLs triggers refreshRecent and prevents stale badge bleed", async () => {
+  const now = Date.now();
+  const turns = [
+    { id: 30, logical_turn: 3, status: "done", is_live: false, file_count: 1, ended_at_ms: now - 30_000, agent_name: "claude", terminal_id: "t1" },
+  ];
+  const latestTurnData = {
+    turn: turns[0],
+    available_turns: turns,
+    files: [
+      {
+        workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+        depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp",
+        action: "edit", is_opened: true, added: 6, deleted: 2,
+        modified_at_ms: now - 35_000, baseline_source: "turn_start",
+      },
+    ],
+  };
+  const rollingWindowData = (win) => ({
+    turn: null,
+    effective_window: win,
+    available_turns: turns,
+    files: [
+      {
+        workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+        depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp",
+        action: "edit", is_opened: true, added: 6, deleted: 2,
+        modified_at_ms: now - 35_000, baseline_source: "prior_rev",
+      },
+      {
+        workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+        depot_path: "//depot/Game/Audio.cpp", rel_path: "Game/Audio.cpp",
+        action: "edit", is_opened: true, added: 9, deleted: 0,
+        modified_at_ms: now - 45_000, baseline_source: "prior_rev",
+      },
+    ],
+  });
+
+  let holdLastTurn = false;
+  let resolveLastTurn = null;
+  const { env, panel, cx } = makePanelFixture({
+    turns,
+    recentByTurn: { 30: latestTurnData },
+    fetchRecent: async (_target, rOpts) => {
+      if (rOpts?.window === "5m" || rOpts?.window === "15m" || rOpts?.window === "1h") {
+        return rollingWindowData(rOpts.window);
+      }
+      if (holdLastTurn) {
+        return new Promise((resolve) => { resolveLastTurn = () => resolve(latestTurnData); });
+      }
+      return latestTurnData;
+    },
+  });
+  const c = palette(true, "default");
+
+  // Switch to 15m rolling window (turn: null, 2 files)
+  panel.setRecentMode("15m", cx);
+  await cx.flush();
+  assert.equal(panel.recentMode, "15m");
+  assert.equal(panel.recentData.turn, null);
+  assert.equal(panel.recentRows.length, 2);
+
+  // Switch back to All CLs while keeping the refreshed last-turn fetch in flight
+  holdLastTurn = true;
+  const fetchesBefore = env.recentFetches.length;
+  panel.setRecentMode("all", cx);
+  assert.equal(panel.recentMode, "all");
+  assert.equal(env.recentFetches.length, fetchesBefore + 1, "returning from 15m to All CLs must immediately trigger refreshRecent");
+  assert.equal(env.recentFetches.at(-1).opts.window, "last-turn");
+  assert.equal(env.recentFetches.at(-1).opts.turnId, null);
+
+  // While recentData still holds the 15m rolling-window snapshot (turn: null, 2 files):
+  assert.equal(panel.recentData.turn, null);
+  const treeDuringFlight = panel.render(cx);
+  const lastTurnBtn = findNodeById(treeDuringFlight, "px-mode-last-turn");
+  assert.ok(lastTurnBtn);
+  assert.equal(
+    collectNodeText(lastTurnBtn).includes("2"),
+    false,
+    "px-mode-last-turn must NOT show stale rolling-window count (2) while turn is null",
+  );
+
+  const treeCombatRow = panel.rows.find((r) => r.kind === "file" && r.fk === "ws-1\0//depot/Game/Combat.cpp");
+  const fileNode = panel.fileRow(treeCombatRow, FAKE_THEME, c);
+  assert.equal(
+    collectNodeText(fileNode).includes("Δ"),
+    false,
+    "All CLs fileRow must NOT bleed stale Δ badge from rolling-window snapshot",
+  );
+  assert.equal(
+    collectNodeSvgs(fileNode).includes("mods/perforce-sidecar/clock.svg"),
+    false,
+    "All CLs fileRow must NOT render clock SVG while recentData is a rolling-window snapshot",
+  );
+  assert.equal(panel.availableRecentBasis(treeCombatRow), null, "All CLs must not expose rolling-window basis");
+
+  // Resolve in-flight refresh -> fresh Turn #3 snapshot restores exact badge & count
+  holdLastTurn = false;
+  resolveLastTurn();
+  await cx.flush();
+  const treeAfter = panel.render(cx);
+  assert.ok(collectNodeText(findNodeById(treeAfter, "px-mode-last-turn")).includes("1"));
+  const freshFileNode = panel.fileRow(treeCombatRow, FAKE_THEME, c);
+  assert.ok(collectNodeText(freshFileNode).includes("T#3"));
+
+  // Also verify 5m and 1h trigger refreshRecent when returning to All CLs
+  for (const win of ["5m", "1h"]) {
+    panel.setRecentMode(win, cx);
+    await cx.flush();
+    const before = env.recentFetches.length;
+    panel.setRecentMode("all", cx);
+    await cx.flush();
+    assert.equal(env.recentFetches.length, before + 1, `returning from ${win} to All CLs must refresh latest turn`);
+    assert.equal(env.recentFetches.at(-1).opts.window, "last-turn");
+  }
+});
+
+test("GPUI panel.js R1: scrollable copyMenu() for >9 turns (openTurnPicker virtual list + scrollbar + click guards)", async () => {
+  const now = Date.now();
+  const turns = Array.from({ length: 12 }, (_, idx) => {
+    const logical = 12 - idx;
+    return {
+      id: logical * 10,
+      logical_turn: logical,
+      status: "done",
+      is_live: false,
+      file_count: (logical % 3) + 1,
+      ended_at_ms: now - (idx + 1) * 60_000,
+      agent_name: "claude",
+      terminal_id: "t1",
+    };
+  });
+  const recentByTurn = {};
+  for (const t of turns) {
+    recentByTurn[t.id] = {
+      turn: t,
+      available_turns: turns,
+      files: [
+        {
+          workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+          depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp",
+          action: "edit", is_opened: true, added: t.logical_turn, deleted: 0,
+          modified_at_ms: t.ended_at_ms, baseline_source: "turn_start",
+        },
+      ],
+    };
+  }
+
+  const { env, panel, cx } = makePanelFixture({
+    turns,
+    recentByTurn,
+    fetchRecent: async (_target, rOpts) => recentByTurn[rOpts?.turnId ?? turns[0].id],
+  });
+
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+
+  panel.openTurnPicker();
+  assert.equal(env.overlays.length, 1);
+  const pickerMenu = env.overlays[0].props.menu;
+  assert.equal(pickerMenu.length, 13, "expected 1 header + 12 turn rows");
+
+  env.setProps({ menu: pickerMenu, overlay: "ov-12-turns" });
+  const menuTree = env.copyMenu();
+
+  const vlists = findAllNodes(menuTree, (n) => n._tag === "v_virtual_list" && n._id === "px-menu-list");
+  const scrollbars = findAllNodes(menuTree, (n) => n._tag === "scrollbar" && n._id === "px-menu-list");
+  assert.equal(vlists.length, 1, "copyMenu() with >9 turns must render v_virtual_list('px-menu-list')");
+  assert.equal(scrollbars.length, 1, "copyMenu() with >9 turns must render Scrollbar.vertical('px-menu-list')");
+
+  const vlist = vlists[0];
+  assert.equal(vlist._count, pickerMenu.length);
+  assert.equal(typeof vlist._onItemClick, "function", "px-menu-list must register on_item_click handler");
+
+  // Rendered virtual-list rows must NOT attach nested on_click handlers
+  const renderedRows = vlist._renderRange({ start: 0, end: 4 });
+  assert.equal(renderedRows.length, 4);
+  for (const row of renderedRows) {
+    assert.equal(row._onClick, null, "virtual-list menu rows must use on_item_click, not row on_click");
+  }
+
+  // Clicking header item (index 0) is a no-op
+  const closeBeforeHeader = env.closeOverlays;
+  vlist._onItemClick("0", cx);
+  assert.equal(env.closeOverlays, closeBeforeHeader, "clicking header row in scrollable copyMenu must be a no-op");
+  assert.equal(env.sharedState.get("perforce-sidecar.panel-action"), undefined);
+
+  // Clicking Turn #5 via on_item_click dispatches select-turn with turnId=50
+  const turn5Idx = pickerMenu.findIndex((m) => String(m.label || "").includes("Turn #5"));
+  assert.ok(turn5Idx > 0);
+  vlist._onItemClick(String(turn5Idx), cx);
+  assert.equal(env.closeOverlays, closeBeforeHeader + 1);
+  const act = env.sharedState.get("perforce-sidecar.panel-action");
+  assert.equal(act.action, "select-turn");
+  assert.equal(act.turnId, 50);
+
+  // Clicking a disabled item inside a scrollable copyMenu() is also a no-op
+  const menuWithDisabled = [
+    ...pickerMenu.slice(0, 1),
+    { label: "Unavailable turn", sublabel: "Pruned", disabled: true, action: "select-turn", host: "", payload: { turnId: 999 } },
+    ...pickerMenu.slice(1),
+  ];
+  env.setProps({ menu: menuWithDisabled, overlay: "ov-disabled" });
+  const disabledTree = env.copyMenu();
+  const disabledVlist = findAllNodes(disabledTree, (n) => n._tag === "v_virtual_list" && n._id === "px-menu-list")[0];
+  const closeBeforeDisabled = env.closeOverlays;
+  const prevNonce = env.sharedState.get("perforce-sidecar.panel-action").nonce;
+  disabledVlist._onItemClick("1", cx);
+  assert.equal(env.closeOverlays, closeBeforeDisabled, "clicking disabled row in scrollable copyMenu must be a no-op");
+  assert.equal(env.sharedState.get("perforce-sidecar.panel-action").nonce, prevNonce);
+});
+
+test("GPUI panel.js R1: in-flight turn switch shows #px-turn-loading spinner and optimistic Turn #2 label", async () => {
+  const { panel, cx } = makePanelFixture();
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+
+  // Cached recentData is Turn #3 (id 30); simulate in-flight switch to Turn #2 (id 20)
+  assert.equal(panel.recentData.turn.id, 30);
+  panel.recentBusy = true;
+  panel.recentTurnId = 20;
+
+  let tree = panel.render(cx);
+  const loadingNode = findNodeById(tree, "px-turn-loading");
+  assert.ok(loadingNode, "expected #px-turn-loading while recentBusy is true");
+  assert.ok(
+    collectNodeSvgs(loadingNode).includes("mods/perforce-sidecar/spinner.svg"),
+    "#px-turn-loading must render spinner.svg",
+  );
+  const triggerText = collectNodeText(findNodeById(tree, "px-turn-picker-trigger")).join(" ");
+  assert.match(triggerText, /Turn #2 · 2\/3/, "renderTurnBar must optimistically show Turn #2 instead of stale Turn #3");
+  assert.doesNotMatch(triggerText, /Turn #3/);
+  assert.ok(findNodeById(tree, "px-turn-historical"), "Historical pill must align with optimistic Turn #2");
+
+  // Reverse optimistic transition: cached Turn #2 while jumping back to latest (recentTurnId = null)
+  panel.recentData = { ...panel.recentData, turn: panel.recentData.available_turns[1] };
+  panel.recentTurnId = null;
+  panel.recentBusy = true;
+  tree = panel.render(cx);
+  assert.ok(findNodeById(tree, "px-turn-loading"));
+  assert.match(collectNodeText(findNodeById(tree, "px-turn-picker-trigger")).join(" "), /Turn #3 · 1\/3/);
+  assert.equal(findNodeById(tree, "px-turn-historical"), null);
+});
+
+test("GPUI panel.js R1: inline segmented basis control no-op on active pill & error Retry CTA in renderDiffEmpty", async () => {
+  let shouldFail = false;
+  const { env, panel, cx } = makePanelFixture({
+    fetchFileDiff: async () => {
+      if (shouldFail) throw new Error("p4 server unreachable");
+      return { lines: ["@@ -1,1 +1,2 @@", "+ok"], added: 1, deleted: 0, is_binary: false, basis_label: "Turn #3 (turn_start)" };
+    },
+  });
+
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+  assert.equal(panel.diffBasisMode, "recent");
+
+  // 1) Clicking already-active px-diff-basis-toggle must NOT flip diffBasisMode or reload diff
+  let tree = panel.render(cx);
+  const loadsBeforeActive = env.diffLoads.length;
+  findNodeById(tree, "px-diff-basis-toggle")._onClick({}, cx);
+  await cx.flush();
+  assert.equal(panel.diffBasisMode, "recent", "clicking already-active px-diff-basis-toggle must not flip basis");
+  assert.equal(env.diffLoads.length, loadsBeforeActive, "clicking already-active px-diff-basis-toggle must not reload diff");
+
+  // Clicking inactive px-diff-basis-alt switches cleanly to p4_have
+  findNodeById(tree, "px-diff-basis-alt")._onClick({}, cx);
+  await cx.flush();
+  assert.equal(panel.diffBasisMode, "p4_have");
+  assert.equal(env.diffLoads.length, loadsBeforeActive + 1);
+
+  // Clicking already-active px-diff-basis-toggle in p4_have mode is also a no-op
+  tree = panel.render(cx);
+  const loadsBeforeHaveActive = env.diffLoads.length;
+  findNodeById(tree, "px-diff-basis-toggle")._onClick({}, cx);
+  await cx.flush();
+  assert.equal(panel.diffBasisMode, "p4_have");
+  assert.equal(env.diffLoads.length, loadsBeforeHaveActive);
+
+  // Clicking inactive px-diff-basis-alt switches cleanly back to recent
+  findNodeById(tree, "px-diff-basis-alt")._onClick({}, cx);
+  await cx.flush();
+  assert.equal(panel.diffBasisMode, "recent");
+  assert.equal(env.diffLoads.length, loadsBeforeHaveActive + 1);
+
+  // 2) Error state with selBasis renders #px-diff-empty-retry (NOT #px-diff-empty-switch-basis)
+  shouldFail = true;
+  panel.loadDiff(cx);
+  await cx.flush();
+  assert.equal(panel.diff.error, true);
+
+  tree = panel.render(cx);
+  const retryBtn = findNodeById(tree, "px-diff-empty-retry");
+  assert.ok(retryBtn, "error state in renderDiffEmpty must render #px-diff-empty-retry");
+  assert.equal(collectNodeText(retryBtn).join(""), "Retry");
+  assert.equal(
+    findNodeById(tree, "px-diff-empty-switch-basis"),
+    null,
+    "error state in renderDiffEmpty must NOT render #px-diff-empty-switch-basis",
+  );
+
+  // Clicking #px-diff-empty-retry triggers loadDiff and recovers
+  shouldFail = false;
+  const loadsBeforeRetry = env.diffLoads.length;
+  retryBtn._onClick({}, cx);
+  await cx.flush();
+  assert.equal(env.diffLoads.length, loadsBeforeRetry + 1, "clicking #px-diff-empty-retry must trigger loadDiff");
+  assert.equal(panel.diff.error, false);
+});
+
+test("GPUI panel.js R1: single diff load on Reveal in All CLs & ancestor unfold + scroll on Recent -> All CLs", async () => {
+  const { env, panel, cx } = makePanelFixture();
+  const cl501 = panel.tree.workspaces[0].changelists[0];
+
+  // 1) Reveal in All CLs triggers fetchFileDiff exactly ONCE
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+  assert.equal(panel.selKey, "rf:ws-1\0Game/Combat.cpp");
+
+  const loadsBeforeReveal = env.diffLoads.length;
+  panel.itemMenu("rf:ws-1\0Game/Combat.cpp");
+  const ctxMenu = env.overlays.at(-1).props.menu;
+  const revealIdx = ctxMenu.findIndex((m) => m.action === "reveal-all-cls");
+  assert.ok(revealIdx >= 0);
+
+  env.setProps({ menu: ctxMenu, overlay: "ov-reveal-once" });
+  findNodeById(env.copyMenu(), `px-menu-${revealIdx}`)._onClick({}, cx);
+  panel.pollSharedRequests(cx);
+  await cx.flush();
+
+  assert.equal(panel.recentMode, "all");
+  assert.equal(panel.selKey, "ws-1\0//depot/Game/Combat.cpp");
+  assert.equal(
+    env.diffLoads.length,
+    loadsBeforeReveal + 1,
+    "Reveal in All CLs must trigger fetchFileDiff exactly ONCE (not twice)",
+  );
+
+  // 2) Switching setRecentMode("all", cx) unfolds collapsed workspace & CL ancestors and scrolls to selected file
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+  assert.equal(panel.selKey, "rf:ws-1\0Game/Combat.cpp");
+
+  panel.collapsed[panel.wsFoldKey("ws-1")] = true;
+  panel.collapsed[panel.clFoldKey("ws-1", "501")] = true;
+  panel.rebuild();
+  assert.equal(panel.isWsCollapsed("ws-1"), true);
+  assert.equal(panel.isClCollapsed("ws-1", cl501), true);
+
+  panel.scroll.scrolledTo.length = 0;
+  panel.setRecentMode("all", cx);
+  await cx.flush();
+
+  assert.equal(panel.isWsCollapsed("ws-1"), false, "setRecentMode('all') must expand collapsed workspace ancestor");
+  assert.equal(panel.isClCollapsed("ws-1", cl501), false, "setRecentMode('all') must expand collapsed CL ancestor");
+  assert.equal(panel.selKey, "ws-1\0//depot/Game/Combat.cpp");
+  const expectedRowIdx = panel.rows.findIndex((r) => r.kind === "file" && r.fk === "ws-1\0//depot/Game/Combat.cpp");
+  assert.ok(expectedRowIdx >= 0);
+  assert.ok(
+    panel.scroll.scrolledTo.some((s) => s.idx === expectedRowIdx),
+    "setRecentMode('all') must scroll to the selected file after expanding collapsed ancestors",
+  );
+});
+
+test("GPUI panel.js R1: single-agent picker without pinning, #px-checkpoint-warn when activeAgent is null, and v no-op in All CLs", async () => {
+  const { env, panel, cx } = makePanelFixture();
+
+  // 1) Single live unpinned agent: clicking px-agent-chip opens Agent Picker without pinning pinnedAgentAddr
+  assert.equal(panel.pinnedAgentAddr, null);
+  let tree = panel.render(cx);
+  const chip = findNodeById(tree, "px-agent-chip");
+  assert.ok(chip);
+  assert.ok(collectNodeSvgs(chip).includes("mods/perforce-sidecar/chevron-down.svg"));
+
+  chip._onClick({}, cx);
+  assert.equal(env.overlays.length, 1, "clicking single-agent px-agent-chip must open Agent Picker overlay");
+  assert.equal(panel.pinnedAgentAddr, null, "opening single-agent picker must NOT pin pinnedAgentAddr");
+  const pickerMenu = env.overlays[0].props.menu;
+  assert.ok(pickerMenu.some((m) => m.action === "unpin-agent" && m.active === true));
+  assert.ok(pickerMenu.some((m) => m.action === "select-agent" && m.payload?.full === "t1"));
+
+  // 2) activeAgent === null with checkpointError renders #px-checkpoint-warn with alert.svg and tooltip
+  env.setTerminals([]);
+  env.setFocused(null);
+  panel.activeAgent = null;
+  panel.checkpointError = "px timed out";
+
+  tree = panel.render(cx);
+  assert.equal(findNodeById(tree, "px-agent-chip"), null);
+  const warnNode = findNodeById(tree, "px-checkpoint-warn");
+  assert.ok(warnNode, "renderModeStrip must render #px-checkpoint-warn when activeAgent is null and checkpointError is set");
+  assert.ok(collectNodeSvgs(warnNode).includes("mods/perforce-sidecar/alert.svg"));
+  assert.match(String(warnNode._tooltip || ""), /px timed out/);
+  // Clicking #px-checkpoint-warn dismisses the stale checkpoint error cleanly
+  assert.equal(typeof warnNode._onClick, "function", "#px-checkpoint-warn must be click-to-dismiss");
+  warnNode._onClick({}, cx);
+  assert.equal(panel.checkpointError, null, "clicking #px-checkpoint-warn must clear checkpointError");
+  assert.equal(findNodeById(panel.render(cx), "px-checkpoint-warn"), null);
+
+  // 3) Pressing `v` in All CLs mode must NOT mutate reviewedKeys or NAV_STATE.reviewed
+  panel.select(panel.fileBy.get("ws-1\0//depot/Game/Combat.cpp"));
+  assert.equal(panel.recentMode, "all");
+  assert.equal(panel.reviewedKeys.size, 0);
+  assert.equal(env.sharedState.get("perforce-sidecar.nav").byHost[""].reviewed, false);
+
+  panel.key({ key: "v" }, cx);
+  assert.equal(panel.reviewedKeys.size, 0, "pressing v in All CLs must NOT mutate reviewedKeys");
+  assert.equal(env.sharedState.get("perforce-sidecar.nav").byHost[""].reviewed, false, "pressing v in All CLs must NOT mutate NAV_STATE.reviewed");
+});
+
+test("GPUI panel.js R1: WCAG 1.4.1 zero color-only status dots across agent chip, mode strip, wsPill, and turn bar", async () => {
+  const now = Date.now();
+  const multiWsTree = {
+    workspaces: [
+      {
+        workspace_id: "ws-1", name: "agent-combat", p4client: "dev_combat", role: "worker",
+        root_path: "/work/ws-1", opened_total: 1,
+        changelists: [{
+          change: "501", kind: "work", description: "Combat", shelved: false,
+          files: [{ depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp", action: "edit", overlaps: ["dev_other"] }],
+        }],
+      },
+      {
+        workspace_id: "ws-2", name: "agent-ui", p4client: "dev_ui", role: "worker",
+        root_path: "/work/ws-2", opened_total: 1,
+        changelists: [{
+          change: "502", kind: "work", description: "UI", shelved: false,
+          files: [{ depot_path: "//depot/Game/Hud.cpp", rel_path: "Game/Hud.cpp", action: "edit", overlaps: [] }],
+        }],
+      },
+    ],
+    active_overlaps: [{ depot_path: "//depot/Game/Combat.cpp", primary_client: "dev_combat", conflicting_client: "dev_other" }],
+    pending_approvals: [],
+  };
+
+  const { env, panel, cx } = makePanelFixture({ tree: multiWsTree });
+
+  // Static audit: zero .rounded_full() bare status dots in panel.js or diff.js
+  const panelSrc = fs.readFileSync(path.join(MOD_DIR, "panel.js"), "utf8");
+  const diffSrc = fs.readFileSync(path.join(MOD_DIR, "diff.js"), "utf8");
+  assert.equal(/\.rounded_full\s*\(/.test(panelSrc), false, "panel.js must not render bare rounded_full color-only dots");
+  assert.equal(/\.rounded_full\s*\(/.test(diffSrc), false, "diff.js must not render bare rounded_full color-only dots");
+  const fixedDotRe = /\.size\(\s*[456]\s*\)(?:\.[a-zA-Z0-9_]+\([^)]*\))*\.rounded\(\s*[234]\s*\)/;
+  assert.equal(fixedDotRe.test(panelSrc), false, "panel.js must not render fixed-radius color-only status dots");
+  assert.equal(fixedDotRe.test(diffSrc), false, "diff.js must not render fixed-radius color-only status dots");
+
+  // 1) px-agent-chip renders distinct state-specific SVG icons & px-mode-last-turn renders spinner.svg when working
+  const expectedAgentIcons = [
+    ["working", "mods/perforce-sidecar/spinner.svg"],
+    ["blocked", "mods/perforce-sidecar/lock.svg"],
+    ["error", "mods/perforce-sidecar/alert.svg"],
+    ["done", "mods/perforce-sidecar/check.svg"],
+  ];
+  for (const [status, expectedIcon] of expectedAgentIcons) {
+    env.setTerminals([{ id: "t1", agent: "claude", status, turn: 3, cwd: "/work/ws-1" }]);
+    const tree = panel.render(cx);
+    const chip = findNodeById(tree, "px-agent-chip");
+    assert.ok(chip, `expected px-agent-chip for status=${status}`);
+    assert.ok(
+      collectNodeSvgs(chip).includes(expectedIcon),
+      `px-agent-chip for status=${status} must render ${expectedIcon}`,
+    );
+    assert.equal(findAllNodes(chip, (n) => n._roundedFull).length, 0);
+
+    const lastTurnBtn = findNodeById(tree, "px-mode-last-turn");
+    assert.equal(
+      collectNodeSvgs(lastTurnBtn).includes("mods/perforce-sidecar/spinner.svg"),
+      status === "working",
+      `px-mode-last-turn must render spinner.svg iff working (status=${status})`,
+    );
+  }
+
+  // 2) wsPill renders users.svg when hasOverlaps (zero bare dots)
+  const treeAll = panel.render(cx);
+  const ws1Pill = findNodeById(treeAll, "px-ws-pill-ws-1");
+  const ws2Pill = findNodeById(treeAll, "px-ws-pill-ws-2");
+  assert.ok(ws1Pill && ws2Pill);
+  assert.ok(collectNodeSvgs(ws1Pill).includes("mods/perforce-sidecar/users.svg"), "wsPill with overlaps must render users.svg");
+  assert.equal(collectNodeSvgs(ws2Pill).includes("mods/perforce-sidecar/users.svg"), false);
+  assert.equal(findAllNodes(ws1Pill, (n) => n._roundedFull).length, 0);
+
+  // 3) renderTurnBar renders spinner.svg for working and lock.svg for blocked (zero bare dots)
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+
+  const workingTurn = { id: 30, logical_turn: 3, status: "working", is_live: true, file_count: 1, started_at_ms: now - 5_000 };
+  panel.recentData = { ...panel.recentData, turn: workingTurn, available_turns: [workingTurn] };
+  let turnTree = panel.render(cx);
+  let turnBar = findNodeById(turnTree, "px-turn-bar");
+  assert.ok(collectNodeSvgs(turnBar).includes("mods/perforce-sidecar/spinner.svg"), "working renderTurnBar must render spinner.svg");
+  assert.equal(findAllNodes(turnBar, (n) => n._roundedFull).length, 0);
+
+  const blockedTurn = { id: 30, logical_turn: 3, status: "blocked", is_live: true, file_count: 1, started_at_ms: now - 5_000 };
+  panel.recentData = { ...panel.recentData, turn: blockedTurn, available_turns: [blockedTurn] };
+  turnTree = panel.render(cx);
+  turnBar = findNodeById(turnTree, "px-turn-bar");
+  assert.ok(collectNodeSvgs(turnBar).includes("mods/perforce-sidecar/lock.svg"), "blocked renderTurnBar must render lock.svg");
+  assert.equal(findAllNodes(turnBar, (n) => n._roundedFull).length, 0);
+});
+
+test("GPUI diff.js R1: binary guard, live/blocked/historical(2/5) provenance, nav index -1, boundary guards, reviewed progress, and panel ? p/n alias", async () => {
+  const sharedState = new Map();
+  let diffRes = { lines: [], added: 0, deleted: 0, is_binary: true, note: null };
+  const env = loadDiffModule({
+    sharedState,
+    spaces: [{ id: "sp-1", active: true, tabs: [{ id: "t1", active: true }] }],
+    props: { view: "diff", space: "sp-1", on: null },
+    fetchFileDiff: async () => diffRes,
+  });
+  const cx = makeTestCx();
+  const pane = new env.DiffPane();
+  pane.init(cx);
+
+  const baseSel = {
+    on: null, cwd: "/work/ws-1", workspaceId: "ws-1", workspaceName: "agent-combat",
+    client: "dev_combat", cl: "501", clKind: "work",
+    depot: "//depot/Game/Tex.uasset", rel: "Game/Tex.uasset", action: "edit",
+    fileType: "binary", isOpened: true, haveRev: 2, headRev: 2,
+    diffBasis: { mode: "recent", turnId: 30, sinceMs: null, label: "Turn #3", relPath: "Game/Tex.uasset" },
+  };
+
+  // 1) Binary file in recent mode renders state card WITHOUT pxd-state-switch-basis
+  sharedState.set("perforce-sidecar.selection", { byHost: { "": baseSel } });
+  pane.render(cx);
+  await cx.flush();
+  let tree = pane.render(cx);
+  assert.ok(collectNodeText(tree).join(" ").includes("Binary File — No Textual Diff"));
+  assert.equal(findNodeById(tree, "pxd-state-switch-basis"), null, "binary state card must NOT render pxd-state-switch-basis");
+
+  // 2) Live working, Blocked awaiting approval, and Historical (2/5) provenance badges
+  diffRes = { lines: ["@@ -1,1 +1,2 @@", "+line"], added: 1, deleted: 0, is_binary: false, basis_label: "Turn #5 (turn_start)", have_rev: 2 };
+  sharedState.set("perforce-sidecar.selection", {
+    byHost: {
+      "": {
+        ...baseSel,
+        depot: "//depot/Game/Combat.cpp", rel: "Game/Combat.cpp", fileType: "text",
+        diffBasis: { mode: "recent", turnId: 50, sinceMs: null, label: "Turn #5", relPath: "Game/Combat.cpp" },
+        basisMeta: { isHistorical: false, turnStatus: "working", turnPosition: "1/5", baselineSource: "turn_start" },
+      },
+    },
+  });
+  pane.render(cx);
+  await cx.flush();
+  tree = pane.render(cx);
+  let liveBadge = findNodeById(tree, "pxd-live-badge");
+  assert.ok(liveBadge, "expected pxd-live-badge when turnStatus is working");
+  assert.equal(collectNodeText(liveBadge).join(""), "Live · working");
+  assert.ok(collectNodeSvgs(liveBadge).includes("mods/perforce-sidecar/spinner.svg"));
+
+  sharedState.set("perforce-sidecar.selection", {
+    byHost: {
+      "": {
+        ...baseSel,
+        depot: "//depot/Game/Combat.cpp", rel: "Game/Combat.cpp", fileType: "text",
+        diffBasis: { mode: "recent", turnId: 51, sinceMs: null, label: "Turn #5", relPath: "Game/Combat.cpp" },
+        basisMeta: { isHistorical: false, turnStatus: "blocked", turnPosition: "1/5", baselineSource: "turn_start" },
+      },
+    },
+  });
+  pane.render(cx);
+  await cx.flush();
+  tree = pane.render(cx);
+  liveBadge = findNodeById(tree, "pxd-live-badge");
+  assert.ok(liveBadge, "expected pxd-live-badge when turnStatus is blocked");
+  assert.equal(collectNodeText(liveBadge).join(""), "Blocked · awaiting approval");
+  assert.ok(collectNodeSvgs(liveBadge).includes("mods/perforce-sidecar/lock.svg"));
+
+  sharedState.set("perforce-sidecar.selection", {
+    byHost: {
+      "": {
+        ...baseSel,
+        depot: "//depot/Game/Combat.cpp", rel: "Game/Combat.cpp", fileType: "text",
+        diffBasis: { mode: "recent", turnId: 40, sinceMs: null, label: "Turn #4", relPath: "Game/Combat.cpp" },
+        basisMeta: { isHistorical: true, turnStatus: "done", turnPosition: "2/5", baselineSource: "turn_start" },
+      },
+    },
+  });
+  pane.render(cx);
+  await cx.flush();
+  tree = pane.render(cx);
+  assert.equal(findNodeById(tree, "pxd-live-badge"), null);
+  assert.equal(
+    collectNodeText(findNodeById(tree, "pxd-historical-badge")).join(""),
+    "Historical (2/5) · frozen at turn end",
+  );
+
+  // 3) nav.index === -1 renders "3 files" (NEVER "File 0/3"!) and reviewedCount/total displays in pxd-reviewed-toggle
+  sharedState.set("perforce-sidecar.nav", {
+    byHost: {
+      "": { index: -1, total: 3, mode: "last-turn", reviewed: false, reviewedCount: 1, canPrev: false, canNext: true },
+    },
+  });
+  tree = pane.render(cx);
+  const navTextMinusOne = collectNodeText(findNodeById(tree, "pxd-file-nav")).join(" ");
+  assert.ok(navTextMinusOne.includes("3 files"), "nav.index === -1 must render '3 files'");
+  assert.equal(navTextMinusOne.includes("File 0/3"), false, "nav.index === -1 must NEVER render 'File 0/3'");
+  assert.equal(collectNodeText(findNodeById(tree, "pxd-reviewed-toggle")).join(""), "Mark reviewed (1/3)");
+
+  // 4) Boundary states: index 0 (canPrev: false) & last index (canNext: false)
+  sharedState.set("perforce-sidecar.nav", {
+    byHost: {
+      "": { index: 0, total: 3, mode: "last-turn", reviewed: true, reviewedCount: 1, canPrev: false, canNext: true },
+    },
+  });
+  tree = pane.render(cx);
+  assert.equal(collectNodeText(findNodeById(tree, "pxd-reviewed-toggle")).join(""), "Reviewed 1/3");
+  assert.equal(findNodeById(tree, "pxd-prev-file")._onClick, null, "disabled pxd-prev-file at index 0 must have no _onClick");
+  assert.equal(typeof findNodeById(tree, "pxd-next-file")._onClick, "function");
+
+  const writesBeforeK = env.sharedWrites.filter((w) => w.key === "perforce-sidecar.nav-request").length;
+  pane.key({ key: "k" }, cx);
+  assert.equal(
+    env.sharedWrites.filter((w) => w.key === "perforce-sidecar.nav-request").length,
+    writesBeforeK,
+    "pressing k when canPrev is false must emit ZERO NAV_REQUEST writes",
+  );
+
+  sharedState.set("perforce-sidecar.nav", {
+    byHost: {
+      "": { index: 2, total: 3, mode: "last-turn", reviewed: false, reviewedCount: 1, canPrev: true, canNext: false },
+    },
+  });
+  tree = pane.render(cx);
+  assert.equal(findNodeById(tree, "pxd-next-file")._onClick, null, "disabled pxd-next-file at last index must have no _onClick");
+  assert.equal(typeof findNodeById(tree, "pxd-prev-file")._onClick, "function");
+
+  const writesBeforeJ = env.sharedWrites.filter((w) => w.key === "perforce-sidecar.nav-request").length;
+  pane.key({ key: "j" }, cx);
+  assert.equal(
+    env.sharedWrites.filter((w) => w.key === "perforce-sidecar.nav-request").length,
+    writesBeforeJ,
+    "pressing j when canNext is false must emit ZERO NAV_REQUEST writes",
+  );
+
+  // Pressing `v` in All CLs mode emits ZERO NAV_REQUEST writes
+  sharedState.set("perforce-sidecar.nav", {
+    byHost: {
+      "": { index: 0, total: 3, mode: "all", reviewed: false, reviewedCount: 0, canPrev: false, canNext: true },
+    },
+  });
+  const writesBeforeV = env.sharedWrites.filter((w) => w.key === "perforce-sidecar.nav-request").length;
+  pane.key({ key: "v" }, cx);
+  assert.equal(
+    env.sharedWrites.filter((w) => w.key === "perforce-sidecar.nav-request").length,
+    writesBeforeV,
+    "pressing v in All CLs mode must emit ZERO NAV_REQUEST writes",
+  );
+
+  // 5) Static & runtime check: panel.js ? shortcuts overlay includes p / n aliases ("[ / ] · p / n")
+  const panelSrc = fs.readFileSync(path.join(MOD_DIR, "panel.js"), "utf8");
+  assert.ok(panelSrc.includes('"[ / ] · p / n"'), "panel.js ? shortcuts overlay source must include '[ / ] · p / n'");
+  const panelFix = makePanelFixture();
+  panelFix.panel.openShortcutsOverlay();
+  const helpItems = panelFix.env.overlays.at(-1).props.menu;
+  assert.ok(
+    helpItems.some((m) => m.shortcut === "[ / ] · p / n"),
+    "panel.js openShortcutsOverlay() must expose '[ / ] · p / n' shortcut row",
+  );
+});
+
+/* -------------------------------------------------------------------------- */
+/* 21. Round 3: Cross-Language Provenance Contract & Regression Tests         */
+/* -------------------------------------------------------------------------- */
+
+function extractRustBraceBlock(source, signatureRegex, label) {
+  const match = signatureRegex.exec(source);
+  assert.ok(match, `expected to find Rust ${label}`);
+  // Find parameter list closing ')' first, then the function body's opening '{'
+  const parenStart = source.indexOf("(", match.index + match[0].length - 1);
+  assert.ok(parenStart >= 0, `expected parameter list for Rust ${label}`);
+  let parenDepth = 0;
+  let parenEnd = -1;
+  for (let i = parenStart; i < source.length; i++) {
+    if (source[i] === "(") parenDepth++;
+    else if (source[i] === ")") {
+      parenDepth--;
+      if (parenDepth === 0) {
+        parenEnd = i;
+        break;
+      }
+    }
+  }
+  assert.ok(parenEnd > parenStart, `unterminated parameter list for Rust ${label}`);
+  const openIdx = source.indexOf("{", parenEnd);
+  assert.ok(openIdx >= 0, `expected opening brace for Rust ${label}`);
+
+  let depth = 0;
+  let inDouble = false;
+  let inLineComment = false;
+  let blockCommentDepth = 0;
+
+  for (let i = openIdx; i < source.length; i++) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    if (inLineComment) {
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+    if (blockCommentDepth > 0) {
+      if (ch === "/" && next === "*") {
+        blockCommentDepth++;
+        i++;
+      } else if (ch === "*" && next === "/") {
+        blockCommentDepth--;
+        i++;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") { i++; continue; }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      blockCommentDepth = 1;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    // Skip Rust char literals like '{' or '\'' without mistaking lifetimes ('a, 'static) for strings
+    if (ch === "'") {
+      if (next === "\\" && source[i + 3] === "'") {
+        i += 3;
+        continue;
+      }
+      if (next && next !== "'" && source[i + 2] === "'") {
+        i += 2;
+        continue;
+      }
+    }
+
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return source.slice(openIdx, i + 1);
+    }
+  }
+  assert.fail(`unterminated brace block for Rust ${label}`);
+}
+
+test("Cross-language Rust ↔ JS provenance contract: src/recent/mod.rs baseline sources match Recent.CANONICAL_BASIS_SOURCES 1-to-1", () => {
+  const rustSrc = fs.readFileSync(path.resolve(__dirname, "../src/recent/mod.rs"), "utf8");
+  const fnTargets = [
+    ["resolve_baseline_for_turn_cached", /\bfn\s+resolve_baseline_for_turn_cached\s*\(/],
+    ["resolve_baseline_for_since_ms", /\bfn\s+resolve_baseline_for_since_ms\s*\(/],
+    ["resolve_p4_have_baseline", /\bfn\s+resolve_p4_have_baseline\s*\(/],
+    ["compute_recent_file_diff", /\bpub\s+fn\s+compute_recent_file_diff\s*\(/],
+  ];
+
+  const rustSources = new Set();
+  for (const [name, sig] of fnTargets) {
+    const body = extractRustBraceBlock(rustSrc, sig, name);
+    for (const m of body.matchAll(/\bsource\s*:\s*"([a-z0-9_]+)"\.to_string\(\)/g)) {
+      rustSources.add(m[1]);
+    }
+    for (const m of body.matchAll(/\bbaseline_from_revision\s*\([^)]*,\s*"([a-z0-9_]+)"\s*\)/g)) {
+      rustSources.add(m[1]);
+    }
+  }
+
+  const sortedRust = [...rustSources].sort();
+  const sortedJs = [...Recent.CANONICAL_BASIS_SOURCES].sort();
+
+  assert.equal(Object.isFrozen(Recent.CANONICAL_BASIS_SOURCES), true, "CANONICAL_BASIS_SOURCES must be frozen");
+  assert.deepEqual(
+    sortedRust,
+    ["hook_pre", "new_file", "p4_have", "prior_rev", "turn_start"],
+    "expected exact 5 canonical baseline sources from src/recent/mod.rs",
+  );
+  assert.deepEqual(
+    sortedJs,
+    sortedRust,
+    "Recent.CANONICAL_BASIS_SOURCES must have exact 1-to-1 set equality with Rust-emitted baseline sources",
+  );
+
+  for (const src of sortedRust) {
+    const prov = Recent.formatBasisProvenance({
+      meta: { basis_label: `Turn #1 (${src})` },
+      selBasis: { label: "Turn #1", isHistorical: false },
+      isOpened: true,
+      showingRecent: true,
+    });
+    assert.equal(prov.source, src);
+    assert.notEqual(prov.tone, "muted", `canonical source ${src} must map to explicit ok/warn provenance`);
+  }
+});
+
+test("GPUI panel.js R3: switching from last-turn to rolling 15m window clears stale rows immediately and fires zero --since-turn diffs while in flight", async () => {
+  const now = Date.now();
+  let resolveWindowFetch = null;
+  let nextDiffBasisLabel = "Turn #3 (turn_start)";
+  const { env, panel, cx, turns, recentByTurn } = makePanelFixture({
+    fetchRecent: async (_target, rOpts) => {
+      if (rOpts?.window === "15m") {
+        return new Promise((resolve) => {
+          resolveWindowFetch = resolve;
+        });
+      }
+      return recentByTurn[rOpts?.turnId ?? 30];
+    },
+    fetchFileDiff: async () => ({
+      lines: ["@@ -1,1 +1,2 @@", "+delta"],
+      added: 1,
+      deleted: 0,
+      is_binary: false,
+      basis_label: nextDiffBasisLabel,
+      have_rev: 2,
+    }),
+  });
+
+  // Start in last-turn (Turn #3, 2 files)
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+  assert.equal(panel.recentMode, "last-turn");
+  assert.equal(panel.recentRows.length, 2);
+  assert.equal(panel.selKey, "rf:ws-1\0Game/Combat.cpp");
+
+  const sinceTurnLoadsBefore = env.diffLoads.filter((d) => d.basis?.sinceTurn != null).length;
+
+  // Switch to 15m while fetchRecent is deferred in flight
+  panel.setRecentMode("15m", cx);
+  assert.equal(panel.recentMode, "15m");
+  assert.equal(panel.recentData, null, "stale Turn #3 recentData must be cleared immediately on rolling window switch");
+  assert.equal(panel.recentRows.length, 0, "stale Turn #3 rows must be cleared immediately while 15m fetch is in flight");
+  assert.equal(panel.selKey, null, "stale Turn #3 file must not remain selected while 15m fetch is in flight");
+  assert.equal(
+    env.diffLoads.filter((d) => d.basis?.sinceTurn != null).length,
+    sinceTurnLoadsBefore,
+    "switching to 15m must fire ZERO --since-turn fetchFileDiff calls while in flight",
+  );
+  assert.equal(typeof resolveWindowFetch, "function", "15m fetchRecent must be in flight");
+
+  // Resolve 15m window response with turn: null, effective_window: "15m", baseline_source: "prior_rev"
+  nextDiffBasisLabel = "Since 14:22:00 UTC (prior_rev)";
+  resolveWindowFetch({
+    turn: null,
+    effective_window: "15m",
+    available_turns: turns,
+    files: [
+      {
+        workspace_id: "ws-1",
+        workspace_name: "agent-combat",
+        p4client: "dev_combat",
+        depot_path: "//depot/Game/Combat.cpp",
+        rel_path: "Game/Combat.cpp",
+        action: "edit",
+        is_opened: true,
+        added: 4,
+        deleted: 1,
+        modified_at_ms: now - 45_000,
+        baseline_source: "prior_rev",
+      },
+    ],
+  });
+  await cx.flush();
+
+  assert.equal(
+    env.diffLoads.filter((d) => d.basis?.sinceTurn != null).length,
+    sinceTurnLoadsBefore,
+    "resolving 15m window must still fire ZERO --since-turn fetchFileDiff calls",
+  );
+  assert.equal(env.diffLoads.at(-1).basis?.sinceTurn, null);
+  assert.ok(typeof env.diffLoads.at(-1).basis?.sinceMs === "number");
+  assert.equal(panel.recentRows.length, 1);
+  assert.equal(panel.selKey, "rf:ws-1\0Game/Combat.cpp");
+
+  const tree = panel.render(cx);
+  const provNode = findNodeById(tree, "px-diff-provenance");
+  assert.ok(provNode, "expected px-diff-provenance in 15m window");
+  assert.equal(collectNodeText(provNode).join(""), "Prior snapshot");
+  assert.equal(collectNodeSvgs(provNode).includes("mods/perforce-sidecar/alert.svg"), false);
+
+  const provObj = Recent.formatBasisProvenance({
+    meta: panel.diff.meta,
+    selBasis: { label: "Last 15m", isHistorical: false, baselineSource: "prior_rev" },
+    isOpened: true,
+    showingRecent: true,
+  });
+  assert.equal(provObj.tone, "ok");
+  assert.equal(provObj.isFallback, false);
+  assert.equal(provObj.shortLabel, "Prior snapshot");
+});
+
+test("GPUI panel.js R3: viewing a historical turn preserves the latest turn's file count on px-mode-last-turn", async () => {
+  const { panel, cx } = makePanelFixture();
+
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+  assert.equal(panel.recentData.available_turns[0].file_count, 2);
+  let tree = panel.render(cx);
+  assert.ok(
+    collectNodeText(findNodeById(tree, "px-mode-last-turn")).includes("2"),
+    "px-mode-last-turn must display 2 for latest Turn #3",
+  );
+
+  // Step to historical Turn #2 (file_count === 1)
+  panel.key({ key: "," }, cx);
+  await cx.flush();
+  assert.equal(panel.recentData.turn.id, 20);
+  assert.equal(panel.isViewingHistoricalTurn(), true);
+  assert.equal(panel.recentRows.length, 1);
+
+  tree = panel.render(cx);
+  const lastTurnPillText = collectNodeText(findNodeById(tree, "px-mode-last-turn"));
+  assert.ok(
+    lastTurnPillText.includes("2"),
+    `px-mode-last-turn must preserve latest turn count (2) while viewing historical Turn #2; got ${JSON.stringify(lastTurnPillText)}`,
+  );
+  assert.equal(lastTurnPillText.includes("1"), false);
+});
+
+test("GPUI panel.js R3: unopened Full File empty copy and opened file loading haveRev provenance", async () => {
+  let deferDiff = false;
+  let resolveDeferredDiff = null;
+  let emptyResponse = false;
+
+  const treeWithRev4 = {
+    workspaces: [
+      {
+        workspace_id: "ws-1", name: "agent-combat", p4client: "dev_combat", role: "worker",
+        root_path: "/work/ws-1", opened_total: 1,
+        changelists: [
+          {
+            change: "501", kind: "work", description: "Combat tuning", shelved: false,
+            files: [
+              {
+                depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp",
+                action: "edit", file_type: "text", have_rev: 4, head_rev: 6,
+                overlaps: [], added: 6, deleted: 2,
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    active_overlaps: [],
+    pending_approvals: [],
+  };
+
+  const { panel, cx } = makePanelFixture({
+    tree: treeWithRev4,
+    fetchFileDiff: async () => {
+      if (deferDiff) {
+        return new Promise((resolve) => {
+          resolveDeferredDiff = resolve;
+        });
+      }
+      if (emptyResponse) {
+        return { lines: [], added: 0, deleted: 0, is_binary: false, note: null };
+      }
+      return {
+        lines: ["@@ -1,1 +1,2 @@", "+change"],
+        added: 1,
+        deleted: 0,
+        is_binary: false,
+        basis_label: "Turn #3 (turn_start)",
+        have_rev: 4,
+      };
+    },
+  });
+
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+
+  // 1) Unopened file in Full File mode with empty diff shows unopened-local copy
+  emptyResponse = true;
+  panel.itemClick("rf:ws-1\0Notes/scratch.md", cx);
+  await cx.flush();
+  panel.setDiffBasis("p4_have", cx);
+  await cx.flush();
+  assert.equal(panel.diffBasisMode, "p4_have");
+  let tree = panel.render(cx);
+  const unopenedText = collectNodeText(tree).join(" ");
+  assert.ok(
+    unopenedText.includes("No content changes recorded for this unopened local file."),
+    `expected unopened Full File empty copy, got: ${unopenedText}`,
+  );
+  assert.equal(unopenedText.includes("against have revision"), false);
+
+  // 2) Opened file (have_rev === 4) switched to P4 Have while loading (diff.meta === null)
+  emptyResponse = false;
+  panel.itemClick("rf:ws-1\0Game/Combat.cpp", cx);
+  await cx.flush();
+  assert.equal(panel.getEntry(panel.selKey).f.have_rev, 4);
+
+  deferDiff = true;
+  panel.setDiffBasis("p4_have", cx);
+  assert.equal(panel.diffBasisMode, "p4_have");
+  assert.equal(panel.diff.loading, true);
+  assert.equal(panel.diff.meta, null, "diff.meta must be null while P4 Have diff is loading");
+
+  tree = panel.render(cx);
+  const provNode = findNodeById(tree, "px-diff-provenance");
+  assert.ok(provNode, "expected px-diff-provenance while P4 Have diff is loading");
+  assert.equal(
+    collectNodeText(provNode).join(""),
+    "P4 have #4 → Working copy",
+    "loading P4 Have provenance must fall back to sel.f.have_rev === 4",
+  );
+
+  // Clean up deferred promise
+  deferDiff = false;
+  resolveDeferredDiff({ lines: ["@@ -1,1 +1,2 @@", "+done"], added: 1, deleted: 0, is_binary: false, have_rev: 4 });
+  await cx.flush();
+});
+
+test("GPUI panel.js + diff.js R3: 'Open wide diff pane' context menu syncs selKey, SELECTION, NAV_STATE, and DiffPane j/k/v for both f: and rf:", async () => {
+  const sharedState = new Map();
+  const { env, panel, cx } = makePanelFixture({ sharedState });
+
+  const diffEnv = loadDiffModule({
+    sharedState,
+    spaces: [{ id: "sp-1", active: true, machine: null, tabs: [{ id: "t1", active: true }] }],
+    props: { view: "diff", space: "sp-1", on: null },
+  });
+  const diffPane = new diffEnv.DiffPane();
+  diffPane.init(cx);
+
+  // --- Part A: All CLs (`f:` row) ---
+  // Select first file (Combat.cpp); Audio.cpp (index 1) is unselected
+  panel.itemClick("f:ws-1\0//depot/Game/Combat.cpp", cx);
+  await cx.flush();
+  assert.equal(panel.selKey, "ws-1\0//depot/Game/Combat.cpp");
+  assert.equal(sharedState.get("perforce-sidecar.nav").byHost[""].index, 0);
+
+  // Right-click unselected Audio.cpp and activate "Open wide diff pane" via copyMenu()
+  panel.itemMenu("f:ws-1\0//depot/Game/Audio.cpp");
+  const allMenu = env.overlays.at(-1).props.menu;
+  const allOpenIdx = allMenu.findIndex((m) => m.label === "Open wide diff pane");
+  assert.ok(allOpenIdx >= 0, "expected 'Open wide diff pane' in f: context menu");
+
+  env.setProps({ menu: allMenu, overlay: "ov-open-f" });
+  const allMenuTree = env.copyMenu();
+  findNodeById(allMenuTree, `px-menu-${allOpenIdx}`)._onClick({}, cx);
+
+  const actF = sharedState.get("perforce-sidecar.panel-action");
+  assert.equal(actF.action, "select-file");
+  assert.equal(actF.fk, "ws-1\0//depot/Game/Audio.cpp");
+
+  panel.pollSharedRequests(cx);
+  await cx.flush();
+  assert.equal(panel.selKey, "ws-1\0//depot/Game/Audio.cpp");
+  assert.equal(sharedState.get("perforce-sidecar.selection").byHost[""].depot, "//depot/Game/Audio.cpp");
+  assert.deepEqual({ ...sharedState.get("perforce-sidecar.nav").byHost[""] }, {
+    index: 1,
+    total: 2,
+    mode: "all",
+    canPrev: true,
+    canNext: false,
+    reviewed: false,
+    reviewedCount: 0,
+  });
+
+  // DiffPane reflects File 2/2 and pressing k steps from Audio.cpp -> Combat.cpp
+  diffPane.render(cx);
+  await cx.flush();
+  let diffTree = diffPane.render(cx);
+  assert.ok(collectNodeText(findNodeById(diffTree, "pxd-file-nav")).join(" ").includes("File 2/2"));
+  diffPane.key({ key: "k" }, cx);
+  panel.pollSharedRequests(cx);
+  await cx.flush();
+  assert.equal(panel.selKey, "ws-1\0//depot/Game/Combat.cpp");
+
+  // --- Part B: Last Turn (`rf:` row) ---
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+  assert.equal(panel.selKey, "rf:ws-1\0Game/Combat.cpp");
+
+  // Right-click unselected second recent file (Notes/scratch.md) and activate "Open wide diff pane"
+  panel.itemMenu("rf:ws-1\0Notes/scratch.md");
+  const rfMenu = env.overlays.at(-1).props.menu;
+  const rfOpenIdx = rfMenu.findIndex((m) => m.label === "Open wide diff pane");
+  assert.ok(rfOpenIdx >= 0, "expected 'Open wide diff pane' in rf: context menu");
+
+  env.setProps({ menu: rfMenu, overlay: "ov-open-rf" });
+  const rfMenuTree = env.copyMenu();
+  findNodeById(rfMenuTree, `px-menu-${rfOpenIdx}`)._onClick({}, cx);
+
+  const actRf = sharedState.get("perforce-sidecar.panel-action");
+  assert.equal(actRf.action, "select-file");
+  assert.equal(actRf.fk, "rf:ws-1\0Notes/scratch.md");
+
+  panel.pollSharedRequests(cx);
+  await cx.flush();
+  assert.equal(panel.selKey, "rf:ws-1\0Notes/scratch.md");
+  assert.equal(sharedState.get("perforce-sidecar.selection").byHost[""].rel, "Notes/scratch.md");
+  assert.equal(sharedState.get("perforce-sidecar.nav").byHost[""].index, 1);
+  assert.equal(sharedState.get("perforce-sidecar.nav").byHost[""].total, 2);
+
+  // DiffPane reflects File 2/2; v marks Notes/scratch.md reviewed; k then j steps relative to it
+  diffPane.render(cx);
+  await cx.flush();
+  diffTree = diffPane.render(cx);
+  assert.ok(collectNodeText(findNodeById(diffTree, "pxd-file-nav")).join(" ").includes("File 2/2"));
+
+  diffPane.key({ key: "v" }, cx);
+  panel.pollSharedRequests(cx);
+  assert.equal(panel.isFileReviewed(panel.recentFileBy.get("rf:ws-1\0Notes/scratch.md")), true);
+  assert.equal(panel.isFileReviewed(panel.recentFileBy.get("rf:ws-1\0Game/Combat.cpp")), false);
+
+  diffPane.key({ key: "k" }, cx);
+  panel.pollSharedRequests(cx);
+  await cx.flush();
+  assert.equal(panel.selKey, "rf:ws-1\0Game/Combat.cpp");
+
+  diffPane.key({ key: "j" }, cx);
+  panel.pollSharedRequests(cx);
+  await cx.flush();
+  assert.equal(panel.selKey, "rf:ws-1\0Notes/scratch.md");
+});
+
+test("GPUI panel.js R3: openAgentPicker() prepends dismissible checkpoint warning when activeAgent is present", async () => {
+  const { env, panel, cx } = makePanelFixture();
+  assert.ok(panel.activeAgent, "expected activeAgent to be present");
+  panel.checkpointError = "px timed out";
+
+  panel.openAgentPicker();
+  assert.equal(env.overlays.length, 1);
+  const menu = env.overlays[0].props.menu;
+  assert.equal(menu[0].header, true);
+  assert.equal(menu[0].label, "Checkpoint Warning");
+  assert.equal(menu[1].label, "Dismiss checkpoint warning");
+  assert.equal(menu[1].sublabel, "px timed out");
+  assert.equal(menu[1].action, "dismiss-checkpoint-error");
+
+  env.setProps({ menu, overlay: "ov-agent-warn" });
+  const menuTree = env.copyMenu();
+  findNodeById(menuTree, "px-menu-1")._onClick({}, cx);
+
+  const act = env.sharedState.get("perforce-sidecar.panel-action");
+  assert.equal(act.action, "dismiss-checkpoint-error");
+
+  panel.pollSharedRequests(cx);
+  assert.equal(panel.checkpointError, null, "dismiss-checkpoint-error action must clear panel.checkpointError");
+});
+
+test("GPUI panel.js R3: per-host reviewedKeys persistence in localStorage, restore on refresh(), and 200-key cap", async () => {
+  const storage = new Map();
+  const vpsSpace = { id: "sp-vps", active: true, machine: "vps", folder: "/work/ws-1", tabs: [{ id: "t1", active: true }] };
+  const localSpace = { id: "sp-local", active: true, machine: null, folder: "/work/ws-1", tabs: [{ id: "t1", active: true }] };
+
+  const { panel, cx } = makePanelFixture({
+    storage,
+    hostOn: "vps",
+    spaceId: "sp-vps",
+    spaces: [vpsSpace],
+  });
+
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+  const combatEntry = panel.getEntry("rf:ws-1\0Game/Combat.cpp");
+  const expectedKey = panel.reviewKeyForEntry(combatEntry);
+  assert.ok(expectedKey);
+
+  // Toggle reviewed via `v` -> persists under px-sidecar-reviewed:vps
+  panel.key({ key: "v" }, cx);
+  assert.equal(panel.reviewedKeys.has(expectedKey), true);
+  const rawStored = storage.get("px-sidecar-reviewed:vps");
+  assert.ok(rawStored, "expected reviewedKeys persisted under px-sidecar-reviewed:vps");
+  assert.deepEqual(JSON.parse(rawStored), [expectedKey]);
+  assert.equal(storage.get("px-sidecar-reviewed:local"), undefined, "vps reviewed keys must not leak to local host key");
+
+  // Fresh Panel instance on the same storage restores reviewedKeys via refresh()
+  const freshEnv = loadPanelModule({
+    storage,
+    spaces: [vpsSpace],
+    panes: [{ pane: "p1", tab: "t1", terminal: "vps/t1", cwd: "/work/ws-1" }],
+    focused: { space: "sp-vps", pane: "p1", terminal: "vps/t1", cwd: "/work/ws-1" },
+    terminals: [{ id: "vps/t1", on: "vps", agent: "claude", status: "done", turn: 3, cwd: "/work/ws-1" }],
+    fetchTree: async () => panel.tree,
+  });
+  const freshCx = makeTestCx();
+  freshCx.trackSpawns = false;
+  const freshPanel = new freshEnv.Panel();
+  freshPanel.init(freshCx);
+  freshCx.trackSpawns = true;
+  assert.equal(freshPanel.reviewedKeys.size, 0);
+
+  freshPanel.refresh(vpsSpace, freshCx, true);
+  await freshCx.flush();
+  assert.equal(freshPanel.host, "vps");
+  assert.equal(
+    freshPanel.reviewedKeys.has(expectedKey),
+    true,
+    "fresh Panel instance must restore host-scoped reviewedKeys on refresh()",
+  );
+
+  // Local host panel on the same storage stays isolated from vps reviewedKeys
+  const localEnv = loadPanelModule({
+    storage,
+    spaces: [localSpace],
+    panes: [{ pane: "p1", tab: "t1", terminal: "t1", cwd: "/work/ws-1" }],
+    focused: { space: "sp-local", pane: "p1", terminal: "t1", cwd: "/work/ws-1" },
+    fetchTree: async () => panel.tree,
+  });
+  const localCx = makeTestCx();
+  localCx.trackSpawns = false;
+  const localPanel = new localEnv.Panel();
+  localPanel.init(localCx);
+  localCx.trackSpawns = true;
+  localPanel.refresh(localSpace, localCx, true);
+  await localCx.flush();
+  assert.equal(localPanel.reviewedKeys.size, 0, "local host must not load vps reviewedKeys");
+
+  // Cap at 200 keys on saveReviewedKeys() and loadReviewedKeys()
+  panel.reviewedKeys = new Set();
+  for (let i = 0; i < 215; i++) {
+    panel.reviewedKeys.add(`turn:30\0ws-1\0File_${i}.cpp`);
+  }
+  panel.saveReviewedKeys();
+  const capped = JSON.parse(storage.get("px-sidecar-reviewed:vps"));
+  assert.equal(capped.length, 200, "saveReviewedKeys() must cap persisted entries at 200");
+  assert.equal(panel.reviewedKeys.size, 200, "in-memory reviewedKeys must be trimmed to 200");
+  assert.equal(capped[0], "turn:30\0ws-1\0File_15.cpp", "oldest keys above 200 must be evicted first");
+  assert.equal(capped[199], "turn:30\0ws-1\0File_214.cpp");
+
+  const oversized = Array.from({ length: 225 }, (_, i) => `turn:30\0ws-1\0Seed_${i}.cpp`);
+  storage.set("px-sidecar-reviewed:vps", JSON.stringify(oversized));
+  freshPanel.loadReviewedKeys();
+  assert.equal(freshPanel.reviewedKeys.size, 200, "loadReviewedKeys() must cap restored entries at 200");
+  assert.equal(freshPanel.reviewedKeys.has("turn:30\0ws-1\0Seed_0.cpp"), false);
+  assert.equal(freshPanel.reviewedKeys.has("turn:30\0ws-1\0Seed_25.cpp"), true);
+  assert.equal(freshPanel.reviewedKeys.has("turn:30\0ws-1\0Seed_224.cpp"), true);
+});
+
+test("GPUI panel.js R3: keyboard shortcuts T / Shift+t (turn picker), g (agent picker), and arrow aliases in openShortcutsOverlay()", async () => {
+  const { env, panel, cx } = makePanelFixture();
+
+  // `T` opens Turn History Picker without toggling recentMode
+  assert.equal(panel.recentMode, "all");
+  panel.key({ key: "T" }, cx);
+  assert.equal(panel.recentMode, "all", "pressing T must not toggle recentMode");
+  assert.equal(env.overlays.length, 1);
+  assert.match(env.overlays[0].props.menu[0].label, /^Turn History \(/);
+
+  // Shift+`t` also opens Turn History Picker without toggling recentMode
+  panel.key({ key: "t", modifiers: { shift: true } }, cx);
+  assert.equal(panel.recentMode, "all", "pressing Shift+t must not toggle recentMode");
+  assert.equal(env.overlays.length, 2);
+  assert.match(env.overlays[1].props.menu[0].label, /^Turn History \(/);
+
+  // `g` opens Agent Picker
+  panel.key({ key: "g" }, cx);
+  assert.equal(env.overlays.length, 3);
+  const agentMenu = env.overlays[2].props.menu;
+  assert.ok(agentMenu.some((m) => m.header && m.label === "Active Agent"), "pressing g must open Agent Picker");
+
+  // openShortcutsOverlay() exposes arrow aliases plus T and g
+  panel.openShortcutsOverlay();
+  const helpMenu = env.overlays.at(-1).props.menu;
+  assert.ok(helpMenu.some((m) => m.shortcut === "↑ / ↓ · j / k"), "expected ↑ / ↓ · j / k in shortcuts overlay");
+  assert.ok(helpMenu.some((m) => m.shortcut === "← / → · h / l"), "expected ← / → · h / l in shortcuts overlay");
+  assert.ok(helpMenu.some((m) => m.shortcut === "T"), "expected T in shortcuts overlay");
+  assert.ok(helpMenu.some((m) => m.shortcut === "g"), "expected g in shortcuts overlay");
 });
