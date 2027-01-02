@@ -27,6 +27,25 @@ export const SELECTION = "perforce-sidecar.selection";
 export const DIFF_CACHE = "perforce-sidecar.diff-cache";
 export const icon = (name) => `mods/${MOD}/${name}.svg`;
 
+export function makeDiffCacheKey(host, workspaceId, depot, rel, shelvedCl, basisArg) {
+  const b = basisArg
+    ? (basisArg.sinceTurn != null
+      ? `turn:${basisArg.sinceTurn}`
+      : basisArg.sinceMs != null
+        ? `ms:${basisArg.sinceMs}`
+        : `rel:${basisArg.relPath ?? ""}`)
+    : "p4_have";
+  return `${host ?? ""}|${workspaceId ?? ""}|${depot ?? ""}|${rel ?? ""}|${shelvedCl ?? ""}|${b}`;
+}
+
+export function linesEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 const BINARY = /binary|apple|resource/i;
 export const isBinary = (type) => BINARY.test(type || "");
 
@@ -115,8 +134,13 @@ function execOpts(target) {
 }
 
 // Read-only multi-workspace -> pending CL -> file tree across all registered workspaces.
-export async function fetchTree(target, cached = false) {
-  const args = ["tree", ...(cached ? ["--cached"] : []), "--json"];
+export async function fetchTree(target, cached = false, workspace = null) {
+  const args = [
+    "tree",
+    ...(cached ? ["--cached"] : []),
+    ...(workspace ? ["--workspace", String(workspace)] : []),
+    "--json",
+  ];
   const r = await exec("px", args, execOpts(target));
   if (r.code !== 0) {
     throw new Error(explain(r.stderr || r.stdout));

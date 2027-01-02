@@ -706,6 +706,13 @@ export function formatTurnPickerItem(t, opts = {}) {
   if (clNum) {
     subParts.push(clNum === "default" ? "default CL" : `CL #${clNum}`);
   }
+  const rawAdded = Number(t.added_total ?? 0);
+  const rawDeleted = Number(t.deleted_total ?? 0);
+  const addedTotal = Number.isFinite(rawAdded) && rawAdded > 0 ? Math.floor(rawAdded) : 0;
+  const deletedTotal = Number.isFinite(rawDeleted) && rawDeleted > 0 ? Math.floor(rawDeleted) : 0;
+  if (addedTotal + deletedTotal > 0) {
+    subParts.push(`+${addedTotal}/-${deletedTotal}`);
+  }
   const agent = nonEmptyString(t.agent_name) || nonEmptyString(t.agent);
   const term = nonEmptyString(t.terminal_id) || nonEmptyString(t.terminal);
   if (agent && term) {
@@ -1053,4 +1060,324 @@ export function makeReviewKey(opts = {}) {
     ? `turn:${String(turnId).trim()}`
     : `mode:${nonEmptyString(mode) || "last-turn"}`;
   return `${scope}\0${String(wsId ?? "")}\0${String(relPath ?? "")}`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* CL-Grouped Recent Rows & Scope Breadcrumbs                                 */
+/* -------------------------------------------------------------------------- */
+
+function lookupClDescription(clDescriptions, workspaceId, cl) {
+  if (!clDescriptions) return "";
+  const fullKey = `${workspaceId}\0${cl}`;
+  if (clDescriptions instanceof Map) {
+    return nonEmptyString(clDescriptions.get(fullKey)) || nonEmptyString(clDescriptions.get(cl)) || "";
+  }
+  if (typeof clDescriptions === "object") {
+    return nonEmptyString(clDescriptions[fullKey]) || nonEmptyString(clDescriptions[cl]) || "";
+  }
+  return "";
+}
+
+/**
+ * Group sorted recent-file entries by `(workspaceId, cl)` and insert compact `recent-group`
+ * header rows whenever entries span more than 1 distinct group (or when `alwaysGroup` is true).
+ * Returns `{ rows, sizes, fileEntries }` where `fileEntries` preserves the exact top-to-bottom
+ * file order rendered in `rows` so keyboard navigation never lands on group headers.
+ */
+export function buildGroupedRecentRows(sortedEntries, opts = {}) {
+  const entries = Array.isArray(sortedEntries) ? sortedEntries : [];
+  const {
+    alwaysGroup = false,
+    groupRowHeight = 22,
+    fileRowHeight = 26,
+    clDescriptions = null,
+  } = opts || {};
+
+  if (entries.length === 0) {
+    return { rows: [], sizes: [], fileEntries: [] };
+  }
+
+  const groups = new Map();
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    const rf = entryRf(entry);
+    const f = entryFile(entry);
+    const workspaceId = String(
+      entry.ws?.workspace_id ?? rf?.workspace_id ?? entry.workspace_id ?? ""
+    );
+    const workspaceName = String(
+      entry.ws?.name ?? rf?.workspace_name ?? entry.workspace_name ?? workspaceId
+    );
+    const isUnopened = !entryIsOpened(entry);
+    const rawCl = entry.cl && typeof entry.cl === "object"
+      ? entry.cl.change
+      : (entry.cl ?? rf?.cl ?? "");
+    const cl = isUnopened ? "unopened" : (nonEmptyString(rawCl) || "default");
+    const groupKey = `${workspaceId}\0${cl}`;
+
+    let grp = groups.get(groupKey);
+    if (!grp) {
+      const desc = isUnopened
+        ? ""
+        : (nonEmptyString(entry.cl?.description) || lookupClDescription(clDescriptions, workspaceId, cl));
+      grp = {
+        groupKey,
+        cl,
+        workspaceId,
+        workspaceName,
+        description: desc,
+        isUnopened,
+        entries: [],
+        added: 0,
+        deleted: 0,
+      };
+      groups.set(groupKey, grp);
+    }
+
+    const rawAdd = Number(rf?.added ?? f.added ?? entry.added ?? 0);
+    const rawDel = Number(rf?.deleted ?? f.deleted ?? entry.deleted ?? 0);
+    if (Number.isFinite(rawAdd) && rawAdd > 0) grp.added += Math.floor(rawAdd);
+    if (Number.isFinite(rawDel) && rawDel > 0) grp.deleted += Math.floor(rawDel);
+    grp.entries.push(entry);
+  }
+
+  if (!alwaysGroup && groups.size <= 1) {
+    const fileEntries = entries.filter((e) => e && typeof e === "object");
+    return {
+      rows: fileEntries.slice(),
+      sizes: fileEntries.map(() => fileRowHeight),
+      fileEntries,
+    };
+  }
+
+  const rows = [];
+  const sizes = [];
+  const fileEntries = [];
+  for (const grp of groups.values()) {
+    rows.push({
+      kind: "recent-group",
+      groupKey: grp.groupKey,
+      cl: grp.cl,
+      workspaceId: grp.workspaceId,
+      workspaceName: grp.workspaceName,
+      description: grp.description,
+      isUnopened: grp.isUnopened,
+      fileCount: grp.entries.length,
+      added: grp.added,
+      deleted: grp.deleted,
+    });
+    sizes.push(groupRowHeight);
+    for (const entry of grp.entries) {
+      rows.push(entry);
+      sizes.push(fileRowHeight);
+      fileEntries.push(entry);
+    }
+  }
+
+  return { rows, sizes, fileEntries };
+}
+
+/**
+ * Format a compact scope breadcrumb such as `"worker-1 · CL #100 · Turn #4 · 2/5"`.
+ */
+export function formatScopeBreadcrumb(opts = {}) {
+  const {
+    workspaceName = null,
+    allWorkspaces = false,
+    clFilter = null,
+    turn = null,
+    turnPosition = null,
+  } = opts || {};
+
+  const parts = [];
+  if (allWorkspaces) {
+    parts.push("All workspaces");
+  } else {
+    const ws = nonEmptyString(workspaceName);
+    if (ws) parts.push(ws);
+  }
+
+  const cl = nonEmptyString(clFilter);
+  if (cl) {
+    const lower = cl.toLowerCase();
+    if (lower === "unopened") parts.push("Unopened");
+    else if (lower === "default") parts.push("default CL");
+    else parts.push(/^cl\s*#/i.test(cl) ? cl : `CL #${cl}`);
+  }
+
+  if (turn && typeof turn === "object") {
+    const turnNum = turn.logical_turn ?? turn.turn ?? turn.id;
+    if (turnNum != null && turnNum !== "") {
+      parts.push(`Turn #${turnNum}`);
+    }
+  }
+
+  const pos = nonEmptyString(turnPosition);
+  if (pos) {
+    parts.push(pos);
+  }
+
+  return parts.join(" · ");
+}
+
+/* -------------------------------------------------------------------------- */
+/* Recent Scope Compatibility & CL Facet Merging                              */
+/* -------------------------------------------------------------------------- */
+
+export function clKind(ws, cl) {
+  const explicit = String(cl?.kind || "").trim().toLowerCase();
+  if (explicit === "review" || explicit === "work") return explicit;
+  const taskKey = String(cl?.task_key || "").trim().toLowerCase();
+  if (taskKey.startsWith("review") || taskKey.includes("review-")) return "review";
+  const desc = String(cl?.description || "").toLowerCase();
+  if (
+    desc.includes("#review") ||
+    desc.includes("[review]") ||
+    /(^|\s)review:/.test(desc) ||
+    desc.includes("review handoff") ||
+    desc.includes("unshelved from")
+  ) {
+    return "review";
+  }
+  return String(ws?.role || "").toLowerCase() === "reviewer" ? "review" : "work";
+}
+
+/**
+ * Determine whether a numbered `clFilter` should be cleared when switching to `effectiveWsId`.
+ * Returns `false` for empty/`"default"`/`"unopened"` CL filters or unscoped/`"__all__"` workspaces,
+ * or when `effectiveWsId` owns `clFilter` (via `availableCls` or `wsByMap`).
+ * Returns `true` when `availableCls` or `wsByMap` has workspace data and `effectiveWsId` does not own `clFilter`.
+ */
+export function shouldClearClForWorkspace(clFilter, effectiveWsId, availableCls = null, wsByMap = null) {
+  const cl = nonEmptyString(clFilter != null ? String(clFilter) : "");
+  const wsId = nonEmptyString(effectiveWsId != null ? String(effectiveWsId) : "");
+  if (!cl || cl === "default" || cl === "unopened" || !wsId || wsId === "__all__") {
+    return false;
+  }
+
+  const cls = Array.isArray(availableCls) ? availableCls : [];
+  const hasFacetWsData = cls.some((c) => Boolean(nonEmptyString(c?.workspace_id)));
+  const ownsInFacets = cls.some(
+    (c) => c && String(c.cl ?? "").trim() === cl && String(c.workspace_id ?? "").trim() === wsId
+  );
+  if (ownsInFacets) return false;
+
+  let wsRec = null;
+  let hasMapWsData = false;
+  if (wsByMap instanceof Map) {
+    hasMapWsData = wsByMap.has(wsId);
+    wsRec = wsByMap.get(wsId) ?? null;
+  } else if (wsByMap && typeof wsByMap === "object") {
+    hasMapWsData = Object.prototype.hasOwnProperty.call(wsByMap, wsId);
+    wsRec = hasMapWsData ? wsByMap[wsId] : null;
+  }
+  const ownsInWs = Array.isArray(wsRec?.changelists) && wsRec.changelists.some(
+    (c) => c && String(c.change ?? "").trim() === cl
+  );
+  if (ownsInWs) return false;
+
+  return hasMapWsData || hasFacetWsData;
+}
+
+/**
+ * Merge, enrich (from `workspaces` changelists/roles), and deterministically sort CL facets
+ * for the Recent Scope Strip and CL Scope Picker.
+ * Ensures an active `activeClFilter` is always represented even when it currently matches 0 turns.
+ */
+export function mergeRecentClFacets({
+  availableCls = [],
+  workspaces = [],
+  wsFilterId = null,
+  activeClFilter = null,
+} = {}) {
+  const wsById = new Map();
+  const clByKey = new Map();
+  for (const ws of Array.isArray(workspaces) ? workspaces : []) {
+    if (!ws || !ws.workspace_id) continue;
+    const wsId = String(ws.workspace_id).trim();
+    if (!wsId) continue;
+    wsById.set(wsId, ws);
+    for (const clObj of Array.isArray(ws.changelists) ? ws.changelists : []) {
+      if (!clObj || clObj.change == null) continue;
+      const change = String(clObj.change).trim();
+      if (!change) continue;
+      clByKey.set(`${wsId}\0${change}`, { ws, cl: clObj });
+    }
+  }
+
+  const byCl = new Map();
+  const orderByCl = new Map();
+  let orderSeq = 0;
+
+  for (const item of Array.isArray(availableCls) ? availableCls : []) {
+    if (!item || item.cl == null) continue;
+    const cl = String(item.cl).trim();
+    if (!cl) continue;
+    const wsId = String(item.workspace_id || "").trim();
+    const treeCl = wsId ? clByKey.get(`${wsId}\0${cl}`) : null;
+    const desc = String(item.description || treeCl?.cl?.description || "").trim();
+    const kind = String(item.kind || (treeCl ? clKind(treeCl.ws, treeCl.cl) : "work")).toLowerCase();
+    const isUnopened = Boolean(item.is_unopened) || cl === "unopened";
+    const wsName = String(item.workspace_name || treeCl?.ws?.name || wsById.get(wsId)?.name || wsId);
+    const rawLastMs = item.last_activity_ms;
+    const parsedLastMs =
+      rawLastMs != null && rawLastMs !== "" && typeof rawLastMs !== "boolean"
+        ? Number(rawLastMs)
+        : NaN;
+    const lastMs = Number.isFinite(parsedLastMs) ? parsedLastMs : null;
+
+    const existing = byCl.get(cl);
+    if (existing) {
+      existing.turn_count += Number(item.turn_count) || 0;
+      existing.file_count += Number(item.file_count) || 0;
+      if (!existing.description && desc) existing.description = desc;
+      if (kind === "review") existing.kind = "review";
+      if (wsName && !existing.workspace_names.includes(wsName)) existing.workspace_names.push(wsName);
+      if (lastMs !== null && (existing.last_activity_ms === null || lastMs > existing.last_activity_ms)) {
+        existing.last_activity_ms = lastMs;
+      }
+    } else {
+      orderByCl.set(cl, orderSeq++);
+      byCl.set(cl, {
+        cl,
+        workspace_id: wsId,
+        workspace_name: wsName,
+        workspace_names: wsName ? [wsName] : [],
+        description: desc,
+        kind,
+        turn_count: Number(item.turn_count) || 0,
+        file_count: Number(item.file_count) || 0,
+        is_unopened: isUnopened,
+        last_activity_ms: lastMs,
+      });
+    }
+  }
+
+  const normActiveCl = nonEmptyString(activeClFilter != null ? String(activeClFilter) : "");
+  if (normActiveCl && !byCl.has(normActiveCl)) {
+    const rawScopeId = nonEmptyString(wsFilterId != null ? String(wsFilterId) : "") || "";
+    const wsScopeId = rawScopeId === "__all__" ? "" : rawScopeId;
+    const treeCl = wsScopeId ? clByKey.get(`${wsScopeId}\0${normActiveCl}`) : null;
+    orderByCl.set(normActiveCl, orderSeq++);
+    byCl.set(normActiveCl, {
+      cl: normActiveCl,
+      workspace_id: wsScopeId,
+      workspace_name: treeCl?.ws?.name || wsById.get(wsScopeId)?.name || "",
+      workspace_names: [],
+      description: String(treeCl?.cl?.description || "").trim(),
+      kind: treeCl ? clKind(treeCl.ws, treeCl.cl) : "work",
+      turn_count: 0,
+      file_count: 0,
+      is_unopened: normActiveCl === "unopened",
+      last_activity_ms: null,
+    });
+  }
+
+  return [...byCl.values()].sort((a, b) => {
+    const unopCmp = (a.is_unopened ? 1 : 0) - (b.is_unopened ? 1 : 0);
+    if (unopCmp !== 0) return unopCmp;
+    const modCmp = cmpModifiedDesc(a.last_activity_ms, b.last_activity_ms);
+    if (modCmp !== 0) return modCmp;
+    return (orderByCl.get(a.cl) ?? 0) - (orderByCl.get(b.cl) ?? 0);
+  });
 }

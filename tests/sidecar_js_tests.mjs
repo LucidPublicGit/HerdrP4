@@ -793,6 +793,7 @@ test("GPUI mod static audit: zero .on_click( calls inside virtual-list row rende
     ["panel.js:wsRow", extractBraceBlock(panelSrc, /\bwsRow\s*\([^)]*\)\s*\{/, "panel.js:wsRow")],
     ["panel.js:clRow", extractBraceBlock(panelSrc, /\bclRow\s*\([^)]*\)\s*\{/, "panel.js:clRow")],
     ["panel.js:fileRow", extractBraceBlock(panelSrc, /\bfileRow\s*\([^)]*\)\s*\{/, "panel.js:fileRow")],
+    ["panel.js:recentGroupRow", extractBraceBlock(panelSrc, /\brecentGroupRow\s*\([^)]*\)\s*\{/, "panel.js:recentGroupRow")],
     ["panel.js:recentFileRow", extractBraceBlock(panelSrc, /\brecentFileRow\s*\([^)]*\)\s*\{/, "panel.js:recentFileRow")],
     ["panel.js:renderAlertItem", extractBraceBlock(panelSrc, /\bconst\s+renderAlertItem\s*=\s*\([^)]*\)\s*=>\s*\{/, "panel.js:renderAlertItem")],
     ["panel.js:renderMenuRow", extractBraceBlock(panelSrc, /\bfunction\s+renderMenuRow\s*\([^)]*\)\s*\{/, "panel.js:renderMenuRow")],
@@ -2205,7 +2206,7 @@ function loadPxModule(herdrEnv = {}) {
     console,
   };
 
-  const wrapped = `${stripped}\n;({ MOD, SELECTION, icon, isBinary, explain, hostKey, pathUnder, spaceCwds, activeTarget, fetchTree, fetchFileDiff, fetchRecent, sendCheckpoint, launchReview, diffRow, splitDiffRow, diffStatBar, statChips, actionBadge, buildUnifiedRows, buildSplitRows, diffWidth, splitDiffWidth, palette });`;
+  const wrapped = `${stripped}\n;({ MOD, SELECTION, DIFF_CACHE, icon, isBinary, explain, hostKey, pathUnder, spaceCwds, activeTarget, makeDiffCacheKey, linesEqual, fetchTree, fetchFileDiff, fetchRecent, sendCheckpoint, launchReview, diffRow, splitDiffRow, diffStatBar, statChips, actionBadge, buildUnifiedRows, buildSplitRows, diffWidth, splitDiffWidth, palette });`;
   return vm.runInNewContext(wrapped, mockEnv, { filename: "px.js" });
 }
 
@@ -2217,6 +2218,7 @@ function loadPanelModule(opts = {}) {
     .replace(/^export\s+class\s+/gm, "class ");
 
   const sharedState = opts.sharedState ?? new Map();
+  const sharedWrites = [];
   const storage = opts.storage ?? new Map();
   const diffLoads = [];
   const treeFetches = [];
@@ -2254,7 +2256,10 @@ function loadPanelModule(opts = {}) {
     settings: () => opts.settings ?? { dark: true },
     run: () => {},
     shared: (k) => sharedState.get(k),
-    setShared: (k, v) => sharedState.set(k, v),
+    setShared: (k, v) => {
+      sharedWrites.push({ key: k, value: v });
+      sharedState.set(k, v);
+    },
     openOverlay: (cfg) => { overlays.push(cfg); },
     closeOverlay: () => { closeOverlayCount++; },
     props: () => currentProps,
@@ -2262,9 +2267,9 @@ function loadPanelModule(opts = {}) {
     Recent: "Recent" in opts ? opts.Recent : Recent,
     PX: {
       ...pxReal,
-      fetchTree: async (target, cached) => {
-        treeFetches.push({ target: target ? { ...target } : target, cached });
-        if (opts.fetchTree) return opts.fetchTree(target, cached);
+      fetchTree: async (target, cached, workspace) => {
+        treeFetches.push({ target: target ? { ...target } : target, cached, workspace });
+        if (opts.fetchTree) return opts.fetchTree(target, cached, workspace);
         return { workspaces: [], active_overlaps: [], pending_approvals: [] };
       },
       fetchFileDiff: async (target, wsId, depot, limit, shelved, basis) => {
@@ -2308,6 +2313,7 @@ function loadPanelModule(opts = {}) {
   return {
     ...exports,
     sharedState,
+    sharedWrites,
     storage,
     diffLoads,
     treeFetches,
@@ -4805,13 +4811,16 @@ test("GPUI panel.js: P4 risk/CL continuity in recentFileRow, WCAG non-color file
   const c = palette(true, "default");
 
   assert.equal(panel.recentHasMultiWs, true, "multi-workspace recent list must set recentHasMultiWs");
+  assert.equal(panel.recentIsGrouped, true, "multi-CL recent list must set recentIsGrouped");
 
-  // 1) recentFileRow: CL #501, multi-ws pill, inherited overlaps/lock/outdated/unresolved, and p4_have fallback alert
+  // 1) recentFileRow: grouped multi-CL view omits redundant per-row CL pills (shown in group headers & tooltips),
+  //    while preserving multi-ws pill, inherited overlaps/lock/outdated/unresolved, and p4_have fallback alert
   const combatRow = panel.recentFileBy.get("rf:ws-1\0Game/Combat.cpp");
   const combatNode = panel.recentFileRow(combatRow, FAKE_THEME, c);
   const combatText = collectNodeText(combatNode);
   const combatSvgs = collectNodeSvgs(combatNode);
-  assert.ok(combatText.includes("CL #501"), "expected numbered CL pill");
+  assert.equal(combatText.includes("CL #501"), false, "grouped recentFileRow must omit redundant CL #501 pill");
+  assert.match(String(combatNode._tooltip || ""), /CL #501/, "tooltip must preserve CL #501 metadata");
   assert.ok(combatText.includes("agent-combat"), "expected multi-workspace pill when >1 ws");
   assert.ok(combatSvgs.includes("mods/perforce-sidecar/users.svg"), "expected inherited overlaps icon");
   assert.ok(combatSvgs.includes("mods/perforce-sidecar/lock.svg"), "expected inherited lock icon");
@@ -4825,11 +4834,14 @@ test("GPUI panel.js: P4 risk/CL continuity in recentFileRow, WCAG non-color file
   assert.ok(combatText.includes("P4~"), "p4_have fallback must render P4~ pill");
   assert.match(String(combatNode._tooltip || ""), /fell back to P4 have/i);
 
-  // default CL pill & unopened pill
+  // When flat (ungrouped), recentFileRow renders numbered CL, default CL, and unopened pills inline
+  panel.recentIsGrouped = false;
+  assert.ok(collectNodeText(panel.recentFileRow(combatRow, FAKE_THEME, c)).includes("CL #501"), "expected numbered CL pill when flat");
   const audioNode = panel.recentFileRow(panel.recentFileBy.get("rf:ws-1\0Game/Audio.cpp"), FAKE_THEME, c);
-  assert.ok(collectNodeText(audioNode).includes("default"), "expected default CL pill");
+  assert.ok(collectNodeText(audioNode).includes("default"), "expected default CL pill when flat");
   const scratchNode = panel.recentFileRow(panel.recentFileBy.get("rf:ws-1\0Notes/scratch.md"), FAKE_THEME, c);
-  assert.ok(collectNodeText(scratchNode).includes("unopened"), "expected unopened pill");
+  assert.ok(collectNodeText(scratchNode).includes("unopened"), "expected unopened pill when flat");
+  panel.recentIsGrouped = true;
 
   // 2) fileRow in All CLs: WCAG non-color-only clock SVG + T#3 badge (and Δ fallback when turn number absent)
   const treeCombatRow = panel.rows.find((r) => r.kind === "file" && r.fk === "ws-1\0//depot/Game/Combat.cpp");
@@ -7023,4 +7035,1723 @@ test("Performance v4: past-turn CL UI renders before live fetchTree completes, s
 
   resolveTree({ generated_at: "2027-01-01T08:00:00Z", cached: false, workspaces: [], active_overlaps: [], pending_approvals: [] });
   await cx.flush();
+});
+
+/* -------------------------------------------------------------------------- */
+/* 24. Wave 2: Workspace & CL Pre-Filter Scope, Grouping, Cache & Breadcrumbs */
+/* -------------------------------------------------------------------------- */
+
+test("recent.js: buildGroupedRecentRows, formatTurnPickerItem delta stats, and formatScopeBreadcrumb", () => {
+  // 1. formatTurnPickerItem includes +A/-D when added_total + deleted_total > 0 and omits when 0
+  const withDelta = Recent.formatTurnPickerItem(
+    {
+      id: 42,
+      logical_turn: 4,
+      status: "done",
+      file_count: 3,
+      added_total: 42,
+      deleted_total: 8,
+      cl_number: "100",
+      agent_name: "claude",
+      terminal_id: "t1",
+      ended_at_ms: 1_700_000_000_000 - 30_000,
+    },
+    { isCurrent: true, isLatest: false, nowMs: 1_700_000_000_000 },
+  );
+  assert.equal(withDelta.sublabel, "CL #100 · +42/-8 · claude (t1)");
+
+  const zeroDelta = Recent.formatTurnPickerItem(
+    { id: 43, logical_turn: 5, status: "done", file_count: 0, added_total: 0, deleted_total: 0, agent_name: "claude" },
+    { nowMs: 1_700_000_000_000 },
+  );
+  assert.equal(zeroDelta.sublabel, "claude");
+
+  // 2. buildGroupedRecentRows: single-CL stays flat (no redundant header clutter)
+  const entryA1 = {
+    kind: "recent",
+    fk: "rf:ws-1\0a.cpp",
+    ws: { workspace_id: "ws-1", name: "worker-1" },
+    cl: { change: "100", description: "Combat polish" },
+    f: { rel_path: "a.cpp", depot_path: "//depot/a.cpp", is_opened: true },
+    rf: { workspace_id: "ws-1", workspace_name: "worker-1", rel_path: "a.cpp", cl: "100", is_opened: true, added: 10, deleted: 2 },
+  };
+  const entryA2 = {
+    kind: "recent",
+    fk: "rf:ws-1\0b.cpp",
+    ws: { workspace_id: "ws-1", name: "worker-1" },
+    cl: { change: "100", description: "Combat polish" },
+    f: { rel_path: "b.cpp", depot_path: "//depot/b.cpp", is_opened: true },
+    rf: { workspace_id: "ws-1", workspace_name: "worker-1", rel_path: "b.cpp", cl: "100", is_opened: true, added: 5, deleted: 1 },
+  };
+  const single = Recent.buildGroupedRecentRows([entryA1, entryA2]);
+  assert.equal(single.rows.length, 2, "single-CL list must stay ungrouped by default");
+  assert.ok(single.rows.every((r) => r.kind === "recent"));
+  assert.deepEqual(single.sizes, [26, 26]);
+  assert.deepEqual(single.fileEntries, [entryA1, entryA2]);
+
+  // alwaysGroup forces a header even for a single group
+  const forced = Recent.buildGroupedRecentRows([entryA1], { alwaysGroup: true });
+  assert.equal(forced.rows.length, 2);
+  assert.equal(forced.rows[0].kind, "recent-group");
+  assert.equal(forced.rows[0].cl, "100");
+  assert.equal(forced.rows[0].description, "Combat polish");
+
+  // 3. Multi-CL + Unopened grouping aggregates counts/deltas and preserves monotonic fileEntries order
+  const entryB1 = {
+    kind: "recent",
+    fk: "rf:ws-1\0c.cpp",
+    ws: { workspace_id: "ws-1", name: "worker-1" },
+    cl: { change: "200", description: "" },
+    f: { rel_path: "c.cpp", depot_path: "//depot/c.cpp", is_opened: true },
+    rf: { workspace_id: "ws-1", workspace_name: "worker-1", rel_path: "c.cpp", cl: "200", is_opened: true, added: 7, deleted: 3 },
+  };
+  const entryUnopened = {
+    kind: "recent",
+    fk: "rf:ws-1\0notes.md",
+    ws: { workspace_id: "ws-1", name: "worker-1" },
+    cl: { change: "", description: "" },
+    f: { rel_path: "notes.md", depot_path: null, is_opened: false },
+    rf: { workspace_id: "ws-1", workspace_name: "worker-1", rel_path: "notes.md", cl: "", is_opened: false, added: 4, deleted: 0 },
+  };
+  const grouped = Recent.buildGroupedRecentRows(
+    [entryA1, entryB1, entryA2, entryUnopened],
+    { clDescriptions: new Map([["ws-1\x00200", "Audio refactor"]]) },
+  );
+  // 3 group headers + 4 files = 7 display rows
+  assert.equal(grouped.rows.length, 7);
+  assert.deepEqual(grouped.sizes, [22, 26, 26, 22, 26, 22, 26]);
+  assert.equal(grouped.rows[0].kind, "recent-group");
+  assert.equal(grouped.rows[0].cl, "100");
+  assert.equal(grouped.rows[0].fileCount, 2);
+  assert.equal(grouped.rows[0].added, 15);
+  assert.equal(grouped.rows[0].deleted, 3);
+  assert.equal(grouped.rows[3].kind, "recent-group");
+  assert.equal(grouped.rows[3].cl, "200");
+  assert.equal(grouped.rows[3].description, "Audio refactor");
+  assert.equal(grouped.rows[5].kind, "recent-group");
+  assert.equal(grouped.rows[5].cl, "unopened");
+  assert.equal(grouped.rows[5].isUnopened, true);
+  // fileEntries matches exact top-to-bottom rendered file order (A1, A2, B1, Unopened)
+  assert.deepEqual(
+    grouped.fileEntries.map((e) => e.fk),
+    ["rf:ws-1\0a.cpp", "rf:ws-1\0b.cpp", "rf:ws-1\0c.cpp", "rf:ws-1\0notes.md"],
+  );
+
+  // 4. formatScopeBreadcrumb
+  assert.equal(
+    Recent.formatScopeBreadcrumb({
+      workspaceName: "worker-1",
+      clFilter: "100",
+      turn: { logical_turn: 4 },
+      turnPosition: "2/5",
+    }),
+    "worker-1 · CL #100 · Turn #4 · 2/5",
+  );
+  assert.equal(
+    Recent.formatScopeBreadcrumb({ allWorkspaces: true, clFilter: "default" }),
+    "All workspaces · default CL",
+  );
+  assert.equal(
+    Recent.formatScopeBreadcrumb({ clFilter: "unopened", turn: { logical_turn: 2 } }),
+    "Unopened · Turn #2",
+  );
+  assert.equal(Recent.formatScopeBreadcrumb({}), "");
+});
+
+test("GPUI panel.js: Recent Scope Strip, #px-turn-cl & group-header toggle, All CLs drill-down, per-host persistence, Esc unwind, and empty recovery", async () => {
+  const treeFixture = {
+    generated_at: "2027-01-01T08:00:00Z",
+    cached: false,
+    review_configured: false,
+    active_overlaps: [],
+    pending_approvals: [],
+    workspaces: [
+      {
+        workspace_id: "ws-1",
+        name: "worker-1",
+        p4client: "dev_w1",
+        role: "worker",
+        root_path: "/work/ws-1",
+        opened_total: 2,
+        changelists: [
+          {
+            change: "100",
+            description: "Combat polish",
+            kind: "work",
+            files: [{ depot_path: "//depot/Combat.cpp", rel_path: "Combat.cpp", action: "edit", file_type: "text" }],
+          },
+          {
+            change: "200",
+            description: "Review handoff",
+            kind: "review",
+            files: [{ depot_path: "//depot/Audio.cpp", rel_path: "Audio.cpp", action: "edit", file_type: "text" }],
+          },
+        ],
+      },
+      {
+        workspace_id: "ws-2",
+        name: "reviewer-1",
+        p4client: "dev_w2",
+        role: "reviewer",
+        root_path: "/work/ws-2",
+        opened_total: 1,
+        changelists: [
+          {
+            change: "300",
+            description: "Review CL",
+            kind: "review",
+            files: [{ depot_path: "//depot/Hud.cpp", rel_path: "Hud.cpp", action: "edit", file_type: "text" }],
+          },
+        ],
+      },
+    ],
+  };
+
+  const availableCls = [
+    { cl: "100", workspace_id: "ws-1", workspace_name: "worker-1", description: "Combat polish", kind: "work", turn_count: 2, file_count: 1, is_unopened: false, last_activity_ms: 1700000010000 },
+    { cl: "200", workspace_id: "ws-1", workspace_name: "worker-1", description: "Review handoff", kind: "review", turn_count: 1, file_count: 1, is_unopened: false, last_activity_ms: 1700000009000 },
+    { cl: "unopened", workspace_id: "ws-1", workspace_name: "worker-1", description: "", kind: "work", turn_count: 1, file_count: 1, is_unopened: true, last_activity_ms: 1700000008000 },
+  ];
+
+  const makeRecent = (rOpts = {}) => {
+    const cl = rOpts.cl ?? null;
+    if (cl === "999") {
+      return {
+        generated_at: "2027-01-01T08:00:00Z",
+        window: "last-turn",
+        effective_window: "last-turn",
+        workspace_id: rOpts.workspace ?? "ws-1",
+        workspace_name: rOpts.workspace === "ws-2" ? "reviewer-1" : "worker-1",
+        cl_filter: "999",
+        turn: null,
+        available_turns: [],
+        available_cls: availableCls,
+        files: [],
+      };
+    }
+    const allFiles = [
+      {
+        workspace_id: "ws-1",
+        workspace_name: "worker-1",
+        p4client: "dev_w1",
+        depot_path: "//depot/Combat.cpp",
+        rel_path: "Combat.cpp",
+        local_path: "/work/ws-1/Combat.cpp",
+        action: "edit",
+        cl: "100",
+        file_type: "text",
+        is_opened: true,
+        is_binary: false,
+        added: 5,
+        deleted: 2,
+        modified_at_ms: 1700000010000,
+        baseline_source: "turn_start",
+        diff: { lines: ["@@ -1,1 +1,2 @@", "+a"], truncated: false, note: null, diff_basis: "turn", basis_label: "Turn #4 (turn_start)" },
+      },
+      {
+        workspace_id: "ws-1",
+        workspace_name: "worker-1",
+        p4client: "dev_w1",
+        depot_path: "//depot/Audio.cpp",
+        rel_path: "Audio.cpp",
+        local_path: "/work/ws-1/Audio.cpp",
+        action: "edit",
+        cl: "200",
+        file_type: "text",
+        is_opened: true,
+        is_binary: false,
+        added: 3,
+        deleted: 1,
+        modified_at_ms: 1700000009000,
+        baseline_source: "turn_start",
+        diff: { lines: ["@@ -1,1 +1,2 @@", "+b"], truncated: false, note: null, diff_basis: "turn", basis_label: "Turn #4 (turn_start)" },
+      },
+    ];
+    const filtered = cl ? allFiles.filter((f) => f.cl === cl) : allFiles;
+    return {
+      generated_at: "2027-01-01T08:00:00Z",
+      window: "last-turn",
+      effective_window: "last-turn",
+      workspace_id: rOpts.workspace ?? "ws-1",
+      workspace_name: rOpts.workspace === "ws-2" ? "reviewer-1" : "worker-1",
+      cl_filter: cl,
+      turn: {
+        id: 40,
+        logical_turn: 4,
+        terminal_id: rOpts.terminal ?? "t1",
+        agent_name: "claude",
+        workspace_id: rOpts.workspace ?? "ws-1",
+        status: "done",
+        is_live: false,
+        file_count: filtered.length,
+        added_total: 8,
+        deleted_total: 3,
+        cl_number: cl || "100",
+      },
+      available_turns: [
+        { id: 40, logical_turn: 4, status: "done", is_live: false, file_count: filtered.length, cl_number: cl || "100", added_total: 8, deleted_total: 3 },
+      ],
+      available_cls: availableCls,
+      files: filtered,
+    };
+  };
+
+  const storage = new Map();
+  const env = loadPanelModule({
+    storage,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 4, cwd: "/work/ws-1" }],
+    fetchTree: async () => treeFixture,
+    fetchRecent: async (_t, rOpts) => makeRecent(rOpts),
+  });
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  // 1. Contextual drill-down from All CLs: cl: context menu has "Inspect turns for CL #100"
+  assert.equal(panel.recentMode, "all");
+  panel.itemMenu("cl:ws-1\x00100");
+  const clMenu = env.overlays.at(-1).props.menu;
+  const inspectClItem = clMenu.find((m) => m.action === "inspect-cl-turns");
+  assert.ok(inspectClItem, "cl: context menu must expose inspect-cl-turns");
+  assert.equal(inspectClItem.label, "Inspect turns for CL #100");
+  assert.deepEqual({ ...inspectClItem.payload }, { workspaceId: "ws-1", cl: "100" });
+
+  // Activate the menu item via copyMenu() -> dispatches PANEL_ACTION -> switches to scoped last-turn
+  env.setProps({ menu: clMenu, overlay: "ov-cl" });
+  const clMenuTree = env.copyMenu();
+  const inspectIdx = clMenu.indexOf(inspectClItem);
+  findNodeById(clMenuTree, `px-menu-${inspectIdx}`)._onClick({}, cx);
+  panel.pollSharedRequests(cx);
+  await cx.flush();
+
+  assert.equal(panel.recentMode, "last-turn");
+  assert.equal(panel.recentWsScope, "ws-1");
+  assert.equal(panel.recentClFilter, "100");
+  assert.equal(env.recentFetches.at(-1).opts.workspace, "ws-1");
+  assert.equal(env.recentFetches.at(-1).opts.cl, "100");
+
+  // ws: context menu also exposes "Inspect turns for workspace reviewer-1"
+  panel.itemMenu("ws:ws-2");
+  const wsMenu = env.overlays.at(-1).props.menu;
+  const inspectWsItem = wsMenu.find((m) => m.action === "inspect-ws-turns");
+  assert.ok(inspectWsItem, "ws: context menu must expose inspect-ws-turns");
+  assert.equal(inspectWsItem.label, "Inspect turns for workspace reviewer-1");
+
+  // 2. Scope strip renders workspace pills, CL pills (with Review accent), and Reset button
+  const rendered = panel.render(cx);
+  assert.ok(findNodeById(rendered, "px-recent-scope-strip"), "must render #px-recent-scope-strip");
+  assert.ok(findNodeById(rendered, "px-recent-ws-auto"));
+  assert.ok(findNodeById(rendered, "px-recent-ws-all"));
+  assert.ok(findNodeById(rendered, "px-recent-ws-ws-1"));
+  assert.ok(findNodeById(rendered, "px-recent-ws-ws-2"));
+  assert.ok(findNodeById(rendered, "px-recent-cl-all"));
+  assert.ok(findNodeById(rendered, "px-recent-cl-100"));
+  const cl200Pill = findNodeById(rendered, "px-recent-cl-200");
+  assert.ok(cl200Pill);
+  assert.ok(collectNodeText(cl200Pill).join(" ").includes("Review"), "review CL pill must include non-color Review text");
+  assert.ok(findNodeById(rendered, "px-recent-cl-unopened"));
+  assert.ok(findNodeById(rendered, "px-recent-scope-reset"));
+
+  // Clicking #px-turn-cl clears active CL filter ("100" -> null), and clicking again re-enables it
+  findNodeById(rendered, "px-turn-cl")._onClick({}, cx);
+  await cx.flush();
+  assert.equal(panel.recentClFilter, null, "clicking active #px-turn-cl must clear recentClFilter");
+  assert.equal(env.recentFetches.at(-1).opts.cl, undefined);
+
+  // Clicking a CL group header (`rg:ws-1\0200`) filters to CL #200!
+  assert.ok(panel.recentDisplayRows.some((r) => r.kind === "recent-group" && r.cl === "200"));
+  panel.itemClick("rg:ws-1\x00200", cx);
+  await cx.flush();
+  assert.equal(panel.recentClFilter, "200", "clicking CL group header must focus recentClFilter on CL #200");
+  assert.equal(env.recentFetches.at(-1).opts.cl, "200");
+
+  // 3. Selecting another workspace (ws-2) passes workspace="ws-2" and terminal=null (not focused ws-1 terminal!)
+  const r2 = panel.render(cx);
+  findNodeById(r2, "px-recent-ws-ws-2")._onClick({}, cx);
+  await cx.flush();
+  assert.equal(panel.recentWsScope, "ws-2");
+  assert.equal(panel.recentClFilter, null, "switching to ws-2 must clear ws-1-only CL #200");
+  assert.equal(env.recentFetches.at(-1).opts.workspace, "ws-2");
+  assert.equal(env.recentFetches.at(-1).opts.terminal, null, "selecting another workspace must not filter out turns by focused ws-1 terminal");
+
+  // Clicking All WS passes workspace=null, terminal=null
+  findNodeById(panel.render(cx), "px-recent-ws-all")._onClick({}, cx);
+  await cx.flush();
+  assert.equal(panel.recentWsScope, "__all__");
+  assert.equal(env.recentFetches.at(-1).opts.workspace, null);
+  assert.equal(env.recentFetches.at(-1).opts.terminal, null);
+
+  // 4. Empty-state scope recovery: filter to CL #999 (0 matches) -> shows #px-recent-clear-cl & #px-recent-clear-ws
+  panel.setRecentWsScope("ws-1", cx);
+  panel.setRecentClFilter("999", cx);
+  await cx.flush();
+  assert.equal(panel.recentRows.length, 0);
+  const emptyTree = panel.render(cx);
+  // Active 0-count CL pill is still visible in scope strip so user can see/clear it
+  assert.ok(findNodeById(emptyTree, "px-recent-cl-999"), "active 0-count CL filter must still render in scope strip");
+  const clearClBtn = findNodeById(emptyTree, "px-recent-clear-cl");
+  assert.ok(clearClBtn, "empty state must expose #px-recent-clear-cl");
+  assert.ok(findNodeById(emptyTree, "px-recent-clear-ws"), "empty state must expose #px-recent-clear-ws");
+  clearClBtn._onClick({}, cx);
+  await cx.flush();
+  assert.equal(panel.recentClFilter, null, "clicking Clear CL filter must restore unfiltered recent changes");
+  assert.equal(panel.recentRows.length, 2);
+
+  // 5. Progressive Esc unwind: 1st Esc closes diff -> 2nd Esc clears recent scope -> 3rd Esc exits to All CLs
+  panel.setRecentClFilter("100", cx);
+  await cx.flush();
+  assert.ok(panel.selKey, "file should be auto-selected");
+  panel.key({ key: "escape" }, cx);
+  assert.equal(panel.selKey, null, "1st Esc closes inline diff");
+  assert.equal(panel.recentMode, "last-turn");
+  assert.equal(panel.recentClFilter, "100", "1st Esc preserves active recent scope");
+
+  panel.key({ key: "escape" }, cx);
+  await cx.flush();
+  assert.equal(panel.recentMode, "last-turn", "2nd Esc stays in last-turn after clearing recent scope");
+  assert.equal(panel.recentClFilter, null, "2nd Esc clears recentClFilter");
+  assert.equal(panel.recentWsScope, null, "2nd Esc clears recentWsScope");
+
+  panel.key({ key: "escape" }, cx);
+  assert.equal(panel.recentMode, "all", "3rd Esc exits recent mode to All CLs");
+
+  // 6. Per-host persistence in localStorage
+  panel.setRecentMode("last-turn", cx);
+  panel.setRecentWsScope("ws-2", cx);
+  panel.setRecentClFilter("300", cx);
+  await cx.flush();
+  assert.deepEqual(JSON.parse(storage.get("px-sidecar-recent-scope:local")), { ws: "ws-2", cl: "300" });
+
+  // Switch to remote host -> resets scope; switch back to local -> restores ws-2 + CL #300
+  env.setSpaces([{ id: "sp-r", active: true, machine: "vps", folder: "/srv/ws", tabs: [{ id: "tr-1", active: true }] }]);
+  panel.tick(cx, true);
+  await cx.flush();
+  assert.equal(panel.host, "vps");
+  assert.equal(panel.recentWsScope, null);
+  assert.equal(panel.recentClFilter, null);
+
+  env.setSpaces([{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }]);
+  panel.tick(cx, true);
+  await cx.flush();
+  assert.equal(panel.host, "");
+  assert.equal(panel.recentWsScope, "ws-2");
+  assert.equal(panel.recentClFilter, "300");
+});
+
+test("GPUI panel.js: scope-keyed turnCache isolation, CL-grouped j/k navigation skipping headers, and L/W shortcuts", async () => {
+  const makeScopedTurn = (turnId, clFilter) => {
+    const isCl100 = clFilter === "100";
+    const files = isCl100
+      ? [
+          {
+            workspace_id: "ws-1", workspace_name: "worker-1", p4client: "dev_w1",
+            depot_path: "//depot/Cl100Only.cpp", rel_path: "Cl100Only.cpp", local_path: "/work/ws-1/Cl100Only.cpp",
+            action: "edit", cl: "100", file_type: "text", is_opened: true, is_binary: false,
+            added: 2, deleted: 0, modified_at_ms: 1700000005000, baseline_source: "turn_start",
+            diff: { lines: ["@@ -1,1 +1,2 @@", "+cl100"], truncated: false, note: null, diff_basis: "turn", basis_label: "Turn #2 (turn_start)" },
+          },
+        ]
+      : [
+          {
+            workspace_id: "ws-1", workspace_name: "worker-1", p4client: "dev_w1",
+            depot_path: "//depot/A.cpp", rel_path: "A.cpp", local_path: "/work/ws-1/A.cpp",
+            action: "edit", cl: "100", file_type: "text", is_opened: true, is_binary: false,
+            added: 1, deleted: 0, modified_at_ms: 1700000009000, baseline_source: "turn_start",
+            diff: { lines: ["@@ -1,1 +1,2 @@", "+a"], truncated: false, note: null, diff_basis: "turn", basis_label: "Turn #2 (turn_start)" },
+          },
+          {
+            workspace_id: "ws-1", workspace_name: "worker-1", p4client: "dev_w1",
+            depot_path: "//depot/B.cpp", rel_path: "B.cpp", local_path: "/work/ws-1/B.cpp",
+            action: "edit", cl: "200", file_type: "text", is_opened: true, is_binary: false,
+            added: 1, deleted: 0, modified_at_ms: 1700000008000, baseline_source: "turn_start",
+            diff: { lines: ["@@ -1,1 +1,2 @@", "+b"], truncated: false, note: null, diff_basis: "turn", basis_label: "Turn #2 (turn_start)" },
+          },
+        ];
+    return {
+      generated_at: "2027-01-01T08:00:00Z",
+      window: "last-turn",
+      effective_window: "last-turn",
+      workspace_id: "ws-1",
+      workspace_name: "worker-1",
+      cl_filter: clFilter ?? null,
+      turn: {
+        id: turnId,
+        logical_turn: turnId === 30 ? 3 : 2,
+        terminal_id: "t1",
+        agent_name: "claude",
+        workspace_id: "ws-1",
+        status: "done",
+        is_live: false,
+        file_count: files.length,
+        cl_number: clFilter || "100",
+        materialized_at_ms: 1700000099000,
+      },
+      available_turns: [
+        { id: 30, logical_turn: 3, status: "done", is_live: false, file_count: files.length, cl_number: clFilter || "100", materialized_at_ms: 1700000099000 },
+        { id: 20, logical_turn: 2, status: "done", is_live: false, file_count: files.length, cl_number: clFilter || "100", materialized_at_ms: 1700000099000 },
+      ],
+      available_cls: [
+        { cl: "100", workspace_id: "ws-1", workspace_name: "worker-1", description: "CL 100", kind: "work", turn_count: 2, file_count: 1, is_unopened: false },
+        { cl: "200", workspace_id: "ws-1", workspace_name: "worker-1", description: "CL 200", kind: "work", turn_count: 2, file_count: 1, is_unopened: false },
+      ],
+      files,
+    };
+  };
+
+  const storage = new Map([["px-sidecar-recent-mode:local", "last-turn"]]);
+  const env = loadPanelModule({
+    storage,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 3, cwd: "/work/ws-1" }],
+    fetchTree: async () => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      cached: true,
+      workspaces: [{ workspace_id: "ws-1", name: "worker-1", p4client: "dev_w1", role: "worker", root_path: "/work/ws-1", opened_total: 2, changelists: [] }],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async (_t, rOpts) => makeScopedTurn(rOpts.turnId ?? 30, rOpts.cl ?? null),
+  });
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  // 1. Multi-CL list has 2 group headers + 2 files = 4 display rows, while recentRows has 2 files
+  assert.equal(panel.recentDisplayRows.length, 4);
+  assert.equal(panel.recentRows.length, 2);
+  assert.equal(panel.recentDisplayRows[0].kind, "recent-group");
+  assert.equal(panel.recentDisplayRows[1].fk, "rf:ws-1\0A.cpp");
+  assert.equal(panel.recentDisplayRows[2].kind, "recent-group");
+  assert.equal(panel.recentDisplayRows[3].fk, "rf:ws-1\0B.cpp");
+
+  // j/k skips group headers and scrolls to exact display row index (3 for B.cpp, 1 for A.cpp)
+  assert.equal(panel.selKey, "rf:ws-1\0A.cpp");
+  panel.key({ key: "j" }, cx);
+  assert.equal(panel.selKey, "rf:ws-1\0B.cpp");
+  assert.equal(panel.recentScroll.scrolledTo.at(-1).idx, 3, "j must scroll to display row index 3 (skipping group header at 2)");
+  panel.key({ key: "k" }, cx);
+  assert.equal(panel.selKey, "rf:ws-1\0A.cpp");
+  assert.equal(panel.recentScroll.scrolledTo.at(-1).idx, 1, "k must scroll to display row index 1 (skipping group header at 0)");
+
+  // 2. Scope-keyed turnCache: cache Turn #20 under unfiltered scope, then switch to CL #100 and step to Turn #20
+  panel.stepTurn(-1, cx);
+  await cx.flush();
+  assert.equal(panel.recentData.turn.id, 20);
+  assert.equal(panel.recentRows.length, 2, "unfiltered Turn #20 has 2 files");
+
+  panel.setRecentClFilter("100", cx);
+  await cx.flush();
+  const fetchesBeforeSteppingCl100 = env.recentFetches.length;
+  panel.stepTurn(-1, cx);
+  await cx.flush();
+  assert.equal(
+    env.recentFetches.length,
+    fetchesBeforeSteppingCl100 + 1,
+    "stepping to Turn #20 under CL #100 MUST NOT hit unfiltered Turn #20 cache",
+  );
+  assert.equal(panel.recentRows.length, 1);
+  assert.equal(panel.recentRows[0].f.rel_path, "Cl100Only.cpp");
+
+  // Revisiting Turn #20 under the SAME CL #100 scope DOES hit cache with 0 extra fetches
+  panel.jumpToLatestTurn(cx);
+  await cx.flush();
+  const fetchesBeforeSameScopeRevisit = env.recentFetches.length;
+  panel.stepTurn(-1, cx);
+  assert.equal(env.recentFetches.length, fetchesBeforeSameScopeRevisit, "same-scope revisit must hit materialized turnCache");
+  assert.equal(panel.recentRows[0].f.rel_path, "Cl100Only.cpp");
+
+  // 3. L opens CL Scope Picker, W cycles workspace scope (Auto -> All WS -> active WS -> Auto), shortcuts overlay documents both
+  panel.key({ key: "L" }, cx);
+  const clPickerMenu = env.overlays.at(-1).props.menu;
+  assert.ok(clPickerMenu.some((m) => m.header && m.label === "CL Scope"), "L must open CL Scope Picker");
+  assert.ok(clPickerMenu.some((m) => m.action === "set-recent-cl" && m.payload?.cl === "100"));
+
+  panel.setRecentWsScope(null, cx);
+  await cx.flush();
+  panel.key({ key: "W" }, cx);
+  await cx.flush();
+  assert.equal(panel.recentWsScope, "__all__", "1st W switches Auto -> All WS");
+  panel.key({ key: "W" }, cx);
+  await cx.flush();
+  assert.equal(panel.recentWsScope, "ws-1", "2nd W switches All WS -> active WS");
+  panel.key({ key: "W" }, cx);
+  await cx.flush();
+  assert.equal(panel.recentWsScope, null, "3rd W switches active WS -> Auto");
+
+  panel.openShortcutsOverlay();
+  const helpMenu = env.overlays.at(-1).props.menu;
+  assert.ok(helpMenu.some((m) => m.shortcut === "L"), "shortcuts overlay must document L");
+  assert.ok(helpMenu.some((m) => m.shortcut === "W"), "shortcuts overlay must document W");
+});
+
+test("GPUI px.js + panel.js + diff.js: fetchTree --workspace & cached bootstrap, live refresh on All CLs, and DiffPane scope badge", async () => {
+  // 1. px.js fetchTree supports optional cached & workspace args
+  const pxCalls = [];
+  const px = loadPxModule({
+    exec: async (_cmd, args) => {
+      pxCalls.push(Array.from(args));
+      return { code: 0, stdout: JSON.stringify({ workspaces: [] }), stderr: "" };
+    },
+  });
+  await px.fetchTree({ cwd: "/work/ws-1", on: null }, true, "ws-1");
+  assert.deepEqual(pxCalls[0], ["tree", "--cached", "--workspace", "ws-1", "--json"]);
+  await px.fetchTree({ cwd: "/work/ws-1", on: null }, false);
+  assert.deepEqual(pxCalls[1], ["tree", "--json"]);
+
+  // 2. Panel bootstraps with cached=true in last-turn mode, switches to live fetchTree(false) on All CLs,
+  //    and publishes scopeLabel + clFilter in SELECTION.basisMeta -> rendered as #pxd-scope-badge in DiffPane
+  const sharedState = new Map();
+  const storage = new Map([
+    ["px-sidecar-recent-mode:local", "last-turn"],
+    ["px-sidecar-recent-scope:local", JSON.stringify({ ws: "ws-1", cl: "100" })],
+  ]);
+  const env = loadPanelModule({
+    sharedState,
+    storage,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 4, cwd: "/work/ws-1" }],
+    fetchTree: async (_t, cached) => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      cached: Boolean(cached),
+      workspaces: [{ workspace_id: "ws-1", name: "worker-1", p4client: "dev_w1", role: "worker", root_path: "/work/ws-1", opened_total: 1, changelists: [] }],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async () => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      window: "last-turn",
+      effective_window: "last-turn",
+      workspace_id: "ws-1",
+      workspace_name: "worker-1",
+      cl_filter: "100",
+      turn: { id: 40, logical_turn: 4, status: "done", is_live: false, file_count: 1, cl_number: "100" },
+      available_turns: [
+        { id: 40, logical_turn: 4, status: "done", is_live: false, file_count: 1, cl_number: "100" },
+      ],
+      available_cls: [
+        { cl: "100", workspace_id: "ws-1", workspace_name: "worker-1", description: "Combat", kind: "work", turn_count: 1, file_count: 1, is_unopened: false },
+      ],
+      files: [
+        {
+          workspace_id: "ws-1", workspace_name: "worker-1", p4client: "dev_w1",
+          depot_path: "//depot/Combat.cpp", rel_path: "Combat.cpp", local_path: "/work/ws-1/Combat.cpp",
+          action: "edit", cl: "100", file_type: "text", is_opened: true, is_binary: false,
+          added: 1, deleted: 0, modified_at_ms: 1700000009000, baseline_source: "turn_start",
+          diff: { lines: ["@@ -1,1 +1,2 @@", " int x = 1;", "+int y = 2;"], truncated: false, note: null, diff_basis: "turn", basis_label: "Turn #4 (turn_start)" },
+        },
+      ],
+    }),
+  });
+  const diffEnv = loadDiffModule({ sharedState });
+
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  assert.equal(env.treeFetches[0].cached, true, "initial last-turn load must bootstrap fetchTree with cached=true");
+  const sel = sharedState.get("perforce-sidecar.selection")?.byHost?.[""] ?? null;
+  assert.ok(sel, "panel must publish SELECTION");
+  assert.equal(sel.basisMeta?.clFilter, "100");
+  assert.equal(sel.basisMeta?.scopeLabel, "worker-1 · CL #100 · Turn #4");
+
+  // DiffPane renders #pxd-scope-badge in provenance bar
+  const paneCx = makeTestCx();
+  const pane = new diffEnv.DiffPane();
+  pane.init(paneCx);
+  const diffTree = pane.render(paneCx);
+  const scopeBadge = findNodeById(diffTree, "pxd-scope-badge");
+  assert.ok(scopeBadge, "DiffPane must render #pxd-scope-badge when selection carries scopeLabel");
+  assert.equal(collectNodeText(scopeBadge).join(""), "worker-1 · CL #100 · Turn #4");
+
+  // Switching from cached last-turn tree to All CLs triggers a live fetchTree(cached=false)
+  panel.setRecentMode("all", cx);
+  await cx.flush();
+  assert.equal(env.treeFetches.length, 2);
+  assert.equal(env.treeFetches[1].cached, false, "switching from cached tree to All CLs must refresh live tree");
+});
+
+test("GPUI R1 regression: cached historical turn revisit preserves fresh available_turns and available_cls", async () => {
+  let latestPhase = 1;
+  const makeResponse = (turnId) => {
+    const turns = latestPhase === 1
+      ? [
+          { id: 20, logical_turn: 2, status: "done", is_live: false, file_count: 1, cl_number: "100", materialized_at_ms: 1700000020000 },
+          { id: 10, logical_turn: 1, status: "done", is_live: false, file_count: 1, cl_number: "100", materialized_at_ms: 1700000010000 },
+        ]
+      : [
+          { id: 30, logical_turn: 3, status: "done", is_live: false, file_count: 1, cl_number: "200", materialized_at_ms: 1700000030000 },
+          { id: 20, logical_turn: 2, status: "done", is_live: false, file_count: 1, cl_number: "100", materialized_at_ms: 1700000020000 },
+          { id: 10, logical_turn: 1, status: "done", is_live: false, file_count: 1, cl_number: "100", materialized_at_ms: 1700000010000 },
+        ];
+    const cls = latestPhase === 1
+      ? [
+          { cl: "100", workspace_id: "ws-1", workspace_name: "worker-1", description: "CL 100", kind: "work", turn_count: 2, file_count: 1, is_unopened: false },
+        ]
+      : [
+          { cl: "100", workspace_id: "ws-1", workspace_name: "worker-1", description: "CL 100", kind: "work", turn_count: 2, file_count: 1, is_unopened: false },
+          { cl: "200", workspace_id: "ws-1", workspace_name: "worker-1", description: "CL 200", kind: "work", turn_count: 1, file_count: 1, is_unopened: false },
+        ];
+    const chosenId = turnId ?? turns[0].id;
+    const chosenTurn = turns.find((t) => t.id === chosenId) ?? turns[0];
+    return {
+      generated_at: "2027-01-01T08:00:00Z",
+      window: "last-turn",
+      effective_window: "last-turn",
+      workspace_id: "ws-1",
+      workspace_name: "worker-1",
+      turn: chosenTurn,
+      available_turns: turns,
+      available_cls: cls,
+      files: [
+        {
+          workspace_id: "ws-1", workspace_name: "worker-1", p4client: "dev_w1",
+          depot_path: `//depot/T${chosenTurn.id}.cpp`, rel_path: `T${chosenTurn.id}.cpp`,
+          local_path: `/work/ws-1/T${chosenTurn.id}.cpp`,
+          action: "edit", cl: chosenTurn.cl_number, file_type: "text", is_opened: true, is_binary: false,
+          added: 1, deleted: 0, modified_at_ms: 1700000009000, baseline_source: "turn_start",
+          diff: { lines: ["@@ -1,1 +1,2 @@", `+t${chosenTurn.id}`], truncated: false, note: null, diff_basis: "turn", basis_label: `Turn #${chosenTurn.logical_turn}` },
+        },
+      ],
+    };
+  };
+
+  const storage = new Map([["px-sidecar-recent-mode:local", "last-turn"]]);
+  const env = loadPanelModule({
+    storage,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 2, cwd: "/work/ws-1" }],
+    fetchTree: async () => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      cached: true,
+      workspaces: [{ workspace_id: "ws-1", name: "worker-1", p4client: "dev_w1", role: "worker", root_path: "/work/ws-1", opened_total: 1, changelists: [] }],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async (_t, rOpts) => makeResponse(rOpts.turnId ?? null),
+  });
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  // Step back to materialized Turn #10 so it gets cached with phase-1 available_turns ([20, 10]) and available_cls ([100])
+  panel.stepTurn(-1, cx);
+  await cx.flush();
+  assert.equal(panel.recentData.turn.id, 10);
+  assert.deepEqual(panel.recentData.available_turns.map((t) => t.id), [20, 10]);
+  assert.deepEqual(panel.recentData.available_cls.map((c) => c.cl), ["100"]);
+
+  // Now Turn #30 and CL #200 arrive; jump to latest
+  latestPhase = 2;
+  panel.jumpToLatestTurn(cx);
+  await cx.flush();
+  assert.equal(panel.recentData.turn.id, 30);
+  assert.deepEqual(panel.recentData.available_turns.map((t) => t.id), [30, 20, 10]);
+  assert.deepEqual(panel.recentData.available_cls.map((c) => c.cl), ["100", "200"]);
+
+  // Revisit cached Turn #10 directly: must hit turnCache (0 subprocesses) AND preserve Turn #30 & CL #200!
+  const fetchesBefore = env.recentFetches.length;
+  panel.selectTurnById(10, cx);
+  assert.equal(env.recentFetches.length, fetchesBefore, "revisiting materialized Turn #10 must hit turnCache");
+  assert.equal(panel.recentData.turn.id, 10);
+  assert.equal(panel.recentRows[0].f.rel_path, "T10.cpp");
+  assert.deepEqual(
+    panel.recentData.available_turns.map((t) => t.id),
+    [30, 20, 10],
+    "revisiting cached Turn #10 must NOT overwrite newer Turn #30 in available_turns",
+  );
+  assert.deepEqual(
+    panel.recentData.available_cls.map((c) => c.cl),
+    ["100", "200"],
+    "revisiting cached Turn #10 must NOT overwrite newer CL #200 in available_cls",
+  );
+  panel.openTurnPicker();
+  const pickerLabels = env.overlays.at(-1).props.menu.map((m) => m.label);
+  assert.ok(pickerLabels.some((l) => l.includes("#3")), "Turn Picker must still show newer Turn #3");
+});
+
+test("GPUI R1 regression: W and L shortcuts are no-ops in All CLs mode", async () => {
+  const storage = new Map();
+  const env = loadPanelModule({
+    storage,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    fetchTree: async () => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      cached: false,
+      workspaces: [{ workspace_id: "ws-1", name: "worker-1", p4client: "dev_w1", role: "worker", root_path: "/work/ws-1", opened_total: 0, changelists: [] }],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+  });
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  assert.equal(panel.recentMode, "all");
+  const overlaysBefore = env.overlays.length;
+  const recentFetchesBefore = env.recentFetches.length;
+
+  panel.key({ key: "W" }, cx);
+  panel.key({ key: "L" }, cx);
+  await cx.flush();
+
+  assert.equal(panel.recentWsScope, null, "W must not mutate recentWsScope in All CLs mode");
+  assert.equal(panel.recentClFilter, null, "L must not mutate recentClFilter in All CLs mode");
+  assert.equal(storage.has("px-sidecar-recent-scope:local"), false, "W/L must not persist scope in All CLs mode");
+  assert.equal(env.overlays.length, overlaysBefore, "L must not open CL Scope Picker overlay in All CLs mode");
+  assert.equal(env.recentFetches.length, recentFetchesBefore, "W/L must not trigger fetchRecent in All CLs mode");
+});
+
+test("GPUI R1 regression: reveal-all-cls triggers live fetchTree(false) when tree is cached", async () => {
+  const storage = new Map([["px-sidecar-recent-mode:local", "last-turn"]]);
+  const env = loadPanelModule({
+    storage,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 1, cwd: "/work/ws-1" }],
+    fetchTree: async (_t, cached) => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      cached: Boolean(cached),
+      workspaces: [
+        {
+          workspace_id: "ws-1",
+          name: "worker-1",
+          p4client: "dev_w1",
+          role: "worker",
+          root_path: "/work/ws-1",
+          opened_total: 1,
+          changelists: [
+            {
+              change: "100",
+              description: "Combat",
+              files: [
+                { depot_path: "//depot/Combat.cpp", rel_path: "Combat.cpp", action: "edit", file_type: "text", have_rev: 2, head_rev: 2 },
+              ],
+            },
+          ],
+        },
+      ],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async () => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      window: "last-turn",
+      effective_window: "last-turn",
+      workspace_id: "ws-1",
+      workspace_name: "worker-1",
+      turn: { id: 10, logical_turn: 1, status: "done", is_live: false, file_count: 1, cl_number: "100" },
+      available_turns: [{ id: 10, logical_turn: 1, status: "done", is_live: false, file_count: 1, cl_number: "100" }],
+      available_cls: [{ cl: "100", workspace_id: "ws-1", workspace_name: "worker-1", description: "Combat", kind: "work", turn_count: 1, file_count: 1, is_unopened: false }],
+      files: [
+        {
+          workspace_id: "ws-1", workspace_name: "worker-1", p4client: "dev_w1",
+          depot_path: "//depot/Combat.cpp", rel_path: "Combat.cpp", local_path: "/work/ws-1/Combat.cpp",
+          action: "edit", cl: "100", file_type: "text", is_opened: true, is_binary: false,
+          added: 1, deleted: 0, modified_at_ms: 1700000009000, baseline_source: "turn_start",
+          diff: { lines: ["@@ -1,1 +1,2 @@", "+x"], truncated: false, note: null, diff_basis: "turn", basis_label: "Turn #1" },
+        },
+      ],
+    }),
+  });
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  assert.equal(env.treeFetches.length, 1);
+  assert.equal(env.treeFetches[0].cached, true);
+  assert.equal(panel.tree.cached, true);
+
+  panel.applyPanelAction({ action: "reveal-all-cls", fk: "ws-1\0//depot/Combat.cpp" }, cx);
+  await cx.flush();
+
+  assert.equal(panel.recentMode, "all");
+  assert.equal(panel.selKey, "ws-1\0//depot/Combat.cpp");
+  assert.equal(env.treeFetches.length, 2, "reveal-all-cls must trigger a live fetchTree when tree.cached is true");
+  assert.equal(env.treeFetches[1].cached, false, "reveal-all-cls live refresh must pass cached=false");
+  assert.equal(panel.tree.cached, false, "live refresh must clear tree.cached even when tree sig is unchanged");
+});
+
+test("GPUI R1 regression: switching recentClFilter immediately clears stale rows while keeping CL pills intact", async () => {
+  let resolvePendingFetch = null;
+  let holdNextFetch = false;
+  const storage = new Map([["px-sidecar-recent-mode:local", "last-turn"]]);
+  const env = loadPanelModule({
+    storage,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 2, cwd: "/work/ws-1" }],
+    fetchTree: async () => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      cached: true,
+      workspaces: [{ workspace_id: "ws-1", name: "worker-1", p4client: "dev_w1", role: "worker", root_path: "/work/ws-1", opened_total: 2, changelists: [] }],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async (_t, rOpts) => {
+      const payload = {
+        generated_at: "2027-01-01T08:00:00Z",
+        window: "last-turn",
+        effective_window: "last-turn",
+        workspace_id: "ws-1",
+        workspace_name: "worker-1",
+        cl_filter: rOpts.cl ?? null,
+        turn: { id: 20, logical_turn: 2, status: "done", is_live: false, file_count: 1, cl_number: rOpts.cl ?? "100" },
+        available_turns: [{ id: 20, logical_turn: 2, status: "done", is_live: false, file_count: 1, cl_number: rOpts.cl ?? "100" }],
+        available_cls: [
+          { cl: "100", workspace_id: "ws-1", workspace_name: "worker-1", description: "CL 100", kind: "work", turn_count: 1, file_count: 1, is_unopened: false },
+          { cl: "200", workspace_id: "ws-1", workspace_name: "worker-1", description: "CL 200", kind: "work", turn_count: 1, file_count: 1, is_unopened: false },
+        ],
+        files: [
+          {
+            workspace_id: "ws-1", workspace_name: "worker-1", p4client: "dev_w1",
+            depot_path: rOpts.cl === "200" ? "//depot/Cl200.cpp" : "//depot/Cl100.cpp",
+            rel_path: rOpts.cl === "200" ? "Cl200.cpp" : "Cl100.cpp",
+            local_path: rOpts.cl === "200" ? "/work/ws-1/Cl200.cpp" : "/work/ws-1/Cl100.cpp",
+            action: "edit", cl: rOpts.cl === "200" ? "200" : "100", file_type: "text", is_opened: true, is_binary: false,
+            added: 1, deleted: 0, modified_at_ms: 1700000009000, baseline_source: "turn_start",
+            diff: { lines: ["@@ -1,1 +1,2 @@", "+x"], truncated: false, note: null, diff_basis: "turn", basis_label: "Turn #2" },
+          },
+        ],
+      };
+      if (holdNextFetch) {
+        holdNextFetch = false;
+        return new Promise((resolve) => {
+          resolvePendingFetch = () => resolve(payload);
+        });
+      }
+      return payload;
+    },
+  });
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  assert.equal(panel.recentRows.length, 1);
+  assert.equal(panel.recentRows[0].f.rel_path, "Cl100.cpp");
+  assert.equal(panel.selKey, "rf:ws-1\0Cl100.cpp");
+
+  // Hold the fetchRecent promise so we can inspect synchronous in-flight state right after switching CL filter
+  holdNextFetch = true;
+  panel.setRecentClFilter("200", cx);
+
+  assert.equal(panel.recentRows.length, 0, "stale prior-CL recentRows must be cleared immediately while fetch is in flight");
+  assert.equal(panel.recentDisplayRows.length, 0, "stale prior-CL recentDisplayRows must be cleared immediately while fetch is in flight");
+  assert.equal(panel.recentDisplaySizes.length, 0, "stale recentDisplaySizes must be cleared immediately");
+  assert.equal(panel.selKey, null, "stale prior-CL selection must be cleared immediately");
+  assert.deepEqual(
+    panel.recentData.available_cls.map((c) => c.cl),
+    ["100", "200"],
+    "CL pills in available_cls must remain intact (no flicker) while switching CL filter",
+  );
+  const inFlightTree = panel.render(cx);
+  assert.ok(findNodeById(inFlightTree, "px-recent-cl-100"), "CL #100 pill stays rendered while switching CL filter");
+  assert.ok(findNodeById(inFlightTree, "px-recent-cl-200"), "CL #200 pill stays rendered while switching CL filter");
+  const inFlightText = collectNodeText(inFlightTree).join(" ");
+  assert.match(inFlightText, /Loading recent changes/, "in-flight CL scope switch must display loading state, not empty-state flash");
+  assert.equal(findNodeById(inFlightTree, "px-recent-clear-cl"), null, "in-flight loading state must not flash empty recovery CTA");
+
+  // Complete the in-flight fetch -> CL #200 file renders cleanly
+  resolvePendingFetch();
+  await cx.flush();
+  assert.equal(panel.recentRows.length, 1);
+  assert.equal(panel.recentRows[0].f.rel_path, "Cl200.cpp");
+  assert.equal(panel.selKey, "rf:ws-1\0Cl200.cpp");
+});
+
+test("GPUI R1 regression: seedInlineDiffCache batches 15 inline diffs into 1 DIFF_CACHE write and preserves selected + top entries", async () => {
+  const px = loadPxModule();
+  assert.equal(px.linesEqual(["a", "b"], ["a", "b"]), true);
+  assert.equal(px.linesEqual(["a", "b"], ["a", "c"]), false);
+  assert.equal(px.linesEqual(["a"], null), false);
+  assert.equal(
+    px.makeDiffCacheKey("", "ws-1", "//depot/F.cpp", "F.cpp", null, { sinceTurn: 5 }),
+    "|ws-1|//depot/F.cpp|F.cpp||turn:5",
+  );
+
+  const files = Array.from({ length: 15 }, (_, i) => ({
+    workspace_id: "ws-1",
+    workspace_name: "worker-1",
+    p4client: "dev_w1",
+    depot_path: `//depot/File${String(i).padStart(2, "0")}.cpp`,
+    rel_path: `File${String(i).padStart(2, "0")}.cpp`,
+    local_path: `/work/ws-1/File${String(i).padStart(2, "0")}.cpp`,
+    action: "edit",
+    cl: "100",
+    file_type: "text",
+    is_opened: true,
+    is_binary: false,
+    added: 1,
+    deleted: 0,
+    modified_at_ms: 1700000099000 - i * 1000,
+    baseline_source: "turn_start",
+    diff: {
+      lines: ["@@ -1,1 +1,2 @@", `+line_${i}`],
+      truncated: false,
+      note: null,
+      diff_basis: "turn",
+      basis_label: "Turn #5 (turn_start)",
+    },
+  }));
+
+  const storage = new Map([["px-sidecar-recent-mode:local", "last-turn"]]);
+  const env = loadPanelModule({
+    storage,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 5, cwd: "/work/ws-1" }],
+    fetchTree: async () => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      cached: true,
+      workspaces: [{ workspace_id: "ws-1", name: "worker-1", p4client: "dev_w1", role: "worker", root_path: "/work/ws-1", opened_total: 15, changelists: [] }],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async () => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      window: "last-turn",
+      effective_window: "last-turn",
+      workspace_id: "ws-1",
+      workspace_name: "worker-1",
+      turn: { id: 50, logical_turn: 5, status: "done", is_live: false, file_count: 15, cl_number: "100" },
+      available_turns: [{ id: 50, logical_turn: 5, status: "done", is_live: false, file_count: 15, cl_number: "100" }],
+      available_cls: [{ cl: "100", workspace_id: "ws-1", workspace_name: "worker-1", description: "Batch", kind: "work", turn_count: 1, file_count: 15, is_unopened: false }],
+      files,
+    }),
+  });
+
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  // Verify seedInlineDiffCache itself writes DIFF_CACHE in a single batched setShared call
+  // and prioritizes selected tail file (#14) + top files (#00..#10), never evicting them for #11..#13!
+  panel.selKey = "rf:ws-1\0File14.cpp";
+  const cacheWritesBefore = env.sharedWrites.filter((w) => w.key === "perforce-sidecar.diff-cache").length;
+  panel.seedInlineDiffCache();
+  const cacheWritesAfter = env.sharedWrites.filter((w) => w.key === "perforce-sidecar.diff-cache").length;
+
+  assert.equal(
+    cacheWritesAfter - cacheWritesBefore,
+    1,
+    "seedInlineDiffCache must publish all entries in ONE batched setShared(DIFF_CACHE) write",
+  );
+
+  const cachedEntries = env.sharedState.get("perforce-sidecar.diff-cache")?.entries ?? {};
+  const keys = Object.keys(cachedEntries);
+  assert.equal(keys.length, 12, "DIFF_CACHE must cap at DIFF_CACHE_MAX (12) entries");
+
+  const keyFor = (i) =>
+    px.makeDiffCacheKey(
+      "",
+      "ws-1",
+      `//depot/File${String(i).padStart(2, "0")}.cpp`,
+      `File${String(i).padStart(2, "0")}.cpp`,
+      null,
+      { sinceTurn: 50, relPath: `File${String(i).padStart(2, "0")}.cpp` },
+    );
+
+  assert.ok(cachedEntries[keyFor(14)], "selected file File14.cpp must be retained first in DIFF_CACHE");
+  for (let i = 0; i <= 10; i++) {
+    assert.ok(cachedEntries[keyFor(i)], `top file File${String(i).padStart(2, "0")}.cpp must be retained in DIFF_CACHE`);
+  }
+  assert.equal(cachedEntries[keyFor(11)], undefined, "tail file File11.cpp must not evict selected/top entries");
+  assert.equal(cachedEntries[keyFor(12)], undefined, "tail file File12.cpp must not evict selected/top entries");
+  assert.equal(cachedEntries[keyFor(13)], undefined, "tail file File13.cpp must not evict selected/top entries");
+});
+
+/* -------------------------------------------------------------------------- */
+/* Round 3 Fresh-Eyes Regressions (recent.js + panel.js)                      */
+/* -------------------------------------------------------------------------- */
+
+test("recent.js R3: mergeRecentClFacets and shouldClearClForWorkspace pure helpers", () => {
+  const workspaces = [
+    {
+      workspace_id: "ws-1",
+      name: "worker-1",
+      role: "worker",
+      changelists: [
+        { change: "100", description: "Combat tuning", kind: "work" },
+        { change: "200", description: "[review] Audio polish" },
+      ],
+    },
+    {
+      workspace_id: "ws-2",
+      name: "reviewer-1",
+      role: "reviewer",
+      changelists: [
+        { change: "300", description: "Review handoff" },
+      ],
+    },
+  ];
+  const wsByMap = new Map(workspaces.map((w) => [w.workspace_id, w]));
+
+  // 1) shouldClearClForWorkspace
+  assert.equal(Recent.shouldClearClForWorkspace(null, "ws-1", [], wsByMap), false);
+  assert.equal(Recent.shouldClearClForWorkspace("default", "ws-1", [], wsByMap), false);
+  assert.equal(Recent.shouldClearClForWorkspace("unopened", "ws-1", [], wsByMap), false);
+  assert.equal(Recent.shouldClearClForWorkspace("300", null, [], wsByMap), false);
+  assert.equal(Recent.shouldClearClForWorkspace("300", "__all__", [], wsByMap), false);
+
+  // Owned via wsByMap -> keep
+  assert.equal(Recent.shouldClearClForWorkspace("100", "ws-1", [], wsByMap), false);
+  // Owned via availableCls (even if not in wsByMap) -> keep
+  assert.equal(
+    Recent.shouldClearClForWorkspace("555", "ws-1", [{ cl: "555", workspace_id: "ws-1" }], new Map()),
+    false,
+  );
+  // Owned by ws-2, switching to ws-1 (present in wsByMap) -> clear
+  assert.equal(
+    Recent.shouldClearClForWorkspace("300", "ws-1", [{ cl: "300", workspace_id: "ws-2" }], wsByMap),
+    true,
+  );
+  // Owned by ws-2 in availableCls when wsByMap is empty -> clear
+  assert.equal(
+    Recent.shouldClearClForWorkspace("300", "ws-1", [{ cl: "300", workspace_id: "ws-2" }], new Map()),
+    true,
+  );
+  // No workspace data in either availableCls or wsByMap -> do not blindly clear
+  assert.equal(Recent.shouldClearClForWorkspace("300", "ws-1", [], new Map()), false);
+
+  // 2) mergeRecentClFacets: merges duplicate CLs across workspaces, enriches from tree, sorts opened before unopened
+  //    and by last_activity_ms descending, and synthesizes 0-count activeClFilter when missing
+  const merged = Recent.mergeRecentClFacets({
+    availableCls: [
+      { cl: "unopened", workspace_id: "ws-1", turn_count: 1, file_count: 2, is_unopened: true, last_activity_ms: 9000 },
+      { cl: "100", workspace_id: "ws-1", turn_count: 2, file_count: 3, last_activity_ms: 4000 },
+      { cl: "200", workspace_id: "ws-1", turn_count: 1, file_count: 1, last_activity_ms: 2000 },
+      { cl: "200", workspace_id: "ws-2", workspace_name: "reviewer-1", kind: "review", turn_count: 3, file_count: 4, last_activity_ms: 7000 },
+    ],
+    workspaces,
+    wsFilterId: "ws-2",
+    activeClFilter: "300",
+  });
+
+  assert.deepEqual(merged.map((f) => f.cl), ["200", "100", "300", "unopened"]);
+
+  const f200 = merged.find((f) => f.cl === "200");
+  assert.equal(f200.turn_count, 4);
+  assert.equal(f200.file_count, 5);
+  assert.equal(f200.kind, "review");
+  assert.equal(f200.description, "[review] Audio polish");
+  assert.deepEqual(f200.workspace_names, ["worker-1", "reviewer-1"]);
+  assert.equal(f200.last_activity_ms, 7000);
+
+  const f100 = merged.find((f) => f.cl === "100");
+  assert.equal(f100.description, "Combat tuning");
+  assert.equal(f100.workspace_name, "worker-1");
+  assert.equal(f100.kind, "work");
+
+  const f300 = merged.find((f) => f.cl === "300");
+  assert.equal(f300.turn_count, 0);
+  assert.equal(f300.file_count, 0);
+  assert.equal(f300.workspace_id, "ws-2");
+  assert.equal(f300.workspace_name, "reviewer-1");
+  assert.equal(f300.description, "Review handoff");
+  assert.equal(f300.kind, "review");
+});
+
+test("GPUI panel.js R3: switching from rolling 15m -> last-turn clears stale rolling rows and renders loading state while in-flight", async () => {
+  let holdLastTurn = false;
+  let resolveLastTurn = null;
+  const storage = new Map([["px-sidecar-recent-mode:local", "15m"]]);
+  const env = loadPanelModule({
+    storage,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 2, cwd: "/work/ws-1" }],
+    fetchTree: async () => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      cached: true,
+      workspaces: [{ workspace_id: "ws-1", name: "worker-1", p4client: "dev_w1", role: "worker", root_path: "/work/ws-1", opened_total: 2, changelists: [] }],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async (_t, rOpts) => {
+      if (rOpts.window === "15m") {
+        return {
+          generated_at: "2027-01-01T08:00:00Z",
+          window: "15m",
+          effective_window: "15m",
+          workspace_id: "ws-1",
+          workspace_name: "worker-1",
+          turn: null,
+          available_turns: [],
+          available_cls: [
+            { cl: "100", workspace_id: "ws-1", workspace_name: "worker-1", description: "CL 100", kind: "work", turn_count: 1, file_count: 1, is_unopened: false },
+          ],
+          files: [
+            {
+              workspace_id: "ws-1", workspace_name: "worker-1", p4client: "dev_w1",
+              depot_path: "//depot/RollingOnly.cpp", rel_path: "RollingOnly.cpp", local_path: "/work/ws-1/RollingOnly.cpp",
+              action: "edit", cl: "100", file_type: "text", is_opened: true, is_binary: false,
+              added: 3, deleted: 1, modified_at_ms: 1700000009000, baseline_source: "prior_rev",
+              diff: { lines: ["@@ -1,1 +1,2 @@", "+rolling"], truncated: false, note: null, diff_basis: "window", basis_label: "Last 15m" },
+            },
+          ],
+        };
+      }
+      const turnPayload = {
+        generated_at: "2027-01-01T08:00:05Z",
+        window: "last-turn",
+        effective_window: "last-turn",
+        workspace_id: "ws-1",
+        workspace_name: "worker-1",
+        turn: { id: 20, logical_turn: 2, status: "done", is_live: false, file_count: 1, cl_number: "100" },
+        available_turns: [{ id: 20, logical_turn: 2, status: "done", is_live: false, file_count: 1, cl_number: "100" }],
+        available_cls: [
+          { cl: "100", workspace_id: "ws-1", workspace_name: "worker-1", description: "CL 100", kind: "work", turn_count: 1, file_count: 1, is_unopened: false },
+        ],
+        files: [
+          {
+            workspace_id: "ws-1", workspace_name: "worker-1", p4client: "dev_w1",
+            depot_path: "//depot/TurnOnly.cpp", rel_path: "TurnOnly.cpp", local_path: "/work/ws-1/TurnOnly.cpp",
+            action: "edit", cl: "100", file_type: "text", is_opened: true, is_binary: false,
+            added: 2, deleted: 0, modified_at_ms: 1700000010000, baseline_source: "turn_start",
+            diff: { lines: ["@@ -1,1 +1,2 @@", "+turn"], truncated: false, note: null, diff_basis: "turn", basis_label: "Turn #2" },
+          },
+        ],
+      };
+      if (holdLastTurn) {
+        holdLastTurn = false;
+        return new Promise((resolve) => {
+          resolveLastTurn = () => resolve(turnPayload);
+        });
+      }
+      return turnPayload;
+    },
+  });
+
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  assert.equal(panel.recentMode, "15m");
+  assert.equal(panel.recentRows.length, 1);
+  assert.equal(panel.recentRows[0].f.rel_path, "RollingOnly.cpp");
+  assert.equal(panel.selKey, "rf:ws-1\0RollingOnly.cpp");
+
+  // Switch 15m -> last-turn while holding the fetchRecent response
+  holdLastTurn = true;
+  panel.setRecentMode("last-turn", cx);
+
+  assert.equal(panel.recentMode, "last-turn");
+  assert.equal(panel.recentRows.length, 0, "stale rolling rows must be cleared immediately on 15m -> last-turn");
+  assert.equal(panel.recentDisplayRows.length, 0, "stale rolling display rows must be cleared immediately");
+  assert.equal(panel.selKey, null, "stale rolling selection must be cleared immediately");
+  assert.equal(panel.recentData?._switchingScope, true, "must mark _switchingScope while in-flight");
+  assert.deepEqual(
+    panel.recentData.available_cls.map((c) => c.cl),
+    ["100"],
+    "available_cls pills must be preserved while switching rolling -> last-turn",
+  );
+  const inFlightTree = panel.render(cx);
+  const inFlightText = collectNodeText(inFlightTree).join(" ");
+  assert.match(inFlightText, /Loading recent changes…/, "must render Loading recent changes… while in-flight");
+  assert.equal(inFlightText.includes("RollingOnly.cpp"), false, "must not flash stale rolling file while in-flight");
+
+  resolveLastTurn();
+  await cx.flush();
+  assert.equal(panel.recentRows.length, 1);
+  assert.equal(panel.recentRows[0].f.rel_path, "TurnOnly.cpp");
+  assert.equal(panel.selKey, "rf:ws-1\0TurnOnly.cpp");
+});
+
+test("GPUI panel.js R3: switching WS scope to Auto clears incompatible numbered CL while keeping default, unopened, or active-WS CL", async () => {
+  const storage = new Map([["px-sidecar-recent-mode:local", "last-turn"]]);
+  const env = loadPanelModule({
+    storage,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 2, cwd: "/work/ws-1" }],
+    fetchTree: async () => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      cached: false,
+      workspaces: [
+        {
+          workspace_id: "ws-1", name: "worker-1", p4client: "dev_w1", role: "worker", root_path: "/work/ws-1",
+          opened_total: 1,
+          changelists: [{ change: "100", description: "WS1 CL", files: [] }],
+        },
+        {
+          workspace_id: "ws-2", name: "reviewer-1", p4client: "dev_r1", role: "reviewer", root_path: "/work/ws-2",
+          opened_total: 1,
+          changelists: [{ change: "300", description: "WS2 CL", files: [] }],
+        },
+      ],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async (_t, rOpts) => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      window: "last-turn",
+      effective_window: "last-turn",
+      workspace_id: rOpts.workspace ?? "ws-1",
+      workspace_name: rOpts.workspace === "ws-2" ? "reviewer-1" : "worker-1",
+      turn: { id: 10, logical_turn: 1, status: "done", is_live: false, file_count: 0 },
+      available_turns: [{ id: 10, logical_turn: 1, status: "done", is_live: false, file_count: 0 }],
+      available_cls: rOpts.workspace === "ws-2"
+        ? [{ cl: "300", workspace_id: "ws-2", workspace_name: "reviewer-1", description: "WS2 CL", kind: "review", turn_count: 1, file_count: 1, is_unopened: false }]
+        : [{ cl: "100", workspace_id: "ws-1", workspace_name: "worker-1", description: "WS1 CL", kind: "work", turn_count: 1, file_count: 1, is_unopened: false }],
+      files: [],
+    }),
+  });
+
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  assert.equal(panel.activeAgent?.workspaceId, "ws-1");
+
+  // 1. Scope to ws-2 + CL #300 -> switching back to Auto (null, resolves to ws-1) MUST clear CL #300
+  panel.setRecentWsScope("ws-2", cx);
+  panel.setRecentClFilter("300", cx);
+  await cx.flush();
+  assert.equal(panel.recentWsScope, "ws-2");
+  assert.equal(panel.recentClFilter, "300");
+
+  panel.setRecentWsScope(null, cx);
+  await cx.flush();
+  assert.equal(panel.recentWsScope, null);
+  assert.equal(panel.recentClFilter, null, "switching to Auto (ws-1) must clear ws-2-only numbered CL #300");
+  assert.equal(env.recentFetches.at(-1).opts.cl, undefined);
+
+  // 2. Scope to ws-2 + default -> switching to Auto keeps "default"
+  panel.setRecentWsScope("ws-2", cx);
+  panel.setRecentClFilter("default", cx);
+  await cx.flush();
+  panel.setRecentWsScope(null, cx);
+  await cx.flush();
+  assert.equal(panel.recentClFilter, "default", "switching to Auto must keep default CL filter");
+
+  // 3. Scope to ws-2 + unopened -> switching to Auto keeps "unopened"
+  panel.setRecentWsScope("ws-2", cx);
+  panel.setRecentClFilter("unopened", cx);
+  await cx.flush();
+  panel.setRecentWsScope(null, cx);
+  await cx.flush();
+  assert.equal(panel.recentClFilter, "unopened", "switching to Auto must keep unopened CL filter");
+
+  // 4. Scope to __all__ + CL #100 (owned by active ws-1) -> switching to Auto keeps CL #100
+  panel.setRecentWsScope("__all__", cx);
+  panel.setRecentClFilter("100", cx);
+  await cx.flush();
+  panel.setRecentWsScope(null, cx);
+  await cx.flush();
+  assert.equal(panel.recentClFilter, "100", "switching to Auto must keep numbered CL owned by active ws-1");
+});
+
+test("GPUI panel.js R3: grouped multi-CL recentFileRow omits redundant per-row CL pill while flat single-CL keeps it", async () => {
+  const makeFile = (rel, cl, isOpened = true) => ({
+    workspace_id: "ws-1",
+    workspace_name: "worker-1",
+    p4client: "dev_w1",
+    depot_path: isOpened ? `//depot/${rel}` : null,
+    rel_path: rel,
+    local_path: `/work/ws-1/${rel}`,
+    action: isOpened ? "edit" : "add",
+    cl: isOpened ? cl : "",
+    file_type: "text",
+    is_opened: isOpened,
+    is_binary: false,
+    added: 3,
+    deleted: 1,
+    modified_at_ms: 1700000010000,
+    baseline_source: "turn_start",
+  });
+
+  let multiCl = true;
+  const storage = new Map([["px-sidecar-recent-mode:local", "last-turn"]]);
+  const env = loadPanelModule({
+    storage,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 2, cwd: "/work/ws-1" }],
+    fetchTree: async () => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      cached: true,
+      workspaces: [{ workspace_id: "ws-1", name: "worker-1", p4client: "dev_w1", role: "worker", root_path: "/work/ws-1", opened_total: 2, changelists: [] }],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async () => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      window: "last-turn",
+      effective_window: "last-turn",
+      workspace_id: "ws-1",
+      workspace_name: "worker-1",
+      turn: { id: 20, logical_turn: 2, status: "done", is_live: false, file_count: multiCl ? 2 : 1 },
+      available_turns: [{ id: 20, logical_turn: 2, status: "done", is_live: false, file_count: multiCl ? 2 : 1 }],
+      available_cls: [],
+      files: multiCl
+        ? [makeFile("A.cpp", "100"), makeFile("B.cpp", "200")]
+        : [makeFile("A.cpp", "100")],
+    }),
+  });
+
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  const c = palette(true, "default");
+
+  // Multi-CL grouped view: group headers show CL #100 / CL #200, rows omit inline CL pills, tooltips retain CL info
+  assert.equal(panel.recentIsGrouped, true);
+  const grp100 = panel.recentDisplayRows.find((r) => r.kind === "recent-group" && r.cl === "100");
+  assert.ok(grp100, "expected CL #100 group header");
+  assert.ok(collectNodeText(panel.recentGroupRow(grp100, FAKE_THEME, c)).includes("CL #100"));
+
+  const rowAGrouped = panel.recentFileRow(panel.recentFileBy.get("rf:ws-1\0A.cpp"), FAKE_THEME, c);
+  assert.equal(collectNodeText(rowAGrouped).includes("CL #100"), false, "grouped recentFileRow must omit redundant CL #100 pill");
+  assert.match(String(rowAGrouped._tooltip || ""), /CL #100/, "grouped recentFileRow tooltip must keep CL #100");
+
+  // Single-CL flat view: recentIsGrouped is false, row keeps inline CL #100 pill
+  multiCl = false;
+  panel.refreshRecent(cx, true);
+  await cx.flush();
+  assert.equal(panel.recentIsGrouped, false);
+  const rowAFlat = panel.recentFileRow(panel.recentFileBy.get("rf:ws-1\0A.cpp"), FAKE_THEME, c);
+  assert.ok(collectNodeText(rowAFlat).includes("CL #100"), "flat single-CL recentFileRow must retain CL #100 pill");
+});
+
+test("GPUI panel.js R3: per-host DIFF_CACHE cap ensures seeding 12 files on vps does NOT evict local cached diffs", async () => {
+  const px = loadPxModule();
+  const makeFiles = (wsId, prefix, count, turnId) =>
+    Array.from({ length: count }, (_, i) => ({
+      workspace_id: wsId,
+      workspace_name: wsId,
+      p4client: `dev_${wsId}`,
+      depot_path: `//depot/${prefix}${String(i).padStart(2, "0")}.cpp`,
+      rel_path: `${prefix}${String(i).padStart(2, "0")}.cpp`,
+      local_path: `/work/${wsId}/${prefix}${String(i).padStart(2, "0")}.cpp`,
+      action: "edit",
+      cl: "100",
+      file_type: "text",
+      is_opened: true,
+      is_binary: false,
+      added: 1,
+      deleted: 0,
+      modified_at_ms: 1700000099000 - i * 1000,
+      baseline_source: "turn_start",
+      diff: {
+        lines: ["@@ -1,1 +1,2 @@", `+${prefix}_${i}`],
+        truncated: false,
+        note: null,
+        diff_basis: "turn",
+        basis_label: `Turn #${turnId} (turn_start)`,
+      },
+    }));
+
+  const sharedState = new Map();
+  const storage = new Map([
+    ["px-sidecar-recent-mode:local", "last-turn"],
+    ["px-sidecar-recent-mode:vps", "last-turn"],
+  ]);
+  const env = loadPanelModule({
+    sharedState,
+    storage,
+    spaces: [{ id: "sp-local", active: true, folder: "/work/ws-local", tabs: [{ id: "t-l", active: true }] }],
+    terminals: [
+      { id: "t1", agent: "claude", status: "done", turn: 1, cwd: "/work/ws-local" },
+      { id: "vps/t2", on: "vps", agent: "claude", status: "done", turn: 2, cwd: "/srv/ws-vps" },
+    ],
+    fetchTree: async (target) => ({
+      generated_at: "2027-01-01T08:00:00Z",
+      cached: true,
+      workspaces: target.on === "vps"
+        ? [{ workspace_id: "ws-vps", name: "ws-vps", p4client: "dev_ws-vps", role: "worker", root_path: "/srv/ws-vps", opened_total: 14, changelists: [] }]
+        : [{ workspace_id: "ws-local", name: "ws-local", p4client: "dev_ws-local", role: "worker", root_path: "/work/ws-local", opened_total: 4, changelists: [] }],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async (target) => {
+      if (target.on === "vps") {
+        return {
+          generated_at: "2027-01-01T08:00:05Z",
+          window: "last-turn",
+          effective_window: "last-turn",
+          workspace_id: "ws-vps",
+          workspace_name: "ws-vps",
+          turn: { id: 200, logical_turn: 2, status: "done", is_live: false, file_count: 14, cl_number: "100" },
+          available_turns: [{ id: 200, logical_turn: 2, status: "done", is_live: false, file_count: 14, cl_number: "100" }],
+          available_cls: [],
+          files: makeFiles("ws-vps", "Vps", 14, 200),
+        };
+      }
+      return {
+        generated_at: "2027-01-01T08:00:00Z",
+        window: "last-turn",
+        effective_window: "last-turn",
+        workspace_id: "ws-local",
+        workspace_name: "ws-local",
+        turn: { id: 100, logical_turn: 1, status: "done", is_live: false, file_count: 4, cl_number: "100" },
+        available_turns: [{ id: 100, logical_turn: 1, status: "done", is_live: false, file_count: 4, cl_number: "100" }],
+        available_cls: [],
+        files: makeFiles("ws-local", "Local", 4, 100),
+      };
+    },
+  });
+
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+
+  // 1. Seed 4 diffs on local host ""
+  panel.tick(cx, false);
+  await cx.flush();
+  const localKeysBefore = Object.keys(sharedState.get("perforce-sidecar.diff-cache")?.entries ?? {})
+    .filter((k) => k.split("|")[0] === "");
+  assert.equal(localKeysBefore.length, 4, "local host should seed 4 diffs");
+
+  // 2. Switch to remote host "vps" and seed 12 diffs (from 14 files)
+  env.setSpaces([{ id: "sp-vps", active: true, machine: "vps", folder: "/srv/ws-vps", tabs: [{ id: "t-v", active: true }] }]);
+  panel.tick(cx, true);
+  await cx.flush();
+
+  const entries = sharedState.get("perforce-sidecar.diff-cache")?.entries ?? {};
+  const allKeys = Object.keys(entries);
+  const localKeysAfter = allKeys.filter((k) => k.split("|")[0] === "");
+  const vpsKeysAfter = allKeys.filter((k) => k.split("|")[0] === "vps");
+
+  assert.equal(vpsKeysAfter.length, 12, "vps host must cap at DIFF_CACHE_MAX (12) entries");
+  assert.equal(localKeysAfter.length, 4, "seeding 12 files on vps must NOT evict any local host cached diffs");
+  for (let i = 0; i < 4; i++) {
+    const localKey = px.makeDiffCacheKey(
+      "",
+      "ws-local",
+      `//depot/Local${String(i).padStart(2, "0")}.cpp`,
+      `Local${String(i).padStart(2, "0")}.cpp`,
+      null,
+      { sinceTurn: 100, relPath: `Local${String(i).padStart(2, "0")}.cpp` },
+    );
+    assert.ok(entries[localKey], `local cached diff Local0${i}.cpp must survive vps 12-file batch`);
+  }
+});
+
+test("GPUI panel.js R5: revisiting a cached 0-edit historical turn clears selKey and shared SELECTION", async () => {
+  const sharedState = new Map();
+  const storage = new Map([["px-sidecar-recent-mode:local", "last-turn"]]);
+  let recentCalls = 0;
+  const env = loadPanelModule({
+    sharedState,
+    storage,
+    spaces: [{ id: "sp-1", active: true, machine: null, folder: "/work/ws-1", tabs: [{ id: "t1", active: true }] }],
+    panes: [{ pane: "p1", tab: "t1", cwd: "/work/ws-1", terminal: "term1" }],
+    focused: { space: "sp-1", pane: "p1", cwd: "/work/ws-1", terminal: "term1" },
+    terminals: [{ id: "term1", agent: "claude", cwd: "/work/ws-1", status: "done", turn: 3, reported: true }],
+    fetchTree: async () => ({
+      cached: true,
+      workspaces: [
+        {
+          workspace_id: "ws-1", name: "worker-1", p4client: "dev_w1", root_path: "/work/ws-1",
+          role: "worker", opened_total: 1,
+          changelists: [{ change: "100", description: "CL 100", files: [] }],
+        },
+      ],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async (_target, opts = {}) => {
+      recentCalls++;
+      const avail = [
+        { id: 30, logical_turn: 3, status: "done", is_live: false, file_count: 1, cl_number: "100", materialized_at_ms: 1700000030000 },
+        { id: 20, logical_turn: 2, status: "done", is_live: false, file_count: 0, cl_number: "100", materialized_at_ms: 1700000020000 },
+      ];
+      if (opts.turnId === 20) {
+        return {
+          window: "last-turn",
+          effective_window: "last-turn",
+          workspace_id: "ws-1",
+          workspace_name: "worker-1",
+          turn: avail[1],
+          available_turns: avail,
+          available_cls: [],
+          files: [],
+        };
+      }
+      return {
+        window: "last-turn",
+        effective_window: "last-turn",
+        workspace_id: "ws-1",
+        workspace_name: "worker-1",
+        turn: avail[0],
+        available_turns: avail,
+        available_cls: [],
+        files: [{
+          workspace_id: "ws-1", workspace_name: "worker-1", p4client: "dev_w1",
+          depot_path: "//depot/Turn3.cpp", rel_path: "Turn3.cpp", local_path: "/work/ws-1/Turn3.cpp",
+          action: "edit", cl: "100", file_type: "text", is_opened: true, is_binary: false,
+          added: 2, deleted: 0, modified_at_ms: 1700000030000, baseline_source: "turn_start",
+          diff: { lines: ["@@ -1,1 +1,3 @@", "+a", "+b"], truncated: false, note: null, diff_basis: "turn", basis_label: "Turn #3 (turn_start)" },
+        }],
+      };
+    },
+  });
+
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  assert.equal(panel.selKey, "rf:ws-1\0Turn3.cpp");
+  assert.equal(sharedState.get("perforce-sidecar.selection")?.byHost?.[""]?.rel, "Turn3.cpp");
+
+  // Visit historical 0-edit turn #20 (populates turnCache)
+  panel.selectTurnById(20, cx);
+  await cx.flush();
+  assert.equal(panel.selKey, null);
+  assert.equal(sharedState.get("perforce-sidecar.selection")?.byHost?.[""], null);
+
+  // Return to latest turn #30 -> auto-selects Turn3.cpp again
+  panel.jumpToLatestTurn(cx);
+  await cx.flush();
+  assert.equal(panel.selKey, "rf:ws-1\0Turn3.cpp");
+  assert.equal(sharedState.get("perforce-sidecar.selection")?.byHost?.[""]?.rel, "Turn3.cpp");
+
+  // Revisit cached 0-edit historical turn #20 (cache hit -> zero extra fetchRecent!)
+  const callsBefore = recentCalls;
+  panel.selectTurnById(20, cx);
+  await cx.flush();
+  assert.equal(recentCalls, callsBefore, "revisiting cached 0-edit materialized turn must hit turnCache");
+  assert.equal(panel.selKey, null, "cached 0-edit turn must clear selKey");
+  assert.equal(sharedState.get("perforce-sidecar.selection")?.byHost?.[""], null, "cached 0-edit turn must clear shared SELECTION");
+});
+
+test("GPUI panel.js R5: Auto-scope cross-workspace agent switch clears incompatible numbered recentClFilter", async () => {
+  const sharedState = new Map();
+  const storage = new Map([["px-sidecar-recent-mode:local", "last-turn"]]);
+  const env = loadPanelModule({
+    sharedState,
+    storage,
+    spaces: [{ id: "sp-1", active: true, machine: null, folder: "/work/ws-1", tabs: [{ id: "t1", active: true }] }],
+    panes: [
+      { pane: "p1", tab: "t1", cwd: "/work/ws-1", terminal: "term1" },
+      { pane: "p2", tab: "t1", cwd: "/work/ws-2", terminal: "term2" },
+    ],
+    focused: { space: "sp-1", pane: "p1", cwd: "/work/ws-1", terminal: "term1" },
+    terminals: [
+      { id: "term1", agent: "claude", cwd: "/work/ws-1", status: "done", turn: 1, reported: true },
+      { id: "term2", agent: "codex", cwd: "/work/ws-2", status: "done", turn: 1, reported: true },
+    ],
+    fetchTree: async () => ({
+      cached: true,
+      workspaces: [
+        {
+          workspace_id: "ws-1", name: "worker-1", p4client: "dev_w1", root_path: "/work/ws-1",
+          role: "worker", opened_total: 1,
+          changelists: [{ change: "100", description: "WS1 CL 100", files: [] }],
+        },
+        {
+          workspace_id: "ws-2", name: "worker-2", p4client: "dev_w2", root_path: "/work/ws-2",
+          role: "worker", opened_total: 1,
+          changelists: [{ change: "200", description: "WS2 CL 200", files: [] }],
+        },
+      ],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async (_target, opts = {}) => ({
+      window: "last-turn",
+      effective_window: "last-turn",
+      workspace_id: opts.workspace || "ws-1",
+      workspace_name: opts.workspace === "ws-2" ? "worker-2" : "worker-1",
+      cl_filter: opts.cl ?? null,
+      turn: { id: 10, logical_turn: 1, status: "done", is_live: false, file_count: 0 },
+      available_turns: [{ id: 10, logical_turn: 1, status: "done", is_live: false, file_count: 0 }],
+      available_cls: [
+        { cl: "100", workspace_id: "ws-1", workspace_name: "worker-1", description: "WS1 CL 100", kind: "work", turn_count: 1, file_count: 1, is_unopened: false },
+      ],
+      files: [],
+    }),
+  });
+
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  // In Auto scope (recentWsScope === null), filter to WS1's CL #100
+  assert.equal(panel.recentWsScope, null);
+  panel.setRecentClFilter("100", cx);
+  await cx.flush();
+  assert.equal(panel.recentClFilter, "100");
+
+  // Focus switches to term2 in ws-2 -> syncSpaceContext clears incompatible CL #100
+  env.setFocused({ space: "sp-1", pane: "p2", cwd: "/work/ws-2", terminal: "term2" });
+  panel.tick(cx, false);
+  await cx.flush();
+  assert.equal(panel.activeAgent?.workspaceId, "ws-2");
+  assert.equal(panel.recentClFilter, null, "switching focused agent to ws-2 in Auto scope must clear ws-1 CL #100 filter");
+
+  // Non-numbered filter ("unopened") stays preserved across cross-workspace Auto focus switch
+  panel.setRecentClFilter("unopened", cx);
+  await cx.flush();
+  env.setFocused({ space: "sp-1", pane: "p1", cwd: "/work/ws-1", terminal: "term1" });
+  panel.tick(cx, false);
+  await cx.flush();
+  assert.equal(panel.recentClFilter, "unopened", "cross-workspace Auto switch must keep non-numbered 'unopened' filter");
+
+  // Pinning an agent in another workspace via selectAgentByAddr clears incompatible numbered CL
+  panel.setRecentClFilter("100", cx);
+  await cx.flush();
+  assert.equal(panel.recentClFilter, "100");
+  panel.selectAgentByAddr("term2", cx);
+  await cx.flush();
+  assert.equal(panel.activeAgent?.workspaceId, "ws-2");
+  assert.equal(panel.recentClFilter, null, "selectAgentByAddr to ws-2 in Auto scope must clear ws-1 CL #100");
+
+  // Unpinning back to focused term1 in ws-1 clears ws-2's numbered CL #200
+  panel.setRecentClFilter("200", cx);
+  await cx.flush();
+  assert.equal(panel.recentClFilter, "200");
+  panel.unpinAgent(cx);
+  await cx.flush();
+  assert.equal(panel.activeAgent?.workspaceId, "ws-1");
+  assert.equal(panel.recentClFilter, null, "unpinAgent back to ws-1 in Auto scope must clear ws-2 CL #200");
 });

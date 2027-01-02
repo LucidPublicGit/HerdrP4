@@ -19,25 +19,6 @@ const HUNK_ROW_H = 24;
 const CODE_ROW_H = 21;
 const { MOD, SELECTION } = PX;
 
-function makeDiffCacheKey(host, workspaceId, depot, rel, shelvedCl, basisArg) {
-  const b = basisArg
-    ? (basisArg.sinceTurn != null
-      ? `turn:${basisArg.sinceTurn}`
-      : basisArg.sinceMs != null
-        ? `ms:${basisArg.sinceMs}`
-        : `rel:${basisArg.relPath ?? ""}`)
-    : "p4_have";
-  return `${host ?? ""}|${workspaceId ?? ""}|${depot ?? ""}|${rel ?? ""}|${shelvedCl ?? ""}|${b}`;
-}
-
-function linesEqual(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
 const EMPTY_DATA = Object.freeze({
   rows: [],
   sizes: [],
@@ -420,7 +401,7 @@ export class DiffPane {
       !this.error &&
       this.filePath === nextPath &&
       this.note === (res?.note ?? null) &&
-      linesEqual(this.rawLines, rawLines);
+      PX.linesEqual(this.rawLines, rawLines);
 
     this.meta = res;
     this.rawLines = rawLines;
@@ -445,7 +426,7 @@ export class DiffPane {
     const entries = cache && typeof cache === "object" ? cache.entries : null;
     if (!entries || typeof entries !== "object") return null;
     const hk = PX.hostKey(sel.on ?? null);
-    const cacheKey = makeDiffCacheKey(
+    const cacheKey = PX.makeDiffCacheKey(
       hk,
       sel.workspaceId,
       sel.depot ?? null,
@@ -771,6 +752,15 @@ export class DiffPane {
     });
     const turnStatus = String(effectiveSelBasis?.turnStatus || "").toLowerCase();
     const turnPosition = effectiveSelBasis?.turnPosition || null;
+    const rawScopeLabel = String(sel?.basisMeta?.scopeLabel ?? "").trim();
+    const rawClFilter = String(sel?.basisMeta?.clFilter ?? "").trim();
+    const scopeBadgeText = rawScopeLabel || (rawClFilter
+      ? (rawClFilter.toLowerCase() === "unopened"
+        ? "Unopened"
+        : rawClFilter.toLowerCase() === "default"
+          ? "default CL"
+          : `CL #${rawClFilter}`)
+      : "");
     const showHistorical = Boolean(recentBasisActive && prov.isHistorical);
     const showLiveWorking = Boolean(recentBasisActive && !prov.isHistorical && turnStatus === "working");
     const showLiveBlocked = Boolean(recentBasisActive && !prov.isHistorical && turnStatus === "blocked");
@@ -785,6 +775,13 @@ export class DiffPane {
         .tooltip(prov.detail)
         .on_click(() => this.handle.focus())
         .child(prov.comparisonText))
+      .when(Boolean(scopeBadgeText), (e) => e.child(
+        h_flex().id("pxd-scope-badge").flex_none().h(18).px(6).gap(4).max_w(220).items_center().rounded(4)
+          .bg(t.ansi4 + "1c").border_1().border_color(t.ansi4 + "44")
+          .text_size(10).font_semibold().text_color(t.ansi4)
+          .tooltip(`Active scope: ${scopeBadgeText}`)
+          .child(div().min_w(0).truncate().child(scopeBadgeText))
+      ))
       .when(showHistorical, (e) => e.child(
         h_flex().id("pxd-historical-badge").flex_none().h(18).px(6).gap(4).items_center().rounded(4)
           .bg(t.ansi5 + "22").text_size(10).font_semibold().text_color(t.ansi5)
@@ -981,7 +978,11 @@ export class DiffPane {
 
     const hasRows = active.rows.length > 0 && !isBinary;
     const showCard = Boolean(sel) && !this.loading && !hasRows;
-    const showProvenanceBar = Boolean(sel) && (this.hasRecentBasis(sel) || Boolean(this.meta?.basis_label));
+    const showProvenanceBar = Boolean(sel) && (
+      this.hasRecentBasis(sel) ||
+      Boolean(this.meta?.basis_label) ||
+      Boolean(sel?.basisMeta?.scopeLabel || sel?.basisMeta?.clFilter)
+    );
 
     return v_flex().id("perforce-sidecar-diff").size_full().min_h(0)
       .bg(t.background).text_color(t.foreground).text_size(12.5)

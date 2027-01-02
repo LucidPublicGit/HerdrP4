@@ -21,6 +21,7 @@ const WS_ROW = 34;
 const CL_ROW = 28;
 const FILE_ROW = 26;
 const RECENT_FILE_ROW = 26;
+const RECENT_GROUP_ROW = 22;
 const PREFS = "perforce-sidecar.prefs";
 const DIFF_CACHE = PX.DIFF_CACHE ?? "perforce-sidecar.diff-cache";
 const DIFF_CACHE_MAX = 12;
@@ -34,6 +35,7 @@ const CVD_KEY = "px-sidecar-cvd";
 const FILTER_KEY_PREFIX = "px-sidecar-filters:";
 const RECENT_MODE_KEY_PREFIX = "px-sidecar-recent-mode:";
 const RECENT_SORT_KEY_PREFIX = "px-sidecar-recent-sort:";
+const RECENT_SCOPE_KEY_PREFIX = "px-sidecar-recent-scope:";
 const REVIEWED_KEY_PREFIX = "px-sidecar-reviewed:";
 const MAX_PERSISTED_REVIEWED = 200;
 const DEFAULT_ALERT_LIMIT = 3;
@@ -122,23 +124,7 @@ function isAlertFile(f) {
   );
 }
 
-export function clKind(ws, cl) {
-  const explicit = String(cl?.kind || "").trim().toLowerCase();
-  if (explicit === "review" || explicit === "work") return explicit;
-  const taskKey = String(cl?.task_key || "").trim().toLowerCase();
-  if (taskKey.startsWith("review") || taskKey.includes("review-")) return "review";
-  const desc = String(cl?.description || "").toLowerCase();
-  if (
-    desc.includes("#review") ||
-    desc.includes("[review]") ||
-    /(^|\s)review:/.test(desc) ||
-    desc.includes("review handoff") ||
-    desc.includes("unshelved from")
-  ) {
-    return "review";
-  }
-  return String(ws?.role || "").toLowerCase() === "reviewer" ? "review" : "work";
-}
+export function clKind(ws, cl) { return Recent.clKind(ws, cl); }
 
 function matchesKindFacet(ws, cl, kind) {
   if (kind === "work") return clKind(ws, cl) === "work";
@@ -213,32 +199,54 @@ function emptyDiff(loading = false) {
   };
 }
 
-function makeDiffCacheKey(host, workspaceId, depot, rel, shelvedCl, basisArg) {
-  const b = basisArg
-    ? (basisArg.sinceTurn != null
-      ? `turn:${basisArg.sinceTurn}`
-      : basisArg.sinceMs != null
-        ? `ms:${basisArg.sinceMs}`
-        : `rel:${basisArg.relPath ?? ""}`)
-    : "p4_have";
-  return `${host ?? ""}|${workspaceId ?? ""}|${depot ?? ""}|${rel ?? ""}|${shelvedCl ?? ""}|${b}`;
-}
-
-function publishDiffCache(key, res, limit) {
-  if (!key || !res) return;
+function publishDiffCacheBatch(items) {
+  if (!Array.isArray(items) || items.length === 0) return;
   const prev = shared(DIFF_CACHE);
   const entries = prev && typeof prev === "object" && prev.entries && typeof prev.entries === "object"
     ? { ...prev.entries }
     : {};
-  entries[key] = { res, limit: Number(limit) || 1500, at: Date.now() };
-  const keys = Object.keys(entries);
-  if (keys.length > DIFF_CACHE_MAX) {
-    keys.sort((a, b) => (entries[a]?.at ?? 0) - (entries[b]?.at ?? 0));
-    for (const oldKey of keys.slice(0, keys.length - DIFF_CACHE_MAX)) {
+  const now = Date.now();
+  const batchKeys = new Set();
+  const batchCountByHost = new Map();
+  for (const item of items) {
+    if (!item || !item.key || !item.res) continue;
+    const { key, res, limit } = item;
+    if (batchKeys.has(key)) continue;
+    const hostPrefix = String(key).split("|")[0];
+    const hostBatchCount = batchCountByHost.get(hostPrefix) ?? 0;
+    if (hostBatchCount >= DIFF_CACHE_MAX) continue;
+    batchKeys.add(key);
+    batchCountByHost.set(hostPrefix, hostBatchCount + 1);
+    entries[key] = { res, limit: Number(limit) || 1500, at: now };
+  }
+  if (batchKeys.size === 0) return;
+
+  const keysByHost = new Map();
+  for (const k of Object.keys(entries)) {
+    const hostPrefix = String(k).split("|")[0];
+    let list = keysByHost.get(hostPrefix);
+    if (!list) {
+      list = [];
+      keysByHost.set(hostPrefix, list);
+    }
+    list.push(k);
+  }
+  for (const hostKeys of keysByHost.values()) {
+    if (hostKeys.length <= DIFF_CACHE_MAX) continue;
+    const overflow = hostKeys.length - DIFF_CACHE_MAX;
+    const evictable = hostKeys
+      .filter((k) => !batchKeys.has(k))
+      .sort((a, b) => (entries[a]?.at ?? 0) - (entries[b]?.at ?? 0));
+    for (const oldKey of evictable.slice(0, overflow)) {
       delete entries[oldKey];
     }
   }
   setShared(DIFF_CACHE, { entries });
+}
+
+function publishDiffCache(key, res, limit) {
+  if (!key || !res) return;
+  publishDiffCacheBatch([{ key, res, limit }]);
 }
 
 function inlineDiffToFileDiffResult(entry, inlineDiff) {
@@ -267,14 +275,6 @@ function inlineDiffToFileDiffResult(entry, inlineDiff) {
     diff_basis: inlineDiff.diff_basis ?? null,
     basis_label: inlineDiff.basis_label ?? null,
   };
-}
-
-function linesEqual(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
 }
 
 function selectionPayload(entry, target, diffBasis = null, basisMeta = null) {
@@ -334,6 +334,11 @@ const PANEL_DISPATCH_ACTIONS = new Set([
   "toggle-reviewed",
   "select-file",
   "dismiss-checkpoint-error",
+  "inspect-cl-turns",
+  "inspect-ws-turns",
+  "set-recent-cl",
+  "set-recent-ws",
+  "reset-recent-scope",
 ]);
 
 function activateMenuItem(item, overlay, cx) {
@@ -427,7 +432,7 @@ export function copyMenu() {
   );
   const capH = typeof maxHeight === "number" && maxHeight > 0
     ? maxHeight
-    : (isShortcutsMenu ? 560 : 380);
+    : (isShortcutsMenu ? 640 : 380);
 
   if (totalH > capH) {
     const sizes = list.map(menuRowHeight);
@@ -567,10 +572,15 @@ export class Panel {
     this.lastRecentPoll = 0;
     this.recentRows = [];
     this.recentSizes = [];
+    this.recentDisplayRows = [];
+    this.recentDisplaySizes = [];
     this.recentFileBy = new Map();
     this.recentFileKeySet = new Set();
     this.recentHasMultiWs = false;
+    this.recentIsGrouped = false;
     this.recentSort = "recent";
+    this.recentWsScope = null;
+    this.recentClFilter = null;
     this.reviewedKeys = new Set();
     this.userClosedDiffInRecent = false;
     this.autoSelected = false;
@@ -615,6 +625,66 @@ export class Panel {
     const key = this.recentSortStorageKey();
     if (!key) return;
     storageSet(key, this.recentSort);
+  }
+
+  recentScopeStorageKey() {
+    if (this.host === null || this.host === undefined) return null;
+    return `${RECENT_SCOPE_KEY_PREFIX}${this.host || "local"}`;
+  }
+
+  loadRecentScope() {
+    const key = this.recentScopeStorageKey();
+    if (!key) return;
+    const saved = loadJsonStorage(key, null);
+    if (!saved || typeof saved !== "object") return;
+    this.recentWsScope = typeof saved.ws === "string" && saved.ws.trim() ? saved.ws.trim() : null;
+    this.recentClFilter = typeof saved.cl === "string" && saved.cl.trim() ? saved.cl.trim() : null;
+  }
+
+  saveRecentScope() {
+    const key = this.recentScopeStorageKey();
+    if (!key) return;
+    storageSet(key, JSON.stringify({
+      ws: this.recentWsScope ?? null,
+      cl: this.recentClFilter ?? null,
+    }));
+  }
+
+  hasExplicitRecentScope() {
+    return Boolean(this.recentWsScope || this.recentClFilter);
+  }
+
+  resolveRecentWorkspaceScope() {
+    if (this.recentWsScope === "__all__") {
+      return {
+        workspace: null,
+        terminal: this.pinnedAgentAddr ? (this.activeAgent?.localId ?? null) : null,
+      };
+    }
+    if (this.recentWsScope) {
+      const sameWsAgent = this.activeAgent && this.activeAgent.workspaceId === this.recentWsScope;
+      return {
+        workspace: this.recentWsScope,
+        terminal: sameWsAgent ? (this.activeAgent.localId ?? null) : null,
+      };
+    }
+    return {
+      workspace: this.activeAgent?.workspaceId || this.activeWsId || null,
+      terminal: this.activeAgent?.localId ?? null,
+    };
+  }
+
+  recentScopeSig(scopeOverride = null) {
+    const scope = scopeOverride ?? this.resolveRecentWorkspaceScope();
+    const wsPart = this.recentWsScope ?? scope.workspace ?? "";
+    const clPart = this.recentClFilter ?? "";
+    const termPart = scope.terminal ?? "";
+    return `${wsPart}|${clPart}|${termPart}`;
+  }
+
+  turnCacheKey(turnId, scopeOverride = null) {
+    if (turnId == null) return null;
+    return `${this.recentScopeSig(scopeOverride)}|${turnId}`;
   }
 
   reviewedStorageKey() {
@@ -913,6 +983,21 @@ export class Panel {
     }
   }
 
+  reconcileAutoClForWorkspace(effectiveWs) {
+    if (this.recentWsScope !== null || !this.recentClFilter) return false;
+    if (Recent.shouldClearClForWorkspace(
+      this.recentClFilter,
+      effectiveWs,
+      this.recentData?.available_cls,
+      this.wsBy,
+    )) {
+      this.recentClFilter = null;
+      this.saveRecentScope();
+      return true;
+    }
+    return false;
+  }
+
   syncSpaceContext(space, target) {
     const nextSpaceId = space?.id ?? null;
     const spaceChanged = nextSpaceId !== this.space;
@@ -931,6 +1016,9 @@ export class Panel {
     this.activeAgent = nextAgent;
     if (agentSwitched) {
       this.recentTurnId = null;
+      this.agentChangedNeedsRecent = true;
+    }
+    if ((agentSwitched || wsChanged) && this.reconcileAutoClForWorkspace(nextAgent?.workspaceId ?? nextActiveWs ?? null)) {
       this.agentChangedNeedsRecent = true;
     }
 
@@ -1026,6 +1114,7 @@ export class Panel {
       this.loadFilters();
       this.loadRecentMode();
       this.loadRecentSort();
+      this.loadRecentScope();
       this.loadReviewedKeys();
       this.again = false;
       if (switchingHost) cx.notify();
@@ -1041,6 +1130,7 @@ export class Panel {
 
     const runId = ++this.runId;
     const live = () => this.runId === runId && this.host === host;
+    const useCachedTree = !force && this.recentMode !== "all" && (!this.loaded || this.isViewingHistoricalTurn());
     this.busy = true;
     this.busySince = now;
     this.lastPoll = now;
@@ -1048,7 +1138,7 @@ export class Panel {
     cx.spawn(async (cx) => {
       let changed = hostChanged;
       try {
-        const tree = await PX.fetchTree(target, false);
+        const tree = await PX.fetchTree(target, useCachedTree);
         if (!live()) return;
         const sig = JSON.stringify([tree.workspaces, tree.active_overlaps, tree.pending_approvals]);
         const curSpace = spaces().find((s) => s.active) ?? space;
@@ -1075,6 +1165,9 @@ export class Panel {
             }
           }
         } else {
+          if (this.tree?.cached && !tree.cached) {
+            this.tree = tree;
+          }
           const nextActiveWs = this.resolveActiveWsId(curSpace);
           const nextAgent = this.resolveAgent(curSpace);
           if (nextActiveWs !== this.activeWsId || agentSignature(nextAgent) !== agentSignature(this.activeAgent)) {
@@ -1086,12 +1179,17 @@ export class Panel {
             this.loadDiff(cx);
           }
         }
+        const scopeDiverged = Boolean(
+          this.recentMode !== "all" &&
+          this.recentData?._scopeSig != null &&
+          this.recentData._scopeSig !== this.recentScopeSig()
+        );
         if (
           typeof PX.fetchRecent === "function" &&
           (this.recentMode !== "all" || Boolean(this.activeAgent || this.activeWsId)) &&
-          ((hostChanged && !this.recentBusy && !this.recentData) || (!hostChanged && !this.recentData && !this.recentBusy))
+          (scopeDiverged || (hostChanged && !this.recentBusy && !this.recentData) || (!hostChanged && !this.recentData && !this.recentBusy))
         ) {
-          this.refreshRecent(cx, hostChanged);
+          this.refreshRecent(cx, hostChanged || scopeDiverged);
         }
       } catch (e) {
         const msg = PX.explain(e?.message ?? e);
@@ -1122,9 +1220,11 @@ export class Panel {
       return;
     }
 
-    const terminal = this.activeAgent?.localId ?? null;
-    const workspace = this.activeAgent?.workspaceId || this.activeWsId || null;
-    if (this.recentMode === "all" && !terminal && !workspace) return;
+    const scope = this.resolveRecentWorkspaceScope();
+    const { terminal, workspace } = scope;
+    const clFilter = this.recentClFilter ?? null;
+    if (this.recentMode === "all" && !terminal && !workspace && !clFilter && this.recentWsScope !== "__all__") return;
+    const scopeSig = this.recentScopeSig(scope);
 
     const host = this.host;
     const modeAtCall = this.recentMode;
@@ -1145,13 +1245,14 @@ export class Panel {
           workspace,
           window: windowArg,
           turnId: turnIdArg,
+          ...(clFilter ? { cl: clFilter } : {}),
           ...(modeAtCall !== "all" ? { includeDiffs: true } : {}),
         };
         const data = await PX.fetchRecent(target, recentOpts);
         if (!live()) return;
         const prevTurnId = this.recentData?.turn?.id ?? null;
-        this.recentData = data && typeof data === "object" ? data : null;
-        // Cache immutable historical turns for instant preview when stepping back/forth
+        this.recentData = data && typeof data === "object" ? { ...data, _scopeSig: scopeSig } : null;
+        // Cache immutable historical turns keyed by scope+turnId for instant preview when stepping back/forth
         if (
           this.recentData?.turn?.id != null &&
           !this.recentData.turn.is_live &&
@@ -1159,10 +1260,13 @@ export class Panel {
           this.recentData.available_turns.length > 0 &&
           this.recentData.available_turns[0]?.id !== this.recentData.turn.id
         ) {
-          this.turnCache.set(this.recentData.turn.id, this.recentData);
-          if (this.turnCache.size > 16) {
-            const oldestKey = this.turnCache.keys().next().value;
-            this.turnCache.delete(oldestKey);
+          const cacheKey = this.turnCacheKey(this.recentData.turn.id, scope);
+          if (cacheKey) {
+            this.turnCache.set(cacheKey, this.recentData);
+            if (this.turnCache.size > 16) {
+              const oldestKey = this.turnCache.keys().next().value;
+              this.turnCache.delete(oldestKey);
+            }
           }
         }
         if (this.recentError) {
@@ -1196,6 +1300,8 @@ export class Panel {
             !this.userClosedDiffInRecent
           ) {
             this.autoSelectEntry(this.recentRows[0], cx);
+          } else if (this.selKey && !this.recentFileBy.has(this.selKey)) {
+            this.select(null);
           } else {
             this.syncNavState();
           }
@@ -1266,12 +1372,37 @@ export class Panel {
     }
 
     const sortedRows = Recent.sortRecentFiles(rows, this.recentSort);
+    const clDescriptions = new Map();
+    for (const [ck, hit] of this.clBy.entries()) {
+      const desc = String(hit?.cl?.description || "").trim();
+      if (desc) clDescriptions.set(ck, desc);
+    }
+    for (const facet of Array.isArray(data?.available_cls) ? data.available_cls : []) {
+      const desc = String(facet?.description || "").trim();
+      if (!desc) continue;
+      if (facet.workspace_id && facet.cl) {
+        const ck = `${facet.workspace_id}\0${facet.cl}`;
+        if (!clDescriptions.has(ck)) clDescriptions.set(ck, desc);
+      }
+      if (facet.cl && !clDescriptions.has(facet.cl)) {
+        clDescriptions.set(facet.cl, desc);
+      }
+    }
+
+    const grouped = Recent.buildGroupedRecentRows(sortedRows, {
+      groupRowHeight: RECENT_GROUP_ROW,
+      fileRowHeight: RECENT_FILE_ROW,
+      clDescriptions,
+    });
 
     this.recentHasMultiWs = wsIds.size > 1;
+    this.recentIsGrouped = grouped.rows.some((r) => r.kind === "recent-group");
     this.recentFileKeySet = keySet;
     this.recentFileBy = byKey;
-    this.recentRows = sortedRows;
-    this.recentSizes = sortedRows.map(() => RECENT_FILE_ROW);
+    this.recentRows = grouped.fileEntries;
+    this.recentSizes = grouped.fileEntries.map(() => RECENT_FILE_ROW);
+    this.recentDisplayRows = grouped.rows;
+    this.recentDisplaySizes = grouped.sizes;
     this.syncNavState();
   }
 
@@ -1360,11 +1491,27 @@ export class Panel {
       ? this.recentFileBy.get(`rf:${entry.ws.workspace_id}\0${entry.f.rel_path}`)?.rf
       : null);
     const baselineSource = rfHit?.baseline_source ?? entry?.f?.baseline_source ?? null;
+    const isAllWs = this.recentWsScope === "__all__";
+    const explicitWsId = this.recentWsScope && !isAllWs ? this.recentWsScope : null;
+    const explicitWsName = explicitWsId
+      ? (this.wsBy.get(explicitWsId)?.name || this.recentData?.workspace_name || explicitWsId)
+      : null;
+    const scopeLabel = this.hasExplicitRecentScope()
+      ? Recent.formatScopeBreadcrumb({
+          workspaceName: explicitWsName,
+          allWorkspaces: isAllWs,
+          clFilter: this.recentClFilter,
+          turn: avail.turnId != null ? turn : null,
+          turnPosition: avail.turnId != null && availTurns.length > 1 ? turnPosition : null,
+        })
+      : "";
     return {
       isHistorical,
       turnStatus,
       turnPosition,
       baselineSource,
+      ...(scopeLabel ? { scopeLabel } : {}),
+      ...(this.recentClFilter ? { clFilter: this.recentClFilter } : {}),
     };
   }
 
@@ -1428,11 +1575,10 @@ export class Panel {
           this.select(null);
         }
       }
-      if (wasHistorical || prevMode !== "last-turn" || !hadTurn) {
-        this.refreshRecent(cx, true);
-      }
+      this.finishExitRecentToAllCls(prevMode, wasHistorical, hadTurn, cx);
     } else {
       const isRollingWindow = mode !== "last-turn";
+      const wasRollingWindow = prevMode !== "all" && prevMode !== "last-turn";
       if (
         isRollingWindow &&
         (!this.recentData || Boolean(this.recentData.turn) || this.recentData.effective_window !== mode)
@@ -1440,10 +1586,20 @@ export class Panel {
         this.recentData = null;
         this.recentRows = [];
         this.recentSizes = [];
+        this.recentDisplayRows = [];
+        this.recentDisplaySizes = [];
         this.recentFileBy = new Map();
         this.recentFileKeySet = new Set();
         this.recentHasMultiWs = false;
+        this.recentIsGrouped = false;
         this.select(null);
+      } else if (
+        mode === "last-turn" &&
+        wasRollingWindow &&
+        this.recentData &&
+        !this.recentData.turn
+      ) {
+        this.clearStaleRecentRowsForScopeSwitch(false);
       } else if (curEntry && curEntry.kind !== "recent") {
         const rfHit = this.recentFileBy.get(`rf:${curEntry.ws.workspace_id}\0${curEntry.f.rel_path}`);
         if (rfHit) {
@@ -1464,6 +1620,193 @@ export class Panel {
     cx.notify();
   }
 
+  clearStaleRecentRowsForScopeSwitch(clearCls = false) {
+    this.recentRows = [];
+    this.recentSizes = [];
+    this.recentDisplayRows = [];
+    this.recentDisplaySizes = [];
+    this.recentFileBy = new Map();
+    this.recentFileKeySet = new Set();
+    this.recentHasMultiWs = false;
+    this.recentIsGrouped = false;
+    this.recentData = this.recentData
+      ? {
+          ...this.recentData,
+          _switchingScope: true,
+          files: [],
+          turn: null,
+          ...(clearCls ? { available_cls: [], available_turns: [] } : { available_turns: [] }),
+        }
+      : null;
+    if (this.recentMode !== "all" || (this.selKey && this.selKey.startsWith("rf:"))) {
+      this.select(null);
+    }
+  }
+
+  setRecentWsScope(wsScope, cx) {
+    const next = wsScope === null || wsScope === undefined || String(wsScope).trim() === ""
+      ? null
+      : String(wsScope).trim();
+    if (this.recentWsScope === next) return;
+    this.recentWsScope = next;
+    const effectiveWs = next === "__all__"
+      ? null
+      : (next ?? this.activeAgent?.workspaceId ?? this.activeWsId ?? null);
+    if (Recent.shouldClearClForWorkspace(this.recentClFilter, effectiveWs, this.recentData?.available_cls, this.wsBy)) {
+      this.recentClFilter = null;
+    }
+    this.recentTurnId = null;
+    this.userClosedDiffInRecent = false;
+    this.clearStaleRecentRowsForScopeSwitch(true);
+    this.saveRecentScope();
+    this.refreshRecent(cx, true);
+    this.syncNavState();
+    cx.notify();
+  }
+
+  setRecentClFilter(cl, cx) {
+    const next = cl === null || cl === undefined || String(cl).trim() === ""
+      ? null
+      : String(cl).trim();
+    if (this.recentClFilter === next) return;
+    this.recentClFilter = next;
+    this.recentTurnId = null;
+    this.userClosedDiffInRecent = false;
+    this.clearStaleRecentRowsForScopeSwitch(false);
+    this.saveRecentScope();
+    this.refreshRecent(cx, true);
+    this.syncNavState();
+    cx.notify();
+  }
+
+  toggleRecentClFilter(cl, cx) {
+    const norm = cl === null || cl === undefined || String(cl).trim() === ""
+      ? null
+      : String(cl).trim();
+    this.setRecentClFilter(this.recentClFilter === norm ? null : norm, cx);
+  }
+
+  resetRecentScope(cx, opts = {}) {
+    if (!this.recentWsScope && !this.recentClFilter) return;
+    const wsChanged = Boolean(this.recentWsScope);
+    this.recentWsScope = null;
+    this.recentClFilter = null;
+    this.recentTurnId = null;
+    if (!opts?.preserveClosed) this.userClosedDiffInRecent = false;
+    this.clearStaleRecentRowsForScopeSwitch(wsChanged);
+    this.saveRecentScope();
+    this.refreshRecent(cx, true);
+    this.syncNavState();
+    cx.notify();
+  }
+
+  cycleRecentWsScope(cx) {
+    const activeWs = this.activeWsId || this.activeAgent?.workspaceId || this.tree?.workspaces?.[0]?.workspace_id || null;
+    if (this.recentWsScope === null) {
+      this.setRecentWsScope("__all__", cx);
+    } else if (this.recentWsScope === "__all__") {
+      this.setRecentWsScope(activeWs ?? null, cx);
+    } else {
+      this.setRecentWsScope(null, cx);
+    }
+  }
+
+  inspectTurnsForScope({ workspaceId = null, cl = null } = {}, cx) {
+    const nextWs = workspaceId && String(workspaceId).trim() ? String(workspaceId).trim() : null;
+    const nextCl = cl && String(cl).trim() ? String(cl).trim() : null;
+    const wsChanged = this.recentWsScope !== nextWs;
+    const prevMode = this.recentMode;
+    this.recentWsScope = nextWs;
+    this.recentClFilter = nextCl;
+    this.recentTurnId = null;
+    this.userClosedDiffInRecent = false;
+    this.saveRecentScope();
+    if (this.recentMode !== "last-turn") {
+      this.recentMode = "last-turn";
+      this.saveRecentMode();
+    }
+    this.clearStaleRecentRowsForScopeSwitch(wsChanged || prevMode === "all");
+    this.refreshRecent(cx, true);
+    this.syncNavState();
+    cx.notify();
+  }
+
+  buildRecentClFacets() {
+    const wsFilterId = this.recentWsScope && this.recentWsScope !== "__all__"
+      ? this.recentWsScope
+      : (this.activeWsId || this.activeAgent?.workspaceId || null);
+    return Recent.mergeRecentClFacets({
+      availableCls: this.recentData?.available_cls,
+      workspaces: this.tree?.workspaces,
+      wsFilterId,
+      activeClFilter: this.recentClFilter,
+    });
+  }
+
+  openClScopePicker() {
+    const hk = this.host ?? PX.hostKey(this.target?.on ?? null);
+    const facets = this.buildRecentClFacets();
+    const items = [
+      { header: true, label: "CL Scope" },
+      {
+        label: "All CLs",
+        sublabel: "Show turns and files across all changelists in scope",
+        badge: !this.recentClFilter ? "Active" : "",
+        icon: "perforce",
+        active: !this.recentClFilter,
+        action: "set-recent-cl",
+        host: hk,
+        payload: { cl: null },
+      },
+    ];
+    if (this.hasExplicitRecentScope()) {
+      items.push({
+        label: "Reset workspace & CL scope",
+        icon: "x",
+        action: "reset-recent-scope",
+        host: hk,
+        payload: {},
+      });
+    }
+    if (facets.length > 0) {
+      items.push({ header: true, label: `Available CLs (${facets.length})` });
+      for (const f of facets) {
+        const isCurrent = this.recentClFilter === f.cl;
+        const label = f.is_unopened || f.cl === "unopened"
+          ? "Unopened (local)"
+          : f.cl === "default"
+            ? "default CL"
+            : `CL #${f.cl}`;
+        const firstDesc = f.description ? f.description.split(/\r?\n/)[0].trim() : "";
+        const subParts = [
+          firstDesc,
+          f.kind === "review" ? "Review" : "",
+          f.workspace_names.length > 0 ? f.workspace_names.join(", ") : "",
+        ].filter(Boolean);
+        const badgeParts = [];
+        if (f.turn_count > 0) badgeParts.push(`${f.turn_count}t`);
+        if (f.file_count > 0) badgeParts.push(`${f.file_count}f`);
+        items.push({
+          label,
+          sublabel: subParts.join(" · "),
+          badge: badgeParts.join(" · ") || "0",
+          icon: f.is_unopened ? "clock" : "perforce",
+          active: isCurrent,
+          action: "set-recent-cl",
+          host: hk,
+          payload: { cl: f.cl },
+        });
+      }
+    }
+    openOverlay({
+      mod: MOD,
+      kind: "popup",
+      width: 320,
+      height: Math.min(380, menuOverlayHeight(items)),
+      props: { menu: items },
+    });
+  }
+
   selectAgentByAddr(full, cx) {
     if (!full) return;
     const space = spaces().find((s) => s.active) ?? null;
@@ -1479,6 +1822,10 @@ export class Panel {
     this.activeAgent = hit;
     this.recentTurnId = null;
     this.userClosedDiffInRecent = false;
+    this.reconcileAutoClForWorkspace(hit.workspaceId ?? this.activeWsId ?? null);
+    if (this.recentMode !== "all") {
+      this.clearStaleRecentRowsForScopeSwitch(false);
+    }
     this.refreshRecent(cx, true);
     this.syncNavState();
     cx.notify();
@@ -1490,6 +1837,10 @@ export class Panel {
     this.activeAgent = this.resolveAgent(space);
     this.recentTurnId = null;
     this.userClosedDiffInRecent = false;
+    this.reconcileAutoClForWorkspace(this.activeAgent?.workspaceId ?? this.activeWsId ?? null);
+    if (this.recentMode !== "all") {
+      this.clearStaleRecentRowsForScopeSwitch(false);
+    }
     this.refreshRecent(cx, true);
     this.syncNavState();
     cx.notify();
@@ -1614,10 +1965,48 @@ export class Panel {
   }
 
   applyCachedTurnIfAvailable(turnId, cx) {
-    if (turnId == null || !this.turnCache?.has(turnId)) return false;
-    const cached = this.turnCache.get(turnId);
+    const cacheKey = this.turnCacheKey(turnId);
+    if (!cacheKey || !this.turnCache?.has(cacheKey)) return false;
+    const cached = this.turnCache.get(cacheKey);
     if (!cached || typeof cached !== "object") return false;
-    this.recentData = cached;
+    const curSig = this.recentScopeSig();
+    const curData = this.recentData;
+    const cachedSig = cached._scopeSig ?? curSig;
+    const sameScope = Boolean(
+      curData &&
+      typeof curData === "object" &&
+      (curData._scopeSig == null || curData._scopeSig === cachedSig) &&
+      cachedSig === curSig
+    );
+    let merged = cached;
+    if (sameScope) {
+      const curTurns = Array.isArray(curData.available_turns) ? curData.available_turns : null;
+      const cachedTurns = Array.isArray(cached.available_turns) ? cached.available_turns : [];
+      const curTopId = Number(curTurns?.[0]?.id ?? -1);
+      const cachedTopId = Number(cachedTurns?.[0]?.id ?? -1);
+      const curTurnsFresher = Boolean(
+        curTurns &&
+        curTurns.length > 0 &&
+        (cachedTurns.length === 0 || curTopId >= cachedTopId || curTurns.length > cachedTurns.length)
+      );
+      const curCls = Array.isArray(curData.available_cls) ? curData.available_cls : null;
+      const cachedCls = Array.isArray(cached.available_cls) ? cached.available_cls : [];
+      const curClsFresher = Boolean(
+        curCls &&
+        curCls.length > 0 &&
+        (cachedCls.length === 0 || curTurnsFresher || curCls.length >= cachedCls.length)
+      );
+      if (curTurnsFresher || curClsFresher) {
+        merged = {
+          ...cached,
+          _scopeSig: curSig,
+          ...(curTurnsFresher ? { available_turns: curTurns } : {}),
+          ...(curClsFresher ? { available_cls: curCls } : {}),
+        };
+        this.turnCache.set(cacheKey, merged);
+      }
+    }
+    this.recentData = merged;
     this.rebuildRecent();
     this.seedInlineDiffCache();
     if (this.recentRows.length > 0 && !this.userClosedDiffInRecent) {
@@ -1626,15 +2015,33 @@ export class Panel {
       if (pick) {
         this.autoSelectEntry(pick, cx);
       }
+    } else if (this.selKey && !this.recentFileBy.has(this.selKey)) {
+      this.select(null);
     }
     // Materialized historical turns are frozen snapshots: no subprocess round-trip needed on revisit!
-    return Boolean(cached.turn && cached.turn.materialized_at_ms != null && !cached.turn.is_live);
+    return Boolean(merged.turn && merged.turn.materialized_at_ms != null && !merged.turn.is_live);
   }
 
   seedInlineDiffCache() {
     if (!this.recentRows?.length) return;
     const hk = this.host ?? PX.hostKey(this.target?.on ?? null);
+    const ordered = [];
+    const seenFk = new Set();
+    if (this.selKey) {
+      const selEntry = this.recentFileBy.get(this.selKey);
+      if (selEntry) {
+        ordered.push(selEntry);
+        seenFk.add(selEntry.fk);
+      }
+    }
     for (const entry of this.recentRows) {
+      if (!entry || seenFk.has(entry.fk)) continue;
+      ordered.push(entry);
+      seenFk.add(entry.fk);
+    }
+    const batch = [];
+    for (const entry of ordered) {
+      if (batch.length >= DIFF_CACHE_MAX) break;
       if (!entry?.rf?.diff) continue;
       const avail = this.availableRecentBasis(entry);
       if (!avail) continue;
@@ -1645,7 +2052,7 @@ export class Panel {
         sinceMs: avail.sinceMs ?? null,
         relPath: entry.f.rel_path || null,
       };
-      const cacheKey = makeDiffCacheKey(
+      const cacheKey = PX.makeDiffCacheKey(
         hk,
         entry.ws.workspace_id,
         entry.f.depot_path ?? null,
@@ -1653,7 +2060,10 @@ export class Panel {
         null,
         basisArg,
       );
-      publishDiffCache(cacheKey, res, 1500);
+      batch.push({ key: cacheKey, res, limit: 1500 });
+    }
+    if (batch.length > 0) {
+      publishDiffCacheBatch(batch);
     }
   }
 
@@ -1807,6 +2217,16 @@ export class Panel {
     }
   }
 
+  finishExitRecentToAllCls(prevMode, wasHistorical, hadTurn, cx) {
+    if (wasHistorical || prevMode !== "last-turn" || !hadTurn) {
+      this.refreshRecent(cx, true);
+    }
+    if (this.tree?.cached && !this.busy) {
+      const curSpace = spaces().find((s) => s.active) ?? null;
+      this.refresh(curSpace, cx, false);
+    }
+  }
+
   applyPanelAction(act, cx) {
     if (!act || !act.action) return;
     if (act.action === "select-turn") {
@@ -1825,9 +2245,7 @@ export class Panel {
         this.recentTurnId = null;
         this.userClosedDiffInRecent = false;
         this.saveRecentMode();
-        if (wasHistorical || prevMode !== "last-turn" || !hadTurn) {
-          this.refreshRecent(cx, true);
-        }
+        this.finishExitRecentToAllCls(prevMode, wasHistorical, hadTurn, cx);
       }
       if (treeEntry) {
         this.jumpToFile(treeEntry, cx);
@@ -1855,6 +2273,16 @@ export class Panel {
     } else if (act.action === "dismiss-checkpoint-error") {
       this.checkpointError = null;
       cx.notify();
+    } else if (act.action === "inspect-cl-turns") {
+      this.inspectTurnsForScope({ workspaceId: act.workspaceId ?? null, cl: act.cl ?? null }, cx);
+    } else if (act.action === "inspect-ws-turns") {
+      this.inspectTurnsForScope({ workspaceId: act.workspaceId ?? null, cl: null }, cx);
+    } else if (act.action === "set-recent-cl") {
+      this.setRecentClFilter(act.cl ?? null, cx);
+    } else if (act.action === "set-recent-ws") {
+      this.setRecentWsScope(act.ws ?? null, cx);
+    } else if (act.action === "reset-recent-scope") {
+      this.resetRecentScope(cx);
     }
   }
 
@@ -1865,10 +2293,12 @@ export class Panel {
       { label: "First / last file", shortcut: "Home / End" },
       { label: "Fold / unfold CL or workspace", shortcut: "← / → · h / l" },
       { label: "Open wide diff pane", shortcut: "Enter" },
-      { label: "Close diff → All CLs → Clear filters", shortcut: "Esc" },
+      { label: "Close diff → Clear scope → All CLs → Clear filters", shortcut: "Esc" },
       { header: true, label: "Recent & Turn History" },
       { label: "Toggle Last Turn / All CLs", shortcut: "t" },
       { label: "Open turn history picker", shortcut: "T" },
+      { label: "Open CL scope picker", shortcut: "L" },
+      { label: "Cycle workspace scope (Auto / All / Active)", shortcut: "W" },
       { label: "Open agent picker", shortcut: "g" },
       { label: "Older / newer agent turn", shortcut: ", / ." },
       { label: "Jump to latest turn", shortcut: "0" },
@@ -1887,7 +2317,7 @@ export class Panel {
       mod: MOD,
       kind: "popup",
       width: 340,
-      height: Math.min(560, menuOverlayHeight(items)),
+      height: Math.min(640, menuOverlayHeight(items)),
       props: { menu: items },
     });
   }
@@ -2412,7 +2842,7 @@ export class Panel {
       this.diff.meta.rel_path === res.rel_path &&
       this.diff.meta.basis_label === res.basis_label &&
       this.diff.note === (res.note ?? null) &&
-      linesEqual(this.diff.meta.lines, lines)
+      PX.linesEqual(this.diff.meta.lines, lines)
     ) {
       return {
         ...this.diff,
@@ -2458,7 +2888,7 @@ export class Panel {
     } else if (!entry.f.depot_path && entry.f.rel_path) {
       basisArg = { relPath: entry.f.rel_path };
     }
-    const cacheKey = makeDiffCacheKey(
+    const cacheKey = PX.makeDiffCacheKey(
       hk,
       entry.ws.workspace_id,
       entry.f.depot_path ?? null,
@@ -2539,6 +2969,11 @@ export class Panel {
     } else if (key.startsWith("rf:")) {
       const hit = this.recentFileBy.get(key);
       if (hit) this.pick(hit, cx);
+    } else if (key.startsWith("rg:")) {
+      const rest = key.slice(3);
+      const sep = rest.indexOf("\0");
+      const cl = sep >= 0 ? rest.slice(sep + 1) : rest;
+      if (cl) this.toggleRecentClFilter(cl, cx);
     }
   }
 
@@ -2546,9 +2981,17 @@ export class Panel {
     const show = (items) => openOverlay({
       mod: MOD, kind: "popup", width: 260, height: Math.min(380, menuOverlayHeight(items)), props: { menu: items },
     });
+    const hk = this.host ?? PX.hostKey(this.target?.on ?? null);
     if (key.startsWith("ws:")) {
       const ws = this.wsBy.get(key.slice(3));
       if (ws) show([
+        {
+          label: `Inspect turns for workspace ${ws.name}`,
+          icon: "clock",
+          action: "inspect-ws-turns",
+          host: hk,
+          payload: { workspaceId: ws.workspace_id },
+        },
         { label: `Copy client (${ws.p4client})`, text: ws.p4client },
         { label: "Copy root path", text: ws.root_path },
       ]);
@@ -2557,7 +3000,17 @@ export class Panel {
     if (key.startsWith("cl:")) {
       const hit = this.clBy.get(key.slice(3));
       if (hit) {
-        const items = [];
+        const items = [
+          {
+            label: hit.cl.change === "default"
+              ? "Inspect turns for default CL"
+              : `Inspect turns for CL #${hit.cl.change}`,
+            icon: "clock",
+            action: "inspect-cl-turns",
+            host: hk,
+            payload: { workspaceId: hit.ws.workspace_id, cl: hit.cl.change },
+          },
+        ];
         if (this.tree?.review_configured && this.target) {
           items.push({
             label: hit.cl.change === "default"
@@ -2690,6 +3143,16 @@ export class Panel {
       this.command("open_turn_picker", cx);
       return;
     }
+    if (e.key === "L" || (e.key === "l" && e.modifiers?.shift)) {
+      cx.stop_propagation();
+      this.command("open_cl_scope_picker", cx);
+      return;
+    }
+    if (e.key === "W" || (e.key === "w" && e.modifiers?.shift)) {
+      cx.stop_propagation();
+      this.command("cycle_recent_ws_scope", cx);
+      return;
+    }
     const map = {
       down: "next", j: "next",
       up: "prev", k: "prev",
@@ -2737,6 +3200,14 @@ export class Panel {
     }
     if (c === "open_turn_picker") {
       this.openTurnPicker();
+      return;
+    }
+    if (c === "open_cl_scope_picker") {
+      if (this.recentMode !== "all") this.openClScopePicker();
+      return;
+    }
+    if (c === "cycle_recent_ws_scope") {
+      if (this.recentMode !== "all") this.cycleRecentWsScope(cx);
       return;
     }
     if (c === "open_agent_picker") {
@@ -2790,6 +3261,8 @@ export class Panel {
         if (this.recentMode !== "all") this.userClosedDiffInRecent = true;
         this.select(null);
         cx.notify();
+      } else if (this.recentMode !== "all" && this.hasExplicitRecentScope()) {
+        this.resetRecentScope(cx, { preserveClosed: true });
       } else if (this.recentMode !== "all") {
         this.setRecentMode("all", cx);
       } else if (this.hasActiveFilters()) {
@@ -2841,7 +3314,8 @@ export class Panel {
         this.userClosedDiffInRecent = false;
         this.select(entry);
         this.loadDiff(cx);
-        this.recentScroll.scroll_to_item(to, "center");
+        const displayIdx = this.recentDisplayRows.findIndex((r) => r.kind === "recent" && r.fk === entry.fk);
+        this.recentScroll.scroll_to_item(displayIdx >= 0 ? displayIdx : to, "center");
         cx.notify();
         return;
       }
@@ -3078,6 +3552,45 @@ export class Panel {
         .when(hasStats, (e) => e.child(PX.diffStatBar(added, deleted, t, c))));
   }
 
+  recentGroupRow(row, t, c) {
+    const isUnopened = Boolean(row.isUnopened || row.cl === "unopened");
+    const clTitle = isUnopened
+      ? "Unopened (local)"
+      : row.cl === "default"
+        ? "default CL"
+        : `CL #${row.cl}`;
+    const descFirst = row.description ? String(row.description).split(/\r?\n/)[0].trim() : "";
+    const focusedCl = this.recentClFilter === row.cl;
+    const tip = [
+      `${clTitle}${row.workspaceName ? ` · ${row.workspaceName}` : ""}`,
+      ...(descFirst ? [descFirst] : []),
+      `${row.fileCount} file${row.fileCount === 1 ? "" : "s"}${(row.added + row.deleted) > 0 ? ` (+${row.added}/-${row.deleted})` : ""}`,
+      focusedCl ? "Click to clear CL filter" : `Click to filter turns to ${clTitle}`,
+    ].join("\n");
+
+    return h_flex().w_full().overflow_hidden().h(RECENT_GROUP_ROW).flex_none().px(8).gap(5).items_center().rounded(4).cursor_pointer()
+      .bg(focusedCl ? t.selected : t.raised)
+      .border_b(1).border_color(t.border)
+      .hover((s) => s.bg(t.hover))
+      .tooltip(tip)
+      .child(div().flex_none().text_size(10).font_semibold()
+        .text_color(isUnopened ? t.ansi3 : (focusedCl ? t.ansi4 : t.foreground))
+        .child(clTitle))
+      .when(this.recentHasMultiWs && Boolean(row.workspaceName), (e) => e.child(
+        div().flex_none().px(4).py(0.5).rounded(4).bg(t.background).border_1().border_color(t.border)
+          .text_size(9).text_color(t.muted).child(row.workspaceName)
+      ))
+      .when(Boolean(descFirst), (e) => e.child(
+        div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(descFirst)
+      ))
+      .when(!descFirst, (e) => e.child(div().flex_1().min_w(0)))
+      .when(focusedCl, (e) => e.child(
+        div().flex_none().px(4).py(0.5).rounded(4).bg(t.ansi4 + "20").text_size(9).font_semibold().text_color(t.ansi4).child("Filtered")
+      ))
+      .child(div().flex_none().text_size(9.5).text_color(t.muted).child(`${row.fileCount}f`))
+      .children(PX.statChips(row.added ?? 0, row.deleted ?? 0, t, c));
+  }
+
   recentFileRow(row, t, c) {
     const { f, rf, fk, ws, cl } = row;
     const selected = this.selKey === fk;
@@ -3144,11 +3657,13 @@ export class Panel {
           div().flex_none().px(4).py(0.5).rounded(4).bg(t.raised).border_1().border_color(t.border)
             .text_size(9.5).text_color(t.muted).child(ws.name)
         ))
-        .child(div().flex_none().px(4).py(0.5).rounded(4).text_size(9.5)
-          .when(unopened, (p) => p.bg(t.ansi3 + "22").font_semibold().text_color(t.ansi3))
-          .when(!unopened && clChange === "default", (p) => p.bg(t.raised).text_color(t.dim))
-          .when(!unopened && clChange !== "default", (p) => p.bg(t.ansi4 + "1c").text_color(t.ansi4))
-          .child(clPillLabel))
+        .when(!this.recentIsGrouped, (e) => e.child(
+          div().flex_none().px(4).py(0.5).rounded(4).text_size(9.5)
+            .when(unopened, (p) => p.bg(t.ansi3 + "22").font_semibold().text_color(t.ansi3))
+            .when(!unopened && clChange === "default", (p) => p.bg(t.raised).text_color(t.dim))
+            .when(!unopened && clChange !== "default", (p) => p.bg(t.ansi4 + "1c").text_color(t.ansi4))
+            .child(clPillLabel)
+        ))
         .when(outdated, (e) => e.child(mark("outdated", t.ansi3, `Out of date: have #${f.have_rev}, head #${f.head_rev}`)))
         .when(unresolved, (e) => e.child(mark("alert", t.ansi1, "Needs resolve")))
         .when(hasLock, (e) => e.child(mark("lock", f.other_lock ? t.ansi1 : t.ansi3, lockTip)))
@@ -3285,6 +3800,112 @@ export class Panel {
       ));
   }
 
+  renderRecentScopeStrip(t, workspaces, clFacets) {
+    const showWsPills = workspaces.length > 1 || Boolean(this.recentWsScope);
+    const showClPills = clFacets.length > 0 || Boolean(this.recentClFilter);
+    const hasExplicit = this.hasExplicitRecentScope();
+
+    const wsList = workspaces.slice();
+    if (
+      this.recentWsScope &&
+      this.recentWsScope !== "__all__" &&
+      !wsList.some((w) => w.workspace_id === this.recentWsScope)
+    ) {
+      wsList.push({
+        workspace_id: this.recentWsScope,
+        name: this.recentData?.workspace_name || this.recentWsScope,
+        p4client: "",
+      });
+    }
+
+    const wsPill = (ws) => {
+      const on = this.recentWsScope === ws.workspace_id;
+      const isCurrent = Boolean(this.activeWsId) && this.activeWsId === ws.workspace_id;
+      const tip = `Scope recent turns to ${ws.name}${ws.p4client ? ` (${ws.p4client})` : ""}${isCurrent ? " · active Herdr workspace" : ""}`;
+      return h_flex().id(`px-recent-ws-${ws.workspace_id}`).h(20).px(6).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+        .border_1().border_color(isCurrent ? t.ansi4 + "88" : (on ? t.selected : t.raised))
+        .when(on, (e) => e.bg(t.selected).font_semibold().text_color(t.foreground))
+        .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .tooltip(tip)
+        .on_click((_e, cx) => this.setRecentWsScope(on ? null : ws.workspace_id, cx))
+        .child(ws.name);
+    };
+
+    const clPill = (facet) => {
+      const on = this.recentClFilter === facet.cl;
+      const isUnopened = Boolean(facet.is_unopened || facet.cl === "unopened");
+      const isReview = facet.kind === "review";
+      const label = isUnopened ? "Unopened" : facet.cl === "default" ? "default" : `CL #${facet.cl}`;
+      const badgeParts = [];
+      if (facet.turn_count > 0) badgeParts.push(`${facet.turn_count}t`);
+      if (facet.file_count > 0) badgeParts.push(`${facet.file_count}f`);
+      const countText = badgeParts.length > 0 ? badgeParts.join("·") : "0";
+      const firstDesc = facet.description ? facet.description.split(/\r?\n/)[0].trim() : "";
+      const tip = [
+        `${label}${isReview ? " (Review)" : ""}`,
+        ...(firstDesc ? [firstDesc] : []),
+        `${facet.turn_count} turn${facet.turn_count === 1 ? "" : "s"} · ${facet.file_count} file${facet.file_count === 1 ? "" : "s"}`,
+        on ? "Click to clear CL filter" : `Click to filter turns to ${label} (L)`,
+      ].join("\n");
+
+      return h_flex().id(`px-recent-cl-${facet.cl}`).h(20).px(6).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+        .border_1().border_color(on ? (isReview ? t.ansi5 + "88" : t.ansi4 + "88") : t.raised)
+        .when(on, (e) => e.bg(t.selected).font_semibold().text_color(isReview ? t.ansi5 : (isUnopened ? t.ansi3 : t.foreground)))
+        .when(!on, (e) => e.text_color(isReview ? t.ansi5 : (isUnopened ? t.ansi3 : t.muted)).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .tooltip(tip)
+        .on_click((_e, cx) => this.toggleRecentClFilter(facet.cl, cx))
+        .child(label)
+        .when(isReview, (e) => e.child(
+          div().px(3).rounded(3).bg(t.ansi5 + "22").text_size(8.5).font_semibold().text_color(t.ansi5).child("Review")
+        ))
+        .child(div().text_size(9).text_color(on ? t.muted : t.dim).child(countText));
+    };
+
+    return h_flex().id("px-recent-scope-strip").h(28).flex_none().px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.raised)
+      .child(
+        h_flex().id("px-recent-scope-scroll").flex_1().min_w(0).h_full().gap(3).items_center().overflow_x_scrollbar()
+          .when(showWsPills, (el) => el
+            .child(
+              h_flex().id("px-recent-ws-auto").h(20).px(6).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+                .when(this.recentWsScope === null, (p) => p.bg(t.selected).font_semibold().text_color(t.foreground))
+                .when(this.recentWsScope !== null, (p) => p.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+                .tooltip("Follow active agent / Herdr workspace automatically (W)")
+                .on_click((_e, cx) => this.setRecentWsScope(null, cx))
+                .child("Auto")
+            )
+            .child(
+              h_flex().id("px-recent-ws-all").h(20).px(6).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+                .when(this.recentWsScope === "__all__", (p) => p.bg(t.selected).font_semibold().text_color(t.foreground))
+                .when(this.recentWsScope !== "__all__", (p) => p.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+                .tooltip("Show turns across all workspaces (W)")
+                .on_click((_e, cx) => this.setRecentWsScope("__all__", cx))
+                .child("All WS")
+            )
+            .children(wsList.map(wsPill))
+          )
+          .when(showWsPills && showClPills, (el) => el.child(div().w(1).h(14).mx(2).flex_none().bg(t.border)))
+          .when(showClPills, (el) => el
+            .child(
+              h_flex().id("px-recent-cl-all").h(20).px(6).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+                .when(this.recentClFilter === null, (p) => p.bg(t.selected).font_semibold().text_color(t.foreground))
+                .when(this.recentClFilter !== null, (p) => p.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+                .tooltip("Show turns for all changelists (L)")
+                .on_click((_e, cx) => this.setRecentClFilter(null, cx))
+                .child("All CLs")
+            )
+            .children(clFacets.map(clPill))
+          )
+      )
+      .when(hasExplicit, (el) => el.child(
+        h_flex().id("px-recent-scope-reset").h(20).px(6).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+          .text_color(t.ansi4).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Reset recent workspace & CL scope (Esc)")
+          .on_click((_e, cx) => this.resetRecentScope(cx))
+          .child(svg(PX.icon("x")).size(10).flex_none())
+          .child("Reset")
+      ));
+  }
+
   renderTurnBar(t, c) {
     const data = this.recentData;
     const files = Array.isArray(data?.files) ? data.files : [];
@@ -3394,12 +4015,22 @@ export class Panel {
           .tooltip(hasNewer ? "Newer turn (.)" : "At latest turn")
           .child(svg(PX.icon("chevron-right")).size(11.5))))
       .child(labelEl)
-      .when(Boolean(turn?.cl_number), (e) => e.child(
-        div().id("px-turn-cl").h(18).px(5).flex_none().flex().items_center().rounded(4)
-          .bg(t.ansi4 + "1c").text_size(9.5).font_semibold().text_color(t.ansi4)
-          .tooltip(turn.cl_number === "default" ? "Turn primary changelist: default" : `Turn primary changelist: CL #${turn.cl_number}`)
-          .child(turn.cl_number === "default" ? "default" : `CL #${turn.cl_number}`)
-      ))
+      .when(Boolean(turn?.cl_number), (e) => {
+        const clActive = this.recentClFilter === turn.cl_number;
+        const clLabel = turn.cl_number === "default" ? "default" : `CL #${turn.cl_number}`;
+        return e.child(
+          div().id("px-turn-cl").h(18).px(5).flex_none().flex().items_center().rounded(4).cursor_pointer()
+            .border_1().border_color(clActive ? t.ansi4 : t.ansi4 + "33")
+            .bg(clActive ? t.ansi4 + "2e" : t.ansi4 + "1c")
+            .hover((s) => s.bg(t.ansi4 + "2e"))
+            .text_size(9.5).font_semibold().text_color(t.ansi4)
+            .tooltip(clActive
+              ? `Filtered to ${clLabel} — click to clear CL filter`
+              : `Turn primary changelist: ${clLabel} — click to filter turns to ${clLabel}`)
+            .on_click((_e, cx) => this.toggleRecentClFilter(turn.cl_number, cx))
+            .child(clLabel)
+        );
+      })
       .when(isHistorical, (e) => e
         .child(h_flex().id("px-turn-historical").h(18).px(5).gap(3).flex_none().items_center().rounded(4)
           .bg(t.ansi5 + "22").text_size(9.5).font_semibold().text_color(t.ansi5)
@@ -3443,7 +4074,7 @@ export class Panel {
   }
 
   renderRecentEmpty(t) {
-    if (this.recentBusy && !this.recentData) {
+    if (this.recentBusy && (!this.recentData || this.recentData._switchingScope)) {
       return h_flex().p(12).gap(8).items_center().text_size(11.5).text_color(t.dim)
         .child(svg(PX.icon("spinner")).size(13).spin(900).text_color(t.ansi4))
         .child("Loading recent changes…");
@@ -3463,13 +4094,48 @@ export class Panel {
     const data = this.recentData;
     const turn = data?.turn ?? null;
     const availTurns = Array.isArray(data?.available_turns) ? data.available_turns : [];
+    const hasClFilter = Boolean(this.recentClFilter);
+    const hasWsScope = Boolean(this.recentWsScope);
+    const hasScope = hasClFilter || hasWsScope;
+    const scopeSummary = hasScope
+      ? Recent.formatScopeBreadcrumb({
+          workspaceName: this.recentWsScope && this.recentWsScope !== "__all__"
+            ? (this.wsBy.get(this.recentWsScope)?.name || this.recentWsScope)
+            : null,
+          allWorkspaces: this.recentWsScope === "__all__",
+          clFilter: this.recentClFilter,
+        })
+      : "";
+
+    const renderScopeRecovery = () =>
+      h_flex().gap(6).items_center()
+        .when(hasClFilter, (el) => el.child(
+          h_flex().id("px-recent-clear-cl").h(22).px(8).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
+            .bg(t.selected).border_1().border_color(t.border)
+            .text_size(10.5).font_semibold().text_color(t.foreground)
+            .hover((s) => s.bg(t.hover))
+            .tooltip("Clear active CL filter (Esc)")
+            .on_click((_e, cx) => this.setRecentClFilter(null, cx))
+            .child(svg(PX.icon("x")).size(10).flex_none())
+            .child("Clear CL filter")
+        ))
+        .when(hasWsScope, (el) => el.child(
+          h_flex().id("px-recent-clear-ws").h(22).px(8).flex_none().items_center().rounded(5).cursor_pointer()
+            .bg(t.raised).border_1().border_color(t.border)
+            .text_size(10.5).font_semibold().text_color(t.foreground)
+            .hover((s) => s.bg(t.hover))
+            .tooltip(this.recentWsScope === "__all__" ? "Restore auto workspace scope" : "Show turns across all workspaces")
+            .on_click((_e, cx) => this.setRecentWsScope(this.recentWsScope === "__all__" ? null : "__all__", cx))
+            .child(this.recentWsScope === "__all__" ? "Auto workspace" : "Show all workspaces")
+        ));
 
     if (this.recentMode === "last-turn") {
       if (turn) {
         const relTime = Recent.formatRelativeTime(turn.ended_at_ms ?? turn.started_at_ms);
+        const scopeSuffix = scopeSummary ? ` in ${scopeSummary}` : "";
         const headline = turn.is_live
-          ? `Turn #${turn.logical_turn} is active with no file edits yet`
-          : `Turn #${turn.logical_turn} completed${relTime ? ` ${relTime}` : ""} with no file edits`;
+          ? `Turn #${turn.logical_turn} is active with no file edits${scopeSuffix} yet`
+          : `Turn #${turn.logical_turn} completed${relTime ? ` ${relTime}` : ""} with no file edits${scopeSuffix}`;
         const earlierWithEdits = availTurns.find((x) => x.id !== turn.id && (x.file_count ?? 0) > 0) ?? null;
         const curIdx = availTurns.findIndex((x) => x.id === turn.id);
         const prevTurn = !earlierWithEdits && curIdx >= 0 && curIdx < availTurns.length - 1
@@ -3478,6 +4144,7 @@ export class Panel {
 
         return v_flex().p(12).gap(8)
           .child(div().text_size(11.5).text_color(t.muted).child(headline))
+          .when(hasScope, (e) => e.child(renderScopeRecovery()))
           .when(Boolean(earlierWithEdits), (e) => e.child(
             h_flex().id("px-recent-jump-turn").h(24).px(8).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
               .bg(t.selected).border_1().border_color(t.border).text_size(10.5).font_semibold().text_color(t.foreground)
@@ -3507,9 +4174,12 @@ export class Panel {
               .child("All CLs")));
       }
 
-      const note = data?.fallback_note || "No agent turns recorded yet. Edits will appear automatically after the next turn.";
+      const note = hasScope
+        ? `No turns matched ${scopeSummary}.`
+        : (data?.fallback_note || "No agent turns recorded yet. Edits will appear automatically after the next turn.");
       return v_flex().p(12).gap(8)
         .child(div().text_size(11.5).text_color(t.muted).child(note))
+        .when(hasScope, (e) => e.child(renderScopeRecovery()))
         .child(h_flex().gap(6).items_center()
           .child(h_flex().id("px-recent-empty-15m").h(22).px(8).items_center().rounded(5).cursor_pointer()
             .bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.foreground)
@@ -3524,7 +4194,12 @@ export class Panel {
     }
 
     return v_flex().p(12).gap(8)
-      .child(div().text_size(11.5).text_color(t.muted).child(`No files changed in the last ${this.recentMode}.`))
+      .child(div().text_size(11.5).text_color(t.muted).child(
+        hasScope
+          ? `No files changed in ${scopeSummary} over the last ${this.recentMode}.`
+          : `No files changed in the last ${this.recentMode}.`
+      ))
+      .when(hasScope, (e) => e.child(renderScopeRecovery()))
       .child(h_flex().id("px-recent-window-all").h(22).px(8).flex_none().items_center().rounded(5).cursor_pointer()
         .bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.foreground)
         .hover((s) => s.bg(t.hover))
@@ -3893,8 +4568,8 @@ export class Panel {
       ));
   }
 
-  renderDiffBasisBar(sel, selBasis, selIsOpened, altBasisLabel, showingRecentBasis, prov, t) {
-    const resolvedProv = prov ?? (selBasis
+  renderDiffBasisBar(sel, selBasis, selIsOpened, altBasisLabel, showingRecentBasis, t) {
+    const resolvedProv = selBasis
       ? Recent.formatBasisProvenance({
           meta: this.diff.meta
             ? { ...this.diff.meta, have_rev: this.diff.meta.have_rev ?? sel.f?.have_rev ?? null }
@@ -3903,7 +4578,7 @@ export class Panel {
           isOpened: selIsOpened,
           showingRecent: showingRecentBasis,
         })
-      : null);
+      : null;
 
     return h_flex().id("px-diff-basis-bar").h(24).flex_none().px(10).gap(5).items_center()
       .border_b(1).border_color(t.border).bg(t.background)
@@ -3946,7 +4621,7 @@ export class Panel {
       ));
   }
 
-  renderInlineDiff(sel, inRecentView, selBasis, selIsOpened, altBasisLabel, showingRecentBasis, prov, t, c) {
+  renderInlineDiff(sel, inRecentView, selBasis, selIsOpened, altBasisLabel, showingRecentBasis, t, c) {
     const useEntryStats = this.diff.loading || (this.diff.meta == null && !this.diff.rows.length);
     const selAdded = useEntryStats ? (sel.f?.added ?? 0) : (this.diff.added ?? 0);
     const selDeleted = useEntryStats ? (sel.f?.deleted ?? 0) : (this.diff.deleted ?? 0);
@@ -3984,7 +4659,7 @@ export class Panel {
           cx.notify();
         }, t)))
       .when(Boolean(selBasis), (el) => el.child(
-        this.renderDiffBasisBar(sel, selBasis, selIsOpened, altBasisLabel, showingRecentBasis, prov, t)
+        this.renderDiffBasisBar(sel, selBasis, selIsOpened, altBasisLabel, showingRecentBasis, t)
       ))
       .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(11)
         .when(this.diff.rows.length > 0, (d) => d
@@ -4036,6 +4711,12 @@ export class Panel {
     const inRecentView = this.recentMode !== "all";
     const activeFilters = this.hasActiveFilters();
     const showModeStrip = this.loaded || Boolean(this.recentData) || inRecentView;
+    const recentClFacets = inRecentView ? this.buildRecentClFacets() : [];
+    const showRecentScopeStrip = showModeStrip && inRecentView && (
+      workspaces.length > 1 ||
+      recentClFacets.length > 0 ||
+      this.hasExplicitRecentScope()
+    );
     const showWsStrip = this.loaded && !inRecentView && workspaces.length > 1;
     const showFacetStrip = this.loaded && !inRecentView && (totalFiles > 0 || activeFilters);
     const showTurnBar = showModeStrip && inRecentView;
@@ -4050,11 +4731,14 @@ export class Panel {
     const showingRecentBasis = Boolean(selBasis) && this.diffBasisMode !== "p4_have";
 
     const overhead = 40
-      + (showModeStrip ? 28 : 0) + (showWsStrip ? 28 : 0) + (showFacetStrip ? 28 : 0) + (showTurnBar ? 26 : 0)
+      + (showModeStrip ? 28 : 0) + (showRecentScopeStrip ? 28 : 0)
+      + (showWsStrip ? 28 : 0) + (showFacetStrip ? 28 : 0) + (showTurnBar ? 26 : 0)
       + (this.error ? 28 : 0) + (actionErrorMsg ? 28 : 0) + (alerts ? alerts.height : 0)
       + (sel ? 32 : 0) + (sel && selBasis ? 24 : 0) + (sel && this.diff.note && this.diff.rows.length > 0 ? 24 : 0);
     const avail = Math.max(200, this.size.height - overhead);
-    const listContent = (inRecentView ? this.recentSizes : this.sizes).reduce((a, b) => a + b, 0) + 8;
+    const recentListSizes = this.recentDisplaySizes?.length ? this.recentDisplaySizes : this.recentSizes;
+    const recentListRows = this.recentDisplayRows?.length ? this.recentDisplayRows : this.recentRows;
+    const listContent = (inRecentView ? recentListSizes : this.sizes).reduce((a, b) => a + b, 0) + 8;
     const minList = this.tallDiff ? 84 : 110;
     const listH = sel ? Math.max(minList, Math.min(listContent, Math.max(minList + 12, Math.round(avail * (this.tallDiff ? 0.26 : 0.45))))) : null;
     const nonWsFilterActive = this.kindFilter.size > 0 || this.statusFilter.size > 0 || this.actionFilter.size > 0;
@@ -4066,6 +4750,7 @@ export class Panel {
       .on_key_down((e, cx) => this.key(e, cx))
       .child(this.renderHeader(t, workspaces, totalFiles, inRecentView))
       .when(showModeStrip, (e) => e.child(this.renderModeStrip(t)))
+      .when(showRecentScopeStrip, (e) => e.child(this.renderRecentScopeStrip(t, workspaces, recentClFacets)))
       .when(showTurnBar, (e) => e.child(this.renderTurnBar(t, c)))
       .when(showWsStrip, (e) => e.child(this.renderWsStrip(t, workspaces, this.filterCounts, nonWsFilterActive)))
       .when(showFacetStrip, (e) => e.child(this.renderFacetStrip(t, this.filterCounts, activeFilters)))
@@ -4096,16 +4781,21 @@ export class Panel {
           ).track_scroll(this.scroll).on_item_click((key, cx) => this.itemClick(key, cx)).on_item_secondary_click((key) => this.itemMenu(key)).size_full())
           .child(Scrollbar.vertical("px-tree").absolute().inset_0()))
         .when(!inRecentView && !this.rows.length && !this.error, (e) => e.child(this.renderTreeEmpty(t)))
-        .when(inRecentView && this.recentRows.length > 0, (e) => e
+        .when(inRecentView && recentListRows.length > 0, (e) => e
           .child(v_virtual_list(
-            "px-recent-list", this.recentRows.length, this.recentSizes,
-            (i) => this.recentRows[i].fk,
-            (range) => this.recentRows.slice(range.start, range.end).map((r) => this.recentFileRow(r, t, c))
+            "px-recent-list", recentListRows.length, recentListSizes,
+            (i) => {
+              const r = recentListRows[i];
+              return r.kind === "recent-group" ? `rg:${r.workspaceId}\0${r.cl}` : r.fk;
+            },
+            (range) => recentListRows.slice(range.start, range.end).map((r) =>
+              r.kind === "recent-group" ? this.recentGroupRow(r, t, c) : this.recentFileRow(r, t, c)
+            )
           ).track_scroll(this.recentScroll).on_item_click((key, cx) => this.itemClick(key, cx)).on_item_secondary_click((key) => this.itemMenu(key)).size_full())
           .child(Scrollbar.vertical("px-recent-list").absolute().inset_0()))
-        .when(inRecentView && !this.recentRows.length && !this.error, (e) => e.child(this.renderRecentEmpty(t))))
+        .when(inRecentView && !recentListRows.length && !this.error, (e) => e.child(this.renderRecentEmpty(t))))
       .when(Boolean(sel), (e) => e.child(
-        this.renderInlineDiff(sel, inRecentView, selBasis, selIsOpened, altBasisLabel, showingRecentBasis, null, t, c)
+        this.renderInlineDiff(sel, inRecentView, selBasis, selIsOpened, altBasisLabel, showingRecentBasis, t, c)
       ));
   }
 }
