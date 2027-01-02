@@ -29,13 +29,15 @@ export const icon = (name) => `mods/${MOD}/${name}.svg`;
 
 export function makeDiffCacheKey(host, workspaceId, depot, rel, shelvedCl, basisArg) {
   const b = basisArg
-    ? (basisArg.fromTurn != null
-      ? `range:${basisArg.fromTurn}:${basisArg.toTurn ?? "latest"}`
-      : basisArg.sinceTurn != null
-        ? `turn:${basisArg.sinceTurn}`
-        : basisArg.sinceMs != null
-          ? `ms:${basisArg.sinceMs}`
-          : `rel:${basisArg.relPath ?? ""}`)
+    ? (basisArg.sinceMarker
+      ? `marker:${basisArg.markerStartedAtMs ?? "active"}`
+      : basisArg.fromTurn != null
+        ? `range:${basisArg.fromTurn}:${basisArg.toTurn ?? "latest"}`
+        : basisArg.sinceTurn != null
+          ? `turn:${basisArg.sinceTurn}`
+          : basisArg.sinceMs != null
+            ? `ms:${basisArg.sinceMs}`
+            : `rel:${basisArg.relPath ?? ""}`)
     : "p4_have";
   return `${host ?? ""}|${workspaceId ?? ""}|${depot ?? ""}|${rel ?? ""}|${shelvedCl ?? ""}|${b}`;
 }
@@ -159,16 +161,18 @@ export async function fetchFileDiff(target, workspaceId, depot, limit = 1500, sh
     ...(basis?.relPath ? ["--rel-path", String(basis.relPath)] : []),
     "--limit", String(limit),
     ...(shelved ? ["--shelved", String(shelved)] : []),
-    ...(basis?.fromTurn != null
-      ? [
-          "--from-turn", String(basis.fromTurn),
-          ...(basis.toTurn != null ? ["--to-turn", String(basis.toTurn)] : []),
-        ]
-      : basis?.sinceTurn != null
-        ? ["--since-turn", String(basis.sinceTurn)]
-        : basis?.sinceMs != null
-          ? ["--since-ms", String(basis.sinceMs)]
-          : []),
+    ...(basis?.sinceMarker
+      ? ["--since-marker"]
+      : basis?.fromTurn != null
+        ? [
+            "--from-turn", String(basis.fromTurn),
+            ...(basis.toTurn != null ? ["--to-turn", String(basis.toTurn)] : []),
+          ]
+        : basis?.sinceTurn != null
+          ? ["--since-turn", String(basis.sinceTurn)]
+          : basis?.sinceMs != null
+            ? ["--since-ms", String(basis.sinceMs)]
+            : []),
     "--json",
   ];
   const r = await exec("px", args, execOpts(target));
@@ -205,16 +209,19 @@ export async function fetchRecent(target, opts = {}) {
   return JSON.parse(r.stdout);
 }
 
-// Local SQLite turn-boundary checkpoint (read-only toward Perforce).
+// Local SQLite turn-boundary checkpoint or tracking marker (read-only toward Perforce).
 export async function sendCheckpoint(target, opts = {}) {
   const args = [
     "checkpoint",
+    ...(opts.workspace ? ["--workspace", String(opts.workspace)] : []),
     ...(opts.terminal ? ["--terminal", String(opts.terminal)] : []),
     "--event", String(opts.event || "tick"),
     "--turn", String(opts.turn ?? 0),
     ...(opts.state ? ["--state", String(opts.state)] : []),
     ...(opts.agent ? ["--agent", String(opts.agent)] : []),
     ...(opts.cwd ? ["--cwd", String(opts.cwd)] : []),
+    ...(opts.label ? ["--label", String(opts.label)] : []),
+    ...(opts.allWorkspaces ? ["--all-workspaces"] : []),
     "--json",
   ];
   const r = await exec("px", args, execOpts(target));

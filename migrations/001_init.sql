@@ -214,6 +214,25 @@ CREATE INDEX IF NOT EXISTS idx_turn_fc_ws_cl ON turn_file_changes(workspace_id, 
 -- `idx_agent_turns_ws_status_time`, `idx_turn_fc_turn_ws_cl`) are created
 -- post-`ALTER TABLE` in `Store::migrate()` for safe upgrades from pre-v4 databases.
 
+CREATE TABLE IF NOT EXISTS tracking_markers (
+    workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    started_at_ms INTEGER NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    anchor_turn_id INTEGER,
+    anchor_logical_turn INTEGER,
+    terminal_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tracking_marker_baselines (
+    workspace_id TEXT NOT NULL REFERENCES tracking_markers(workspace_id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    depot_path TEXT,
+    local_path TEXT NOT NULL,
+    baseline_sha TEXT REFERENCES content_blobs(sha256),
+    existed INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (workspace_id, rel_path)
+);
+
 CREATE TABLE IF NOT EXISTS maintenance_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL

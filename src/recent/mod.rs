@@ -1,6 +1,8 @@
 pub mod diff;
+mod marker;
 mod range;
 
+pub use marker::{record_tracking_marker, summarize_tracking_marker, TrackingMarkerSummary};
 use range::{
     collect_span_turns, effective_span_terminal, evaluate_turn_range_files, order_turn_pair,
     resolve_range_file_baseline,
@@ -2042,6 +2044,8 @@ pub struct RecentReport {
     pub turn: Option<RecentTurnSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_range: Option<RecentTurnRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking_marker: Option<TrackingMarkerSummary>,
     pub available_turns: Vec<RecentTurnSummary>,
     #[serde(default)]
     pub available_cls: Vec<RecentClFacet>,
@@ -3655,11 +3659,11 @@ pub fn build_recent_report_at_with_options(
         && options.from_turn_id.is_none()
         && !matches!(
             norm_window.as_str(),
-            "last-turn" | "live" | "5m" | "15m" | "1h" | "all"
+            "last-turn" | "live" | "marker" | "5m" | "15m" | "1h" | "all"
         )
     {
         return Err(anyhow!(
-            "unsupported --window `{window}`; expected one of: last-turn, live, 5m, 15m, 1h, all"
+            "unsupported --window `{window}`; expected one of: last-turn, live, marker, 5m, 15m, 1h, all"
         ));
     }
 
@@ -3670,11 +3674,14 @@ pub fn build_recent_report_at_with_options(
         store.list_turns_filtered(terminal_filter, ws_id_filter, cl_filter, AVAILABLE_TURNS_LIMIT)?;
 
     let is_range_request = options.from_turn_id.is_some();
+    let is_marker_window =
+        !is_range_request && explicit_turn_id.is_none() && norm_window == "marker";
     let is_turn_window =
         is_range_request || explicit_turn_id.is_some() || norm_window == "last-turn" || norm_window == "live";
 
     let mut selected_turn: Option<AgentTurnRecord> = None;
     let mut range_meta: Option<(AgentTurnRecord, AgentTurnRecord, usize, bool)> = None;
+    let mut tracking_marker: Option<TrackingMarkerSummary> = None;
     let mut effective_window = norm_window.clone();
     let mut fallback_note: Option<String> = None;
 
@@ -3683,7 +3690,20 @@ pub fn build_recent_report_at_with_options(
     let mut resolved_ws_name = ws_filter.map(|w| w.name.clone());
     let real_now = now_ms();
 
-    if is_turn_window {
+    if is_marker_window {
+        let (m_files, m_summary, m_ws_id, m_ws_name) =
+            marker::evaluate_marker_files(store, runner, ws_filter, cl_filter, now, real_now, &options)?;
+        files = m_files;
+        tracking_marker = m_summary;
+        resolved_ws_id = m_ws_id;
+        resolved_ws_name = m_ws_name;
+        if tracking_marker.is_none() {
+            fallback_note = Some(
+                "No active tracking marker — click Track or run `px checkpoint --event mark`"
+                    .to_string(),
+            );
+        }
+    } else if is_turn_window {
         if let Some(from_id) = options.from_turn_id {
             let from_rec = store
                 .get_turn_by_id(from_id)?
@@ -4094,6 +4114,10 @@ pub fn build_recent_report_at_with_options(
     let available_cls =
         collect_available_cl_facets(store, ws_filter, terminal_filter, &files, now)?;
 
+    if !is_marker_window {
+        tracking_marker = summarize_tracking_marker(store, ws_filter)?;
+    }
+
     Ok(RecentReport {
         generated_at: Utc::now().to_rfc3339(),
         window: norm_window,
@@ -4106,6 +4130,7 @@ pub fn build_recent_report_at_with_options(
         workspace_name: resolved_ws_name,
         turn: turn_summary,
         turn_range,
+        tracking_marker,
         available_turns,
         available_cls,
         cl_filter: cl_filter_owned,
@@ -4727,8 +4752,78 @@ pub fn compute_recent_file_diff_with_range(
     since_ms: Option<i64>,
     limit: usize,
 ) -> Result<FileDiffResult> {
+    compute_recent_file_diff_full(
+        store,
+        runner,
+        ws,
+        depot_opt,
+        rel_opt,
+        since_turn_id,
+        from_turn_id,
+        to_turn_id,
+        since_ms,
+        false,
+        limit,
+    )
+}
+
+/// Compute a unified diff for a single file against the workspace's active tracking marker
+/// (`px checkpoint --event mark`), using the exact same baseline resolver as `px recent --window marker`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_recent_file_diff_with_marker(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws: &WorkspaceRecord,
+    depot_opt: Option<&str>,
+    rel_opt: Option<&str>,
+    since_turn_id: Option<i64>,
+    from_turn_id: Option<i64>,
+    to_turn_id: Option<i64>,
+    since_ms: Option<i64>,
+    since_marker: bool,
+    limit: usize,
+) -> Result<FileDiffResult> {
+    compute_recent_file_diff_full(
+        store,
+        runner,
+        ws,
+        depot_opt,
+        rel_opt,
+        since_turn_id,
+        from_turn_id,
+        to_turn_id,
+        since_ms,
+        since_marker,
+        limit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_recent_file_diff_full(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws: &WorkspaceRecord,
+    depot_opt: Option<&str>,
+    rel_opt: Option<&str>,
+    since_turn_id: Option<i64>,
+    from_turn_id: Option<i64>,
+    to_turn_id: Option<i64>,
+    since_ms: Option<i64>,
+    since_marker: bool,
+    limit: usize,
+) -> Result<FileDiffResult> {
     if depot_opt.is_none() && rel_opt.is_none() {
         return Err(anyhow!("either --depot or --rel-path must be provided"));
+    }
+    if since_marker
+        && (since_turn_id.is_some()
+            || from_turn_id.is_some()
+            || to_turn_id.is_some()
+            || since_ms.is_some())
+    {
+        return Err(anyhow!(
+            "--since-marker cannot be combined with --since-turn, --from-turn, --to-turn, or --since-ms"
+        ));
     }
     if since_turn_id.is_some() && (from_turn_id.is_some() || to_turn_id.is_some()) {
         return Err(anyhow!(
@@ -4823,7 +4918,19 @@ pub fn compute_recent_file_diff_with_range(
         None
     };
 
-    let (baseline, after, diff_basis, basis_label) = if let Some(from_id) =
+    let (baseline, after, diff_basis, basis_label) = if since_marker {
+        marker::resolve_marker_file_diff_states(
+            store,
+            runner,
+            ws,
+            &norm_root,
+            &rel_path,
+            &disk_path,
+            opened_meta.as_ref(),
+            ftype,
+            now,
+        )?
+    } else if let Some(from_id) =
         from_turn_id.filter(|_| effective_single_turn_id.is_none())
     {
         let from_rec = store
@@ -8794,6 +8901,476 @@ mod tests {
             deep_range.from_turn.files_preview,
             vec!["Cl777.cpp".to_string()],
             "CL-filtered >25th-turn --from-turn must preserve CL-scoped files_preview"
+        );
+    }
+
+    #[test]
+    fn test_tracking_marker_lifecycle_gc_pinning_multi_turn_reset_clear_and_file_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws1_root = dir.path().join("ws1");
+        let ws2_root = dir.path().join("ws2");
+        fs::create_dir_all(ws1_root.join("Source")).unwrap();
+        fs::create_dir_all(ws2_root.join("Source")).unwrap();
+
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let ws1 = WorkspaceRecord {
+            id: "ws-mark-1".into(),
+            name: "mark-ws-1".into(),
+            root_path: ws1_root.to_string_lossy().into_owned(),
+            p4client: "client_mark_1".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2027-01-01T00:00:00Z".into(),
+        };
+        let ws2 = WorkspaceRecord {
+            id: "ws-mark-2".into(),
+            name: "mark-ws-2".into(),
+            root_path: ws2_root.to_string_lossy().into_owned(),
+            p4client: "client_mark_2".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Tools".into(),
+            role: "worker".into(),
+            updated_at: "2027-01-01T00:00:00Z".into(),
+        };
+        store.upsert_workspace(&ws1).unwrap();
+        store.upsert_workspace(&ws2).unwrap();
+
+        let f_existing = ws1_root.join("Source/Combat.cpp");
+        let f_revert = ws1_root.join("Source/Scratch.cpp");
+        let f_new = ws1_root.join("Source/AddedAfterMark.cpp");
+        let f_ws2 = ws2_root.join("Source/Tool.cpp");
+        fs::write(&f_existing, "int hp = 1;\nint pre_mark_edit = 2;\n").unwrap();
+        fs::write(&f_revert, "int temp = 0;\n").unwrap();
+        fs::write(&f_ws2, "int tool = 1;\n").unwrap();
+
+        store
+            .replace_opened_files_for_client(
+                &ws1.p4client,
+                &[
+                    crate::p4::models::OpenedFile {
+                        depot_file: "//depot/Game/Source/Combat.cpp".into(),
+                        client_file: Some(format!("//{}/Source/Combat.cpp", ws1.p4client)),
+                        local_path: Some(f_existing.to_string_lossy().into_owned()),
+                        rev: Some(1),
+                        action: "edit".into(),
+                        change: "100".into(),
+                        file_type: "text".into(),
+                        user: "alex".into(),
+                        client: ws1.p4client.clone(),
+                        have_rev: Some(1),
+                        head_rev: Some(1),
+                        our_lock: false,
+                        other_lock: false,
+                        exclusive: false,
+                        unresolved: false,
+                        other_opens: Vec::new(),
+                    },
+                    crate::p4::models::OpenedFile {
+                        depot_file: "//depot/Game/Source/Scratch.cpp".into(),
+                        client_file: Some(format!("//{}/Source/Scratch.cpp", ws1.p4client)),
+                        local_path: Some(f_revert.to_string_lossy().into_owned()),
+                        rev: Some(1),
+                        action: "edit".into(),
+                        change: "200".into(),
+                        file_type: "text".into(),
+                        user: "alex".into(),
+                        client: ws1.p4client.clone(),
+                        have_rev: Some(1),
+                        head_rev: Some(1),
+                        our_lock: false,
+                        other_lock: false,
+                        exclusive: false,
+                        unresolved: false,
+                        other_opens: Vec::new(),
+                    },
+                ],
+            )
+            .unwrap();
+        store
+            .replace_opened_files_for_client(
+                &ws2.p4client,
+                &[crate::p4::models::OpenedFile {
+                    depot_file: "//depot/Tools/Source/Tool.cpp".into(),
+                    client_file: Some(format!("//{}/Source/Tool.cpp", ws2.p4client)),
+                    local_path: Some(f_ws2.to_string_lossy().into_owned()),
+                    rev: Some(1),
+                    action: "edit".into(),
+                    change: "300".into(),
+                    file_type: "text".into(),
+                    user: "alex".into(),
+                    client: ws2.p4client.clone(),
+                    have_rev: Some(1),
+                    head_rev: Some(1),
+                    our_lock: false,
+                    other_lock: false,
+                    exclusive: false,
+                    unresolved: false,
+                    other_opens: Vec::new(),
+                }],
+            )
+            .unwrap();
+
+        let runner = MockP4Runner::default();
+        let t_base = 1_750_000_000_000i64;
+
+        // Pre-marker turn #1 (must NOT appear in marker diff!)
+        let _ = record_turn_start_with_budget(&store, &ws1, &[], "t1", "claude", 1, t_base - 10_000, 168, 32).unwrap();
+        let _ = record_turn_end_with_budget(&store, &ws1, &[], "t1", "claude", 1, "done", t_base - 5_000, 168, 32).unwrap();
+
+        // 1. Place tracking marker on ws1 right now -> 0 files changed immediately!
+        let (summary, snap_n) =
+            record_tracking_marker(&store, &ws1, &[], Some("t1"), "sprint", t_base).unwrap();
+        assert_eq!(snap_n, 2);
+        assert_eq!(summary.label, "sprint");
+        assert_eq!(summary.anchor_logical_turn, Some(1));
+        assert_eq!(summary.turns_since, 0);
+
+        let rep0 = build_recent_report_at_with_options(
+            &store,
+            &runner,
+            Some(&ws1),
+            None,
+            "marker",
+            None,
+            168,
+            t_base + 500,
+            RecentReportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep0.effective_window, "marker");
+        assert!(rep0.files.is_empty(), "pre-marker edits must NOT appear immediately after setting marker");
+        assert!(rep0.tracking_marker.is_some());
+
+        // 2. Two post-marker turns: edit Combat.cpp twice, edit+revert Scratch.cpp (net-0), create unopened AddedAfterMark.cpp
+        let _ = record_turn_start_with_budget(&store, &ws1, &[], "t1", "claude", 2, t_base + 1_000, 168, 32).unwrap();
+        fs::write(&f_existing, "int hp = 1;\nint pre_mark_edit = 2;\nint after1 = 3;\n").unwrap();
+        fs::write(&f_revert, "int temp = 999;\n").unwrap();
+        let _ = record_turn_end_with_budget(&store, &ws1, &[], "t1", "claude", 2, "done", t_base + 2_000, 168, 32).unwrap();
+
+        let _ = record_turn_start_with_budget(&store, &ws1, &[], "t1", "claude", 3, t_base + 3_000, 168, 32).unwrap();
+        fs::write(&f_existing, "int hp = 1;\nint pre_mark_edit = 2;\nint after1 = 3;\nint after2 = 4;\n").unwrap();
+        // Revert Scratch.cpp back to exact marker baseline -> net-0!
+        fs::write(&f_revert, "int temp = 0;\n").unwrap();
+        let _ = record_hook_edit(&store, &ws1, &[], &f_new, "pre", Some("t1"), t_base + 3_400).unwrap();
+        fs::write(&f_new, "int added_new = 7;\n").unwrap();
+        let _ = record_hook_edit(&store, &ws1, &[], &f_new, "post", Some("t1"), t_base + 3_500).unwrap();
+        let _ = record_turn_end_with_budget(&store, &ws1, &[], "t1", "claude", 3, "done", t_base + 4_000, 168, 32).unwrap();
+
+        let rep_after = build_recent_report_at_with_options(
+            &store,
+            &runner,
+            Some(&ws1),
+            None,
+            "marker",
+            None,
+            168,
+            t_base + 5_000,
+            RecentReportOptions {
+                include_diffs: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let m_info = rep_after.tracking_marker.as_ref().expect("expected tracking_marker");
+        assert_eq!(m_info.turns_since, 2);
+        let paths: Vec<&str> = rep_after.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert!(paths.contains(&"Source/Combat.cpp"), "paths={paths:?}");
+        assert!(paths.contains(&"Source/AddedAfterMark.cpp"), "paths={paths:?}");
+        assert!(!paths.contains(&"Source/Scratch.cpp"), "reverted net-0 file must be omitted: paths={paths:?}");
+        let combat = rep_after.files.iter().find(|f| f.rel_path == "Source/Combat.cpp").unwrap();
+        assert_eq!(combat.added, 2);
+        assert_eq!(combat.deleted, 0);
+        assert_eq!(combat.baseline_source, "marker_start");
+        let inline = combat.diff.as_ref().expect("expected inline marker diff");
+        assert_eq!(inline.diff_basis, "marker");
+        assert_eq!(inline.basis_label, "Tracked (marker_start)");
+        assert!(inline.lines.iter().any(|l| l == "+int after1 = 3;"));
+        assert!(inline.lines.iter().any(|l| l == "+int after2 = 4;"));
+        assert!(!inline.lines.iter().any(|l| l == "+int pre_mark_edit = 2;"));
+
+        // CL filter on marker window restricts strictly to CL 100
+        let rep_cl = build_recent_report_at_with_options(
+            &store,
+            &runner,
+            Some(&ws1),
+            None,
+            "marker",
+            None,
+            168,
+            t_base + 5_000,
+            RecentReportOptions {
+                cl_filter: Some("100".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_cl.files.len(), 1);
+        assert_eq!(rep_cl.files[0].rel_path, "Source/Combat.cpp");
+
+        // Regular last-turn report ALSO surfaces active tracking_marker metadata!
+        let rep_last_turn = build_recent_report_at_with_options(
+            &store,
+            &runner,
+            Some(&ws1),
+            Some("t1"),
+            "last-turn",
+            None,
+            168,
+            t_base + 5_000,
+            RecentReportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep_last_turn.tracking_marker.as_ref().map(|m| m.turns_since), Some(2));
+
+        // 3. Aggressive prune (30 days later) MUST keep marker baseline blobs pinned!
+        let _ = store
+            .prune_recent_history_with_budget(1, 1, 1024, t_base + 30 * 86_400_000)
+            .unwrap();
+        let file_diff = compute_recent_file_diff_with_marker(
+            &store,
+            &runner,
+            &ws1,
+            None,
+            Some("Source/Combat.cpp"),
+            None,
+            None,
+            None,
+            None,
+            true,
+            1500,
+        )
+        .unwrap();
+        assert_eq!(file_diff.diff_basis.as_deref(), Some("marker"));
+        assert_eq!(file_diff.basis_label.as_deref(), Some("Tracked (marker_start)"));
+        assert_eq!(file_diff.added, 2);
+        assert!(file_diff.lines.iter().any(|l| l == "+int after2 = 4;"));
+
+        // 4. Multi-workspace marker evaluation when ws_filter = None
+        let _ = record_tracking_marker(&store, &ws2, &[], None, "", t_base + 5_500).unwrap();
+        fs::write(&f_ws2, "int tool = 1;\nint tool2 = 2;\n").unwrap();
+        let rep_all_ws = build_recent_report_at_with_options(
+            &store,
+            &runner,
+            None,
+            None,
+            "marker",
+            None,
+            168,
+            t_base + 6_000,
+            RecentReportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep_all_ws.tracking_marker.as_ref().map(|m| m.active_workspace_count), Some(2));
+        assert!(rep_all_ws.files.iter().any(|f| f.rel_path == "Source/Combat.cpp"));
+        assert!(rep_all_ws.files.iter().any(|f| f.rel_path == "Source/Tool.cpp"));
+
+        // 5. Reset marker on ws1 -> snaps baseline to current working copy -> 0 files changed on ws1
+        let _ = record_tracking_marker(&store, &ws1, &[], Some("t1"), "", t_base + 7_000).unwrap();
+        let rep_reset = build_recent_report_at_with_options(
+            &store,
+            &runner,
+            Some(&ws1),
+            None,
+            "marker",
+            None,
+            168,
+            t_base + 7_500,
+            RecentReportOptions::default(),
+        )
+        .unwrap();
+        assert!(rep_reset.files.is_empty(), "resetting marker must snap baseline to current disk");
+
+        // 6. Clear markers -> empty report with clean fallback note & file-diff --since-marker errors cleanly
+        assert_eq!(store.clear_all_tracking_markers().unwrap(), 2);
+        let rep_cleared = build_recent_report_at_with_options(
+            &store,
+            &runner,
+            Some(&ws1),
+            None,
+            "marker",
+            None,
+            168,
+            t_base + 8_000,
+            RecentReportOptions::default(),
+        )
+        .unwrap();
+        assert!(rep_cleared.tracking_marker.is_none());
+        assert!(rep_cleared.files.is_empty());
+        assert!(rep_cleared.fallback_note.as_deref().unwrap_or("").contains("No active tracking marker"));
+
+        let err = compute_recent_file_diff_with_marker(
+            &store,
+            &runner,
+            &ws1,
+            None,
+            Some("Source/Combat.cpp"),
+            None,
+            None,
+            None,
+            None,
+            true,
+            1500,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no active tracking marker"));
+
+        // 7. Post-clear GC reclamation: marker baseline blob is now unreferenced and deleted by prune!
+        let orphan_sha = store.put_content_blob(b"marker_pinned_only_content\n").unwrap();
+        let m_gc = crate::store::TrackingMarkerRecord {
+            workspace_id: ws1.id.clone(),
+            started_at_ms: t_base + 9_000,
+            label: "gc-test".into(),
+            anchor_turn_id: None,
+            anchor_logical_turn: None,
+            terminal_id: None,
+        };
+        store
+            .set_tracking_marker(
+                &m_gc,
+                &[crate::store::TrackingMarkerBaselineRecord {
+                    workspace_id: ws1.id.clone(),
+                    rel_path: "Source/GcPinned.cpp".into(),
+                    depot_path: None,
+                    local_path: ws1_root.join("Source/GcPinned.cpp").to_string_lossy().into_owned(),
+                    baseline_sha: Some(orphan_sha.clone()),
+                    existed: true,
+                }],
+            )
+            .unwrap();
+        let _ = store
+            .prune_recent_history_with_budget(1, 1, 1024, t_base + 60 * 86_400_000)
+            .unwrap();
+        assert!(
+            store.get_content_blob(&orphan_sha).unwrap().is_some(),
+            "blob referenced by active tracking_marker_baselines must survive GC"
+        );
+        assert!(store.clear_tracking_marker(&ws1.id).unwrap());
+        let _ = store
+            .prune_recent_history_with_budget(1, 1, 1024, t_base + 61 * 86_400_000)
+            .unwrap();
+        assert!(
+            store.get_content_blob(&orphan_sha).unwrap().is_none(),
+            "blob must be reclaimed by GC after clearing tracking marker"
+        );
+
+        // 8. Priority 3 (post-marker hook_pre) & Priority 4 (p4_have fallback) for files opened AFTER marker
+        let f_hook_late = ws1_root.join("Source/OpenedAfterHook.cpp");
+        let f_p4_late = ws1_root.join("Source/OpenedAfterP4Have.cpp");
+        fs::write(&f_hook_late, "int orig = 1;\n").unwrap();
+        fs::write(&f_p4_late, "int have_v1 = 1;\nint post_mark = 2;\n").unwrap();
+        let t_late = t_base + 100_000;
+        let _ = record_tracking_marker(&store, &ws1, &[], Some("t1"), "late", t_late).unwrap();
+        // Register f_p4_late as opened AFTER marker was placed (no marker_baseline, no prior_rev, no hook_pre -> p4_have!)
+        store
+            .replace_opened_files_for_client(
+                &ws1.p4client,
+                &[crate::p4::models::OpenedFile {
+                    depot_file: "//depot/Game/Source/OpenedAfterP4Have.cpp".into(),
+                    client_file: Some(format!("//{}/Source/OpenedAfterP4Have.cpp", ws1.p4client)),
+                    local_path: Some(f_p4_late.to_string_lossy().into_owned()),
+                    rev: Some(1),
+                    action: "edit".into(),
+                    change: "100".into(),
+                    file_type: "text".into(),
+                    user: "alex".into(),
+                    client: ws1.p4client.clone(),
+                    have_rev: Some(1),
+                    head_rev: Some(1),
+                    our_lock: false,
+                    other_lock: false,
+                    exclusive: false,
+                    unresolved: false,
+                    other_opens: Vec::new(),
+                }],
+            )
+            .unwrap();
+        // Hook-edit f_hook_late AFTER marker -> Priority 3 hook_pre baseline!
+        let _ = record_hook_edit(&store, &ws1, &[], &f_hook_late, "pre", Some("t1"), t_late + 500).unwrap();
+        fs::write(&f_hook_late, "int orig = 1;\nint hook_added = 9;\n").unwrap();
+        let _ = record_hook_edit(&store, &ws1, &[], &f_hook_late, "post", Some("t1"), t_late + 600).unwrap();
+
+        let p4_runner = MockP4Runner::default().with_response(
+            "print -q //depot/Game/Source/OpenedAfterP4Have.cpp#1",
+            "int have_v1 = 1;\n",
+        );
+        let rep_late = build_recent_report_at_with_options(
+            &store,
+            &p4_runner,
+            Some(&ws1),
+            None,
+            "marker",
+            None,
+            168,
+            t_late + 2_000,
+            RecentReportOptions::default(),
+        )
+        .unwrap();
+        let hook_f = rep_late
+            .files
+            .iter()
+            .find(|f| f.rel_path == "Source/OpenedAfterHook.cpp")
+            .expect("expected hook_pre post-marker file");
+        assert_eq!(hook_f.baseline_source, "hook_pre");
+        assert_eq!(hook_f.added, 1);
+
+        let p4_f = rep_late
+            .files
+            .iter()
+            .find(|f| f.rel_path == "Source/OpenedAfterP4Have.cpp")
+            .expect("expected p4_have fallback post-marker file");
+        assert_eq!(p4_f.baseline_source, "p4_have");
+        assert_eq!(p4_f.added, 1);
+
+        // 9. Windows case-insensitive marker baseline lookup
+        let ws_win = WorkspaceRecord {
+            id: "ws-mark-win".into(),
+            name: "mark-win".into(),
+            root_path: r"C:\Work\Game".into(),
+            p4client: "client_mark_win".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2027-01-01T00:00:00Z".into(),
+        };
+        store.upsert_workspace(&ws_win).unwrap();
+        let win_sha = store.put_content_blob(b"win_v1\n").unwrap();
+        store
+            .set_tracking_marker(
+                &crate::store::TrackingMarkerRecord {
+                    workspace_id: ws_win.id.clone(),
+                    started_at_ms: t_late,
+                    label: "win".into(),
+                    anchor_turn_id: None,
+                    anchor_logical_turn: None,
+                    terminal_id: None,
+                },
+                &[crate::store::TrackingMarkerBaselineRecord {
+                    workspace_id: ws_win.id.clone(),
+                    rel_path: "Source/Player.cpp".into(),
+                    depot_path: None,
+                    local_path: r"C:\Work\Game\Source\Player.cpp".into(),
+                    baseline_sha: Some(win_sha),
+                    existed: true,
+                }],
+            )
+            .unwrap();
+        assert!(
+            store
+                .get_tracking_marker_baseline_ci(&ws_win.id, "source/player.cpp", true)
+                .unwrap()
+                .is_some(),
+            "Windows CI lookup must match Source/Player.cpp with lowercase query"
+        );
+        assert!(
+            store
+                .get_tracking_marker_baseline_ci(&ws_win.id, "source/player.cpp", false)
+                .unwrap()
+                .is_none(),
+            "POSIX case-sensitive lookup must not match different casing"
         );
     }
 }

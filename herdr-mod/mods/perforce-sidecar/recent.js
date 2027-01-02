@@ -2,11 +2,12 @@
 // OSC 7501 turn transition detection, and recent-changes time/window/basis formatting.
 // Strictly pure ES module — zero runtime or UI host imports.
 
-export const RECENT_MODES = ["all", "last-turn", "5m", "15m", "1h"];
+export const RECENT_MODES = ["all", "last-turn", "marker", "5m", "15m", "1h"];
 
 export const MODE_LABELS = {
   all: "All CLs",
   "last-turn": "Turns",
+  marker: "Tracked",
   "5m": "5m",
   "15m": "15m",
   "1h": "1h",
@@ -530,6 +531,7 @@ export function formatBasisLabel(basis) {
     }
     if (lower === "live" || lower === "working") return "Live";
     if (lower === "last-turn" || lower === "turn") return "Last Turn";
+    if (lower === "marker" || lower === "tracked") return "Tracked";
     if (lower === "all") return "All CLs";
     if (lower === "5m" || lower === "15m" || lower === "1h") return `Last ${lower}`;
 
@@ -555,6 +557,7 @@ export function formatBasisLabel(basis) {
     const isLive = Boolean(basis.live || basis.working);
 
     if (kind === "live" || kind === "working") return "Live";
+    if (kind === "marker" || kind === "tracked" || basis.sinceMarker) return "Tracked";
     if (kind === "have" || kind === "p4-have" || kind === "p4_have" || kind === "p4") return "P4 Have";
 
     if (kind === "turn_range" || kind === "turn-range" || kind === "range") {
@@ -931,6 +934,37 @@ export function resolveTurnBarState({
 }
 
 /**
+ * Return true when `turn` occurred at or after an active tracking `marker.started_at_ms`.
+ */
+export function isTurnSinceMarker(turn, marker) {
+  if (!turn || !marker || marker.started_at_ms == null) return false;
+  const markMs = Number(marker.started_at_ms);
+  if (!Number.isFinite(markMs)) return false;
+  const status = String(turn.status ?? "").toLowerCase();
+  if (status === "working" || status === "blocked" || Boolean(turn.is_live)) return true;
+  const started = Number(turn.started_at_ms ?? NaN);
+  const ended = Number(turn.ended_at_ms ?? NaN);
+  if (Number.isFinite(started) && started >= markMs) return true;
+  if (Number.isFinite(ended) && ended > markMs) return true;
+  return false;
+}
+
+/**
+ * Format a compact summary for an active tracking marker, e.g. `"since 4m ago · 2 turns"`.
+ */
+export function formatMarkerSummary(marker, nowMs = Date.now()) {
+  if (!marker || marker.started_at_ms == null) return "No active marker";
+  const rel = formatRelativeTime(marker.started_at_ms, nowMs) || "just now";
+  const turns = Number(marker.turns_since ?? 0);
+  const label = nonEmptyString(marker.label);
+  const parts = [label ? `${label} · ${rel}` : `since ${rel}`];
+  if (Number.isFinite(turns) && turns > 0) {
+    parts.push(`${turns} turn${turns === 1 ? "" : "s"}`);
+  }
+  return parts.join(" · ");
+}
+
+/**
  * Pure projection of the inline collapsible Turn Timeline model.
  */
 export function buildTurnTimelineModel({
@@ -946,6 +980,7 @@ export function buildTurnTimelineModel({
   anchorId = null,
   clFilter = null,
   scopedFileKeysByTurn = null,
+  trackingMarker = null,
 } = {}) {
   const availTurns = Array.isArray(availableTurns) ? availableTurns : [];
   if (availTurns.length === 0) return null;
@@ -994,6 +1029,7 @@ export function buildTurnTimelineModel({
       inRange,
       rangeEdge,
       isLatest,
+      sinceMarker: isTurnSinceMarker(t, trackingMarker),
       reviewedCount,
       pickMode: turnRangePickMode,
     };
@@ -1134,6 +1170,7 @@ export function formatTurnPickerItem(t, opts = {}) {
 
 const BASIS_PROVENANCE_MAP = {
   turn_start: { shortLabel: "Turn snapshot", tone: "ok", isFallback: false },
+  marker_start: { shortLabel: "Marker snapshot", tone: "ok", isFallback: false },
   prior_rev: { shortLabel: "Prior snapshot", tone: "ok", isFallback: false },
   hook_pre: { shortLabel: "Pre-edit hook", tone: "ok", isFallback: false },
   new_file: { shortLabel: "New file", tone: "ok", isFallback: false },
@@ -1205,6 +1242,8 @@ export function formatBasisProvenance(opts = {}) {
 
   const isHistorical = Boolean(selBasis?.isHistorical);
   const isRange = Boolean(selBasis?.isRange);
+  const isMarker = Boolean(selBasis?.isMarker || selBasis?.sinceMarker);
+  const markerTurnsSince = Number(selBasis?.markerTurnsSince ?? 0);
   const rangeTurnCount = Number(selBasis?.rangeTurnCount ?? 0);
   const fromLogical = selBasis?.fromTurnLogical ?? null;
   const toLogical = selBasis?.toTurnLogical ?? null;
@@ -1216,7 +1255,14 @@ export function formatBasisProvenance(opts = {}) {
   const isFallback = mapped ? mapped.isFallback : false;
 
   let comparisonText;
-  if (isRange) {
+  if (isMarker) {
+    const turnsSuffix = Number.isFinite(markerTurnsSince) && markerTurnsSince > 0
+      ? ` (${markerTurnsSince} turn${markerTurnsSince === 1 ? "" : "s"})`
+      : "";
+    comparisonText = isFallback
+      ? "P4 have → Working copy (fallback)"
+      : `Tracking marker → Working copy${turnsSuffix}`;
+  } else if (isRange) {
     const countSuffix = rangeTurnCount > 1 ? ` (${rangeTurnCount} turns)` : "";
     if (isFallback) {
       comparisonText = isHistorical && toLogical != null

@@ -436,7 +436,7 @@ export function copyMenu() {
   );
   const capH = typeof maxHeight === "number" && maxHeight > 0
     ? maxHeight
-    : (isShortcutsMenu ? 640 : 380);
+    : (isShortcutsMenu ? 680 : 380);
 
   if (totalH > capH) {
     const sizes = list.map(menuRowHeight);
@@ -576,6 +576,9 @@ export class Panel {
     this.turnListOpen = false;
     this.turnRangePickMode = false;
     this.hideEmptyTurns = false;
+    this.trackBusy = false;
+    this.trackRunId = (this.trackRunId ?? 0) + 1;
+    this.trackingMarker = null;
     this.recentBusy = false;
     this.recentBusySince = 0;
     this.recentRunId = (this.recentRunId ?? 0) + 1;
@@ -1319,10 +1322,17 @@ export class Panel {
         };
         const data = await PX.fetchRecent(target, recentOpts);
         if (!live()) return;
-        const prevTurnSig = this.recentData?.turn_range
-          ? `r:${this.recentData.turn_range.from_turn?.id}:${this.recentData.turn_range.to_turn?.id}`
-          : `t:${this.recentData?.turn?.id ?? ""}`;
+    const prevTurnSig = this.recentData?.effective_window === "marker"
+      ? `m:${this.recentData.tracking_marker?.started_at_ms ?? ""}`
+      : this.recentData?.turn_range
+        ? `r:${this.recentData.turn_range.from_turn?.id}:${this.recentData.turn_range.to_turn?.id}`
+        : `t:${this.recentData?.turn?.id ?? ""}`;
         this.recentData = data && typeof data === "object" ? { ...data, _scopeSig: scopeSig } : null;
+        if (this.recentData && "tracking_marker" in this.recentData) {
+          this.trackingMarker = this.recentData.tracking_marker ?? null;
+        } else if (data && typeof data === "object") {
+          this.trackingMarker = null;
+        }
         // Cache immutable historical single turns and bounded historical ranges for instant revisit
         if (
           this.recentData?.turn_range?.from_turn?.id != null &&
@@ -1378,10 +1388,17 @@ export class Panel {
             } else {
               this.syncSelection(still);
               this.syncNavState();
-              const nextTurnSig = this.recentData?.turn_range
-                ? `r:${this.recentData.turn_range.from_turn?.id}:${this.recentData.turn_range.to_turn?.id}`
-                : `t:${this.recentData?.turn?.id ?? ""}`;
-              if (force || prevTurnSig !== nextTurnSig || this.diff.error) {
+              const nextTurnSig = this.recentData?.effective_window === "marker"
+                ? `m:${this.recentData.tracking_marker?.started_at_ms ?? ""}`
+                : this.recentData?.turn_range
+                  ? `r:${this.recentData.turn_range.from_turn?.id}:${this.recentData.turn_range.to_turn?.id}`
+                  : `t:${this.recentData?.turn?.id ?? ""}`;
+              if (
+                force ||
+                prevTurnSig !== nextTurnSig ||
+                this.diff.error ||
+                (this.recentMode === "marker" && Boolean(still?.rf?.diff))
+              ) {
                 this.loadDiff(cx);
               }
             }
@@ -1514,11 +1531,154 @@ export class Panel {
     return false;
   }
 
+  activeTrackingMarker() {
+    if (this.trackingMarker !== undefined && this.trackingMarker !== null) {
+      return this.trackingMarker;
+    }
+    return this.recentData?.tracking_marker ?? null;
+  }
+
+  resolveMarkerActionScope() {
+    const scope = this.resolveRecentWorkspaceScope();
+    const isAllWs = this.recentWsScope === "__all__";
+    const workspaces = this.tree?.workspaces ?? [];
+    const resolvedWs = isAllWs
+      ? null
+      : (scope.workspace || this.activeWsId || (workspaces.length === 1 ? workspaces[0].workspace_id : null));
+    const allWorkspaces = isAllWs || (!resolvedWs && workspaces.length > 1);
+    return {
+      workspace: resolvedWs,
+      allWorkspaces,
+      clearAllWorkspaces: allWorkspaces,
+      terminal: scope.terminal ?? null,
+    };
+  }
+
+  startTrackingMarker(cx, label = "") {
+    if (this.trackBusy || typeof PX.sendCheckpoint !== "function") return;
+    const target = this.target;
+    if (!target) return;
+    const host = this.host;
+    const opId = ++this.trackRunId;
+    const { workspace, allWorkspaces, terminal } = this.resolveMarkerActionScope();
+    if (!workspace && !allWorkspaces && !target.cwd) return;
+
+    this.trackBusy = true;
+    this.recentError = null;
+    cx?.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await PX.sendCheckpoint(target, {
+          event: "mark",
+          workspace,
+          allWorkspaces,
+          terminal,
+          agent: this.activeAgent?.agent || this.activeAgent?.name || null,
+          cwd: target.cwd || null,
+          label: label || null,
+        });
+        if (this.host !== host || this.trackRunId !== opId) return;
+        if (res && res.recorded === false) {
+          this.recentError = `Cannot start tracking: ${res.reason || "outside registered workspace"}`;
+          return;
+        }
+        const nextMarker = res?.marker ?? {
+          workspace_id: workspace ?? "",
+          workspace_name: workspace ? (this.wsBy.get(workspace)?.name || workspace) : "All workspaces",
+          started_at_ms: Date.now(),
+          label: label || "",
+          anchor_turn_id: null,
+          anchor_logical_turn: null,
+          turns_since: 0,
+          baseline_file_count: Number(res?.files_snapshotted ?? 0),
+          active_workspace_count: Number(res?.workspace_count ?? 1),
+        };
+        this.trackingMarker = nextMarker;
+        this.recentMode = "marker";
+        this.recentTurnId = null;
+        this.clearTurnRangeState();
+        this.turnListOpen = false;
+        this.userClosedDiffInRecent = false;
+        this.saveRecentMode();
+        this.clearStaleRecentRowsForScopeSwitch(false);
+        this.recentData = {
+          ...(this.recentData && typeof this.recentData === "object" ? this.recentData : {}),
+          _switchingScope: false,
+          window: "marker",
+          effective_window: "marker",
+          fallback_note: null,
+          turn: null,
+          turn_range: null,
+          tracking_marker: nextMarker,
+          files: [],
+        };
+        this.select(null);
+        this.syncNavState();
+        this.refreshRecent(cx, true);
+      } catch (e) {
+        if (this.host !== host || this.trackRunId !== opId) return;
+        this.recentError = `Failed to start tracking: ${PX.explain(e?.message ?? e)}`;
+      } finally {
+        if (this.host !== host || this.trackRunId !== opId) return;
+        this.trackBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  clearTrackingMarker(cx) {
+    if (this.trackBusy || typeof PX.sendCheckpoint !== "function") return;
+    const target = this.target;
+    if (!target) return;
+    const host = this.host;
+    const opId = ++this.trackRunId;
+    const { workspace, clearAllWorkspaces } = this.resolveMarkerActionScope();
+    if (!workspace && !clearAllWorkspaces && !target.cwd) return;
+
+    this.trackBusy = true;
+    this.recentError = null;
+    cx?.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        await PX.sendCheckpoint(target, {
+          event: "clear-mark",
+          workspace: clearAllWorkspaces ? null : workspace,
+          allWorkspaces: clearAllWorkspaces,
+          cwd: target.cwd || null,
+        });
+        if (this.host !== host || this.trackRunId !== opId) return;
+        this.trackingMarker = null;
+        if (this.recentData && typeof this.recentData === "object") {
+          this.recentData = { ...this.recentData, tracking_marker: null };
+        }
+        if (this.recentMode === "marker") {
+          this.recentMode = "last-turn";
+          this.recentTurnId = null;
+          this.clearTurnRangeState();
+          this.saveRecentMode();
+          this.clearStaleRecentRowsForScopeSwitch(false);
+          this.select(null);
+        }
+        this.syncNavState();
+        this.refreshRecent(cx, true);
+      } catch (e) {
+        if (this.host !== host || this.trackRunId !== opId) return;
+        this.recentError = `Failed to clear tracking: ${PX.explain(e?.message ?? e)}`;
+      } finally {
+        if (this.host !== host || this.trackRunId !== opId) return;
+        this.trackBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
   availableRecentBasis(entry) {
     if (!entry || !this.recentData) return null;
     if (this.recentMode === "all" && !this.isLatestRecentSnapshot()) return null;
     const data = this.recentData;
-    const isRollingMode = this.recentMode !== "all" && this.recentMode !== "last-turn";
+    const isRollingMode = this.recentMode !== "all" && this.recentMode !== "last-turn" && this.recentMode !== "marker";
     if (isRollingMode && (Boolean(data.turn) || data.effective_window !== this.recentMode)) {
       return null;
     }
@@ -1527,6 +1687,23 @@ export class Panel {
     const depotPath = entry.f?.depot_path || null;
     const inRecent = entry.kind === "recent" || this.isRecentFile(wsId, relPath, depotPath);
     if (!inRecent) return null;
+
+    if (this.recentMode === "marker") {
+      const marker = data.tracking_marker ?? null;
+      if (!marker || data.effective_window !== "marker") return null;
+      return {
+        turnId: null,
+        fromTurn: null,
+        toTurn: null,
+        sinceMs: null,
+        sinceMarker: true,
+        markerStartedAtMs: marker.started_at_ms ?? null,
+        markerTurnsSince: marker.turns_since ?? 0,
+        isMarker: true,
+        label: Recent.formatBasisLabel("marker"),
+        relPath,
+      };
+    }
 
     if (this.recentMode === "last-turn" && data.turn_range?.from_turn && data.turn_range?.to_turn) {
       const tr = data.turn_range;
@@ -1573,12 +1750,38 @@ export class Panel {
     return null;
   }
 
+  buildDiffBasisArg(avail, relPath) {
+    if (!avail) return null;
+    if (avail.sinceMarker) {
+      return {
+        sinceMarker: true,
+        markerStartedAtMs: avail.markerStartedAtMs ?? null,
+        relPath: relPath || null,
+      };
+    }
+    if (avail.fromTurn != null) {
+      return {
+        fromTurn: avail.fromTurn,
+        ...(avail.toTurn != null ? { toTurn: avail.toTurn } : {}),
+        relPath: relPath || null,
+      };
+    }
+    return {
+      sinceTurn: avail.turnId ?? null,
+      sinceMs: avail.sinceMs ?? null,
+      relPath: relPath || null,
+    };
+  }
+
   buildSelectionBasis(entry) {
     const avail = this.availableRecentBasis(entry);
     if (!avail) return null;
     return {
       mode: this.diffBasisMode === "p4_have" ? "p4_have" : "recent",
       turnId: avail.turnId ?? null,
+      ...(avail.sinceMarker
+        ? { sinceMarker: true, markerStartedAtMs: avail.markerStartedAtMs ?? null }
+        : {}),
       ...(avail.fromTurn != null
         ? { fromTurn: avail.fromTurn, toTurn: avail.toTurn ?? null }
         : {}),
@@ -1627,6 +1830,13 @@ export class Panel {
     return {
       isHistorical,
       isRange,
+      ...(avail.isMarker
+        ? {
+            isMarker: true,
+            markerStartedAtMs: avail.markerStartedAtMs ?? null,
+            markerTurnsSince: avail.markerTurnsSince ?? 0,
+          }
+        : {}),
       ...(isRange
         ? {
             rangeTurnCount: avail.rangeTurnCount ?? turnRange?.turn_count ?? 2,
@@ -1717,9 +1927,12 @@ export class Panel {
       if (mode !== "last-turn") this.turnListOpen = false;
       this.userClosedDiffInRecent = false;
       this.saveRecentMode();
-      const isRollingWindow = mode !== "last-turn";
+      const isRollingWindow = mode !== "last-turn" && mode !== "marker";
       const wasRollingWindow = prevMode !== "all" && prevMode !== "last-turn";
-      if (
+      if (mode === "marker" && this.recentData?.effective_window !== "marker") {
+        this.clearStaleRecentRowsForScopeSwitch(false);
+        this.select(null);
+      } else if (
         isRollingWindow &&
         (!this.recentData || Boolean(this.recentData.turn) || this.recentData.effective_window !== mode)
       ) {
@@ -2307,10 +2520,17 @@ export class Panel {
       curCls.length > 0 &&
       (cachedCls.length === 0 || curTurnsFresher || curCls.length >= cachedCls.length)
     );
-    if (!curTurnsFresher && !curClsFresher) return cached;
+    const liveMarker = this.trackingMarker ?? null;
+    const cachedMarker = cached.tracking_marker ?? null;
+    const markerDiffers =
+      (liveMarker?.started_at_ms ?? null) !== (cachedMarker?.started_at_ms ?? null) ||
+      (liveMarker?.turns_since ?? null) !== (cachedMarker?.turns_since ?? null) ||
+      Boolean(liveMarker) !== Boolean(cachedMarker);
+    if (!curTurnsFresher && !curClsFresher && !markerDiffers) return cached;
     const merged = {
       ...cached,
       _scopeSig: curSig,
+      tracking_marker: liveMarker,
       ...(curTurnsFresher ? { available_turns: curTurns } : {}),
       ...(curClsFresher ? { available_cls: curCls } : {}),
     };
@@ -2385,17 +2605,7 @@ export class Panel {
       if (!avail) continue;
       const res = inlineDiffToFileDiffResult(entry, entry.rf.diff);
       if (!res) continue;
-      const basisArg = avail.fromTurn != null
-        ? {
-            fromTurn: avail.fromTurn,
-            ...(avail.toTurn != null ? { toTurn: avail.toTurn } : {}),
-            relPath: entry.f.rel_path || null,
-          }
-        : {
-            sinceTurn: avail.turnId ?? null,
-            sinceMs: avail.sinceMs ?? null,
-            relPath: entry.f.rel_path || null,
-          };
+      const basisArg = this.buildDiffBasisArg(avail, entry.f.rel_path);
       const cacheKey = PX.makeDiffCacheKey(
         hk,
         entry.ws.workspace_id,
@@ -2504,6 +2714,15 @@ export class Panel {
         relPath,
       });
     }
+    if (this.recentMode === "marker") {
+      const mMs = this.recentData?.tracking_marker?.started_at_ms;
+      return Recent.makeReviewKey({
+        turnId: null,
+        mode: mMs != null ? `marker:${mMs}` : "marker",
+        wsId,
+        relPath,
+      });
+    }
     const turnId = this.recentMode === "last-turn"
       ? (this.recentTurnId ?? this.recentData?.turn?.id ?? null)
       : null;
@@ -2578,6 +2797,7 @@ export class Panel {
       }
     }
 
+    const marker = this.activeTrackingMarker();
     const payload = {
       index,
       total,
@@ -2586,6 +2806,9 @@ export class Panel {
       canNext,
       reviewed,
       reviewedCount,
+      ...(this.recentMode === "marker"
+        ? { markerActive: Boolean(marker) }
+        : {}),
       ...(turnLabel
         ? {
             turnLabel,
@@ -2725,6 +2948,7 @@ export class Panel {
       { label: "Unwind: Range → Timeline → Diff → Scope → All CLs → Filters", shortcut: "Esc" },
       { header: true, label: "Recent & Turn History" },
       { label: "Toggle Turns / All CLs", shortcut: "t" },
+      { label: "Start/view or clear tracking marker", shortcut: "m / M" },
       { label: "Toggle inline turn timeline", shortcut: "T" },
       { label: "Toggle turn range compare mode", shortcut: "R" },
       { label: "Open CL scope picker", shortcut: "L" },
@@ -2747,7 +2971,7 @@ export class Panel {
       mod: MOD,
       kind: "popup",
       width: 340,
-      height: Math.min(640, menuOverlayHeight(items)),
+      height: Math.min(680, menuOverlayHeight(items)),
       props: { menu: items },
     });
   }
@@ -3310,17 +3534,7 @@ export class Panel {
     const useRecent = Boolean(avail) && this.diffBasisMode !== "p4_have";
     let basisArg = null;
     if (useRecent) {
-      basisArg = avail.fromTurn != null
-        ? {
-            fromTurn: avail.fromTurn,
-            ...(avail.toTurn != null ? { toTurn: avail.toTurn } : {}),
-            relPath: entry.f.rel_path || null,
-          }
-        : {
-            sinceTurn: avail.turnId ?? null,
-            sinceMs: avail.sinceMs ?? null,
-            relPath: entry.f.rel_path || null,
-          };
+      basisArg = this.buildDiffBasisArg(avail, entry.f.rel_path);
     } else if (!entry.f.depot_path && entry.f.rel_path) {
       basisArg = { relPath: entry.f.rel_path };
     }
@@ -3594,6 +3808,11 @@ export class Panel {
       this.command("cycle_recent_ws_scope", cx);
       return;
     }
+    if (e.key === "M" || (e.key === "m" && e.modifiers?.shift)) {
+      cx.stop_propagation();
+      this.command("clear_or_start_tracking", cx);
+      return;
+    }
     const map = {
       down: "next", j: "next",
       up: "prev", k: "prev",
@@ -3610,6 +3829,7 @@ export class Panel {
       f: "cycle_filter",
       c: "toggle_cvd",
       t: "toggle_recent",
+      m: "toggle_tracking_view",
       g: "open_agent_picker",
       d: "toggle_basis",
       ",": "older_turn",
@@ -3637,6 +3857,22 @@ export class Panel {
     }
     if (c === "toggle_recent") {
       this.setRecentMode(this.recentMode === "all" ? "last-turn" : "all", cx);
+      return;
+    }
+    if (c === "toggle_tracking_view") {
+      if (this.activeTrackingMarker()) {
+        this.setRecentMode(this.recentMode === "marker" ? "last-turn" : "marker", cx);
+      } else {
+        this.startTrackingMarker(cx);
+      }
+      return;
+    }
+    if (c === "clear_or_start_tracking") {
+      if (this.activeTrackingMarker()) {
+        this.clearTrackingMarker(cx);
+      } else {
+        this.startTrackingMarker(cx);
+      }
       return;
     }
     if (c === "open_turn_picker") {
@@ -4200,20 +4436,47 @@ export class Panel {
     const modeTip = (mode) => {
       if (mode === "all") return "Show all workspaces and changelists (t)";
       if (mode === "last-turn") return "Browse recent turns and multi-turn ranges (t)";
+      if (mode === "marker") return "Show cumulative diff since your active tracking marker (m)";
       return `Show files changed in the last ${mode}`;
     };
+
+    const marker = this.activeTrackingMarker();
+    const hasMarker = Boolean(marker);
+    const markerFileCount = this.recentMode === "marker" && this.recentData?.effective_window === "marker"
+      ? (this.recentData?.files?.length ?? 0)
+      : 0;
 
     return h_flex().id("px-mode-strip").h(28).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border).bg(t.raised)
       .child(
         h_flex().id("px-mode-scroll").flex_1().min_w(0).h_full().gap(3).items_center().overflow_x_scrollbar()
           .children(modes.map((mode) => {
+            if (mode === "marker" && !hasMarker && this.recentMode !== "marker") {
+              return h_flex().id("px-track-start").h(20).px(6).gap(4).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
+                .border_1().border_color(t.border).bg(t.background)
+                .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Start tracking cumulative diff from right now (m)")
+                .on_click((_e, cx) => this.startTrackingMarker(cx))
+                .child(this.trackBusy
+                  ? svg(PX.icon("spinner")).size(9.5).spin(900).flex_none().text_color(t.ansi2)
+                  : svg(PX.icon("clock")).size(9.5).flex_none().text_color(t.ansi2))
+                .child("Track");
+            }
             const on = this.recentMode === mode;
             const isLastTurn = mode === "last-turn";
+            const isMarker = mode === "marker";
             return h_flex().id(`px-mode-${mode}`).h(20).px(6).gap(4).flex_none().items_center().rounded(5).cursor_pointer().text_size(10)
               .when(on, (e) => e.bg(t.selected).font_semibold().text_color(t.foreground))
-              .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-              .tooltip(modeTip(mode))
+              .when(!on && isMarker, (e) => e.border_1().border_color(t.ansi2 + "66").bg(t.ansi2 + "18").font_semibold().text_color(t.ansi2).hover((s) => s.bg(t.ansi2 + "2a")))
+              .when(!on && !isMarker, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+              .tooltip(isMarker && marker
+                ? `Tracking ${Recent.formatMarkerSummary(marker)}\nClick to inspect tracked diff (m) · Shift+M to clear`
+                : modeTip(mode))
               .on_click((_e, cx) => this.setRecentMode(mode, cx))
+              .when(isMarker, (e) => e.child(
+                this.trackBusy
+                  ? svg(PX.icon("spinner")).size(9.5).spin(900).flex_none().text_color(t.ansi2)
+                  : svg(PX.icon("check")).size(9.5).flex_none().text_color(t.ansi2)
+              ))
               .when(isLastTurn && agentWorking, (e) => e.child(
                 svg(PX.icon("spinner")).size(10).spin(900).flex_none().text_color(t.ansi4)
               ))
@@ -4224,6 +4487,13 @@ export class Panel {
                   .text_size(9).font_semibold()
                   .text_color(on ? t.ansi4 : t.muted)
                   .child(String(lastTurnFileCount))
+              ))
+              .when(isMarker && markerFileCount > 0, (e) => e.child(
+                div().px(3.5).rounded(4)
+                  .bg(t.ansi2 + "28")
+                  .text_size(9).font_semibold()
+                  .text_color(t.ansi2)
+                  .child(String(markerFileCount))
               ));
           }))
       )
@@ -4375,6 +4645,81 @@ export class Panel {
     const fileCount = files.length;
     const totalAdded = files.reduce((s, f) => s + (f.added ?? 0), 0);
     const totalDeleted = files.reduce((s, f) => s + (f.deleted ?? 0), 0);
+    const { reviewedCount } = this.reviewedProgress();
+    const allReviewed = fileCount > 0 && reviewedCount === fileCount;
+
+    if (this.recentMode === "marker") {
+      const marker = this.activeTrackingMarker();
+      const summary = marker ? Recent.formatMarkerSummary(marker) : "No active tracking marker";
+      const navBar = h_flex().id("px-track-bar").h(26).flex_none().px(8).gap(5).items_center().border_b(1).border_color(t.border).bg(t.raised)
+        .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+          .child(svg(PX.icon(marker ? "check" : "clock")).size(10.5).flex_none().text_color(marker ? t.ansi2 : t.dim))
+          .child(div().min_w(0).truncate().text_size(10.5)
+            .when(Boolean(marker), (e) => e.font_semibold().text_color(t.foreground))
+            .when(!marker, (e) => e.text_color(t.muted))
+            .tooltip(marker
+              ? `Tracking ${summary} (${marker.baseline_file_count ?? 0} baseline files)`
+              : "Click Start to place a tracking marker")
+            .child(marker ? `Tracking ${summary}` : "Tracking inactive")))
+        .when(Boolean(marker), (e) => e
+          .child(h_flex().id("px-track-reset").h(18).px(6).gap(3).flex_none().items_center().rounded(4).cursor_pointer()
+            .border_1().border_color(t.border).bg(t.background)
+            .text_size(9.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("Restart tracking baseline from right now")
+            .on_click((_e, cx) => this.startTrackingMarker(cx))
+            .child("Reset"))
+          .child(h_flex().id("px-track-clear").h(18).px(6).gap(3).flex_none().items_center().rounded(4).cursor_pointer()
+            .border_1().border_color(t.ansi1 + "55").bg(t.ansi1 + "18")
+            .text_size(9.5).font_semibold().text_color(t.ansi1).hover((s) => s.bg(t.ansi1 + "2c"))
+            .tooltip("Stop tracking and clear baseline marker (M)")
+            .on_click((_e, cx) => this.clearTrackingMarker(cx))
+            .child("Clear")))
+        .when(!marker, (e) => e.child(
+          h_flex().id("px-track-bar-start").h(18).px(6).gap(3).flex_none().items_center().rounded(4).cursor_pointer()
+            .border_1().border_color(t.ansi2 + "66").bg(t.ansi2 + "1c")
+            .text_size(9.5).font_semibold().text_color(t.ansi2).hover((s) => s.bg(t.ansi2 + "2e"))
+            .tooltip("Start tracking cumulative diff from right now (m)")
+            .on_click((_e, cx) => this.startTrackingMarker(cx))
+            .child("Start")
+        ))
+        .when(this.trackBusy || this.recentBusy, (e) => e.child(
+          div().id("px-turn-loading").flex_none().flex().items_center()
+            .tooltip("Updating tracked diff…")
+            .child(svg(PX.icon("spinner")).size(11).spin(900).flex_none().text_color(t.ansi2))
+        ));
+
+      const metaBar = fileCount > 0
+        ? h_flex().id("px-turn-meta-bar").h(24).flex_none().px(8).gap(4).items_center()
+            .border_b(1).border_color(t.border).bg(t.background)
+            .child(
+              h_flex().id("px-turn-meta-scroll").flex_1().min_w(0).h_full().gap(5).items_center().overflow_x_scrollbar()
+                .child(h_flex().flex_none().gap(4).items_center()
+                  .child(div().flex_none().text_size(10).text_color(t.muted).child(`${fileCount}f`))
+                  .children(PX.statChips(totalAdded, totalDeleted, t, c)))
+                .when(reviewedCount > 0, (e) => e.child(
+                  h_flex().id("px-reviewed-progress").h(18).px(5).gap(3).flex_none().items_center().rounded(4)
+                    .border_1()
+                    .when(allReviewed, (p) => p.bg(t.ansi2 + "22").border_color(t.ansi2 + "66").text_color(t.ansi2).font_semibold())
+                    .when(!allReviewed, (p) => p.bg(t.raised).border_color(t.border).text_color(t.muted))
+                    .text_size(9.5)
+                    .tooltip(allReviewed ? "All files in this view marked reviewed" : `${reviewedCount} of ${fileCount} files reviewed (press v to toggle)`)
+                    .child(svg(PX.icon("check")).size(10).flex_none())
+                    .child(`${reviewedCount}/${fileCount}`)
+                ))
+            )
+            .child(
+              h_flex().id("px-recent-sort").h(18).px(5).flex_none().items_center().rounded(4).cursor_pointer()
+                .border_1().border_color(t.border).bg(t.raised)
+                .text_size(9.5).text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Sort files: Alerts/Recent → CL / Path → Largest Δ (o)")
+                .on_click((_e, cx) => this.cycleRecentSort(cx))
+                .child(recentSortLabel(this.recentSort))
+            )
+        : null;
+      return { navBar, metaBar, metaHeight: metaBar ? 24 : 0 };
+    }
+
     const state = Recent.resolveTurnBarState({
       recentMode: this.recentMode,
       recentBusy: this.recentBusy,
@@ -4392,8 +4737,6 @@ export class Panel {
       : fileCount;
     const displayAdded = isSwitchingTurn ? 0 : totalAdded;
     const displayDeleted = isSwitchingTurn ? 0 : totalDeleted;
-    const { reviewedCount } = this.reviewedProgress();
-    const allReviewed = fileCount > 0 && reviewedCount === fileCount;
 
     let labelEl;
     if (isRange) {
@@ -4564,7 +4907,7 @@ export class Panel {
   }
 
   turnRow(item, t, c) {
-    const { turn, isSelected, inRange, rangeEdge, isLatest, reviewedCount, pickMode } = item;
+    const { turn, isSelected, inRange, rangeEdge, isLatest, sinceMarker, reviewedCount, pickMode } = item;
     const isLive = turn.status === "working";
     const isBlocked = turn.status === "blocked";
     const fileCount = Number(turn.file_count ?? 0);
@@ -4601,6 +4944,7 @@ export class Panel {
       ...(filesText ? [`Files: ${filesText}`] : ["No file edits recorded"]),
       metaParts.join(" · "),
       ...(reviewedCount > 0 && fileCount > 0 ? [`Reviewed: ${Math.min(reviewedCount, fileCount)}/${fileCount}`] : []),
+      ...(sinceMarker ? ["Included in active tracking marker"] : []),
       pickMode
         ? "Click to set range endpoint with current turn"
         : "Click to inspect · Right-click for range compare options",
@@ -4623,6 +4967,10 @@ export class Panel {
           .when(Boolean(rangeEdge), (e) => e.child(
             div().flex_none().px(4).py(0.5).rounded(4).bg(t.ansi4 + "24")
               .text_size(8.5).font_semibold().text_color(t.ansi4).child(rangeEdge)
+          ))
+          .when(Boolean(sinceMarker), (e) => e.child(
+            div().flex_none().px(4).py(0.5).rounded(4).bg(t.ansi2 + "20")
+              .text_size(8.5).font_semibold().text_color(t.ansi2).child("Tracked")
           ))
           .when(!rangeEdge && isLatest, (e) => e.child(
             div().flex_none().px(4).py(0.5).rounded(4).bg(t.raised).border_1().border_color(t.border)
@@ -4663,6 +5011,7 @@ export class Panel {
       anchorId: this.activeAnchorTurnId(),
       clFilter: this.recentClFilter,
       scopedFileKeysByTurn: this.buildScopedTurnFileKeys(),
+      trackingMarker: this.activeTrackingMarker(),
     });
     if (!model) return null;
     const {
@@ -4818,6 +5167,53 @@ export class Panel {
             .on_click((_e, cx) => this.setRecentWsScope(this.recentWsScope === "__all__" ? null : "__all__", cx))
             .child(this.recentWsScope === "__all__" ? "Auto workspace" : "Show all workspaces")
         ));
+
+    if (this.recentMode === "marker") {
+      const marker = this.activeTrackingMarker();
+      if (marker) {
+        const summary = Recent.formatMarkerSummary(marker);
+        const scopeSuffix = scopeSummary ? ` in ${scopeSummary}` : "";
+        return v_flex().p(12).gap(8)
+          .child(h_flex().gap(6).items_center()
+            .child(svg(PX.icon("check")).size(11).flex_none().text_color(t.ansi2))
+            .child(div().text_size(11.5).font_semibold().text_color(t.foreground)
+              .child(`Tracking active (${summary}) — no file changes yet${scopeSuffix}`)))
+          .child(div().text_size(10.5).text_color(t.dim)
+            .child("Edits and agent turns will accumulate here until you click Clear or Reset."))
+          .when(hasScope, (e) => e.child(renderScopeRecovery()))
+          .child(h_flex().gap(6).items_center()
+            .child(h_flex().id("px-track-empty-reset").h(22).px(8).items_center().rounded(5).cursor_pointer()
+              .bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.foreground)
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.startTrackingMarker(cx))
+              .child("Reset baseline"))
+            .child(h_flex().id("px-track-empty-clear").h(22).px(8).items_center().rounded(5).cursor_pointer()
+              .bg(t.ansi1 + "18").border_1().border_color(t.ansi1 + "55").text_size(10.5).font_semibold().text_color(t.ansi1)
+              .hover((s) => s.bg(t.ansi1 + "2c"))
+              .on_click((_e, cx) => this.clearTrackingMarker(cx))
+              .child("Clear marker"))
+            .child(h_flex().id("px-track-empty-turns").h(22).px(8).items_center().rounded(5).cursor_pointer()
+              .bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.muted)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => this.setRecentMode("last-turn", cx))
+              .child("View Turns")));
+      }
+      return v_flex().p(12).gap(8)
+        .child(div().text_size(11.5).text_color(t.muted).child("No active tracking marker"))
+        .child(div().text_size(10.5).text_color(t.dim)
+          .child("Place a baseline marker to accumulate diffs across multiple turns until you clear or reset it."))
+        .child(h_flex().gap(6).items_center()
+          .child(h_flex().id("px-track-empty-start").h(24).px(8).gap(4).items_center().rounded(5).cursor_pointer()
+            .bg(t.ansi2 + "22").border_1().border_color(t.ansi2 + "66").text_size(10.5).font_semibold().text_color(t.ansi2)
+            .hover((s) => s.bg(t.ansi2 + "33"))
+            .on_click((_e, cx) => this.startTrackingMarker(cx))
+            .child("Start tracking (m)"))
+          .child(h_flex().id("px-track-empty-turns").h(22).px(8).items_center().rounded(5).cursor_pointer()
+            .bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => this.setRecentMode("last-turn", cx))
+            .child("View Turns")));
+    }
 
     if (this.recentMode === "last-turn") {
       const turnRange = data?.turn_range ?? null;

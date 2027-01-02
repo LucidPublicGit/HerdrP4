@@ -49,6 +49,10 @@ pub struct FileDiffArgs {
     #[arg(long)]
     pub since_ms: Option<i64>,
 
+    /// Diff against the workspace's active tracking marker (`px checkpoint --event mark`)
+    #[arg(long)]
+    pub since_marker: bool,
+
     /// Inspect shelved diff from a specific changelist (`p4 describe -S -du <cl>`)
     #[arg(long)]
     pub shelved: Option<i64>,
@@ -1132,13 +1136,26 @@ pub fn cmd_file_diff(ctx: &AppContext, args: FileDiffArgs) -> Result<i32> {
         ));
     }
 
+    if args.shelved.is_some()
+        && (args.since_turn.is_some()
+            || args.from_turn.is_some()
+            || args.to_turn.is_some()
+            || args.since_ms.is_some()
+            || args.since_marker)
+    {
+        return Err(anyhow!(
+            "--shelved cannot be combined with --since-turn, --from-turn, --to-turn, --since-ms, or --since-marker"
+        ));
+    }
+
     let ws = ctx.resolve_workspace()?;
     let result = if args.since_turn.is_some()
         || args.from_turn.is_some()
         || args.to_turn.is_some()
         || args.since_ms.is_some()
+        || args.since_marker
     {
-        crate::recent::compute_recent_file_diff_with_range(
+        crate::recent::compute_recent_file_diff_with_marker(
             &ctx.store,
             ctx.runner(),
             &ws,
@@ -1148,6 +1165,7 @@ pub fn cmd_file_diff(ctx: &AppContext, args: FileDiffArgs) -> Result<i32> {
             args.from_turn,
             args.to_turn,
             args.since_ms,
+            args.since_marker,
             args.limit,
         )?
     } else if let Some(ref depot) = args.depot {
@@ -1752,6 +1770,7 @@ mod tests {
                     from_turn: Some(t1.id),
                     to_turn: Some(t2.id),
                     since_ms: None,
+                    since_marker: false,
                     shelved: None,
                     limit: 1500,
                 }
@@ -1770,11 +1789,68 @@ mod tests {
                 from_turn: Some(t1.id),
                 to_turn: Some(t2.id),
                 since_ms: None,
+                since_marker: false,
                 shelved: None,
                 limit: 1500,
             },
         )
         .unwrap_err();
         assert!(err.to_string().contains("--since-turn cannot be combined"));
+
+        // Conflicting --since-marker + --since-turn and --shelved + --since-marker error cleanly
+        let err_m1 = cmd_file_diff(
+            &ctx,
+            FileDiffArgs {
+                depot: None,
+                rel_path: Some("Source/Combat.cpp".into()),
+                since_turn: Some(t1.id),
+                from_turn: None,
+                to_turn: None,
+                since_ms: None,
+                since_marker: true,
+                shelved: None,
+                limit: 1500,
+            },
+        )
+        .unwrap_err();
+        assert!(err_m1.to_string().contains("--since-marker cannot be combined"));
+
+        let err_m2 = cmd_file_diff(
+            &ctx,
+            FileDiffArgs {
+                depot: Some("//depot/Game/Source/Combat.cpp".into()),
+                rel_path: None,
+                since_turn: None,
+                from_turn: None,
+                to_turn: None,
+                since_ms: None,
+                since_marker: true,
+                shelved: Some(100),
+                limit: 1500,
+            },
+        )
+        .unwrap_err();
+        assert!(err_m2.to_string().contains("--shelved cannot be combined"));
+
+        // Active marker + cmd_file_diff --since-marker exits 0
+        let _ = crate::recent::record_tracking_marker(&ctx.store, &ws, &[], Some("t1"), "", t2.started_at_ms + 5_000).unwrap();
+        assert_eq!(
+            cmd_file_diff(
+                &ctx,
+                FileDiffArgs {
+                    depot: None,
+                    rel_path: Some("Source/Combat.cpp".into()),
+                    since_turn: None,
+                    from_turn: None,
+                    to_turn: None,
+                    since_ms: None,
+                    since_marker: true,
+                    shelved: None,
+                    limit: 1500,
+                }
+            )
+            .unwrap(),
+            EXIT_OK
+        );
     }
 }

@@ -6234,18 +6234,21 @@ function extractRustBraceBlock(source, signatureRegex, label) {
   assert.fail(`unterminated brace block for Rust ${label}`);
 }
 
-test("Cross-language Rust ↔ JS provenance contract: src/recent/mod.rs baseline sources match Recent.CANONICAL_BASIS_SOURCES 1-to-1", () => {
+test("Cross-language Rust ↔ JS provenance contract: src/recent/mod.rs & marker.rs baseline sources match Recent.CANONICAL_BASIS_SOURCES 1-to-1", () => {
   const rustSrc = fs.readFileSync(path.resolve(__dirname, "../src/recent/mod.rs"), "utf8");
+  const markerSrc = fs.readFileSync(path.resolve(__dirname, "../src/recent/marker.rs"), "utf8");
   const fnTargets = [
-    ["resolve_baseline_for_turn_cached", /\bfn\s+resolve_baseline_for_turn_cached\s*\(/],
-    ["resolve_baseline_for_since_ms", /\bfn\s+resolve_baseline_for_since_ms\s*\(/],
-    ["resolve_p4_have_baseline", /\bfn\s+resolve_p4_have_baseline\s*\(/],
-    ["compute_recent_file_diff", /\bpub\s+fn\s+compute_recent_file_diff\s*\(/],
+    ["resolve_baseline_for_turn_cached", rustSrc, /\bfn\s+resolve_baseline_for_turn_cached\s*\(/],
+    ["resolve_baseline_for_since_ms", rustSrc, /\bfn\s+resolve_baseline_for_since_ms\s*\(/],
+    ["resolve_p4_have_baseline", rustSrc, /\bfn\s+resolve_p4_have_baseline\s*\(/],
+    ["compute_recent_file_diff_full", rustSrc, /\bfn\s+compute_recent_file_diff_full\s*\(/],
+    ["baseline_from_marker_baseline_rec", markerSrc, /\bfn\s+baseline_from_marker_baseline_rec\s*\(/],
+    ["resolve_marker_file_baseline", markerSrc, /\bfn\s+resolve_marker_file_baseline\s*\(/],
   ];
 
   const rustSources = new Set();
-  for (const [name, sig] of fnTargets) {
-    const body = extractRustBraceBlock(rustSrc, sig, name);
+  for (const [name, src, sig] of fnTargets) {
+    const body = extractRustBraceBlock(src, sig, name);
     for (const m of body.matchAll(/\bsource\s*:\s*"([a-z0-9_]+)"\.to_string\(\)/g)) {
       rustSources.add(m[1]);
     }
@@ -6260,8 +6263,8 @@ test("Cross-language Rust ↔ JS provenance contract: src/recent/mod.rs baseline
   assert.equal(Object.isFrozen(Recent.CANONICAL_BASIS_SOURCES), true, "CANONICAL_BASIS_SOURCES must be frozen");
   assert.deepEqual(
     sortedRust,
-    ["hook_pre", "new_file", "p4_have", "prior_rev", "turn_start"],
-    "expected exact 5 canonical baseline sources from src/recent/mod.rs",
+    ["hook_pre", "marker_start", "new_file", "p4_have", "prior_rev", "turn_start"],
+    "expected exact 6 canonical baseline sources from src/recent/mod.rs and src/recent/marker.rs",
   );
   assert.deepEqual(
     sortedJs,
@@ -9442,4 +9445,279 @@ test("GPUI diff.js R3: Wide Diff toolbar uses scrollable controls container and 
     collectNodeText(emptyTurnTree).join(" ").includes("No changed files in Turn #2"),
     "Wide Diff empty prompt must explain 0-edit active turn instead of generic prompt"
   );
+});
+
+test("Tracking Marker: px.js, recent.js, panel.js Start/Reset/Clear lifecycle, Esc persistence, timeline Tracked badge, and Wide Diff parity", async () => {
+  const now = Date.now();
+
+  // 1. px.js: sendCheckpoint mark/clear-mark, fetchFileDiff --since-marker, makeDiffCacheKey cache-busting on Reset
+  const execCalls = [];
+  const pxEnv = loadPxModule({
+    exec: async (cmd, args) => {
+      execCalls.push({ cmd, args });
+      return { code: 0, stdout: JSON.stringify({ recorded: true, event: args[args.indexOf("--event") + 1] ?? "ok", lines: [] }), stderr: "" };
+    },
+  });
+  const ck1 = pxEnv.makeDiffCacheKey("", "ws-1", "//depot/Game/A.cpp", "Game/A.cpp", null, { sinceMarker: true, markerStartedAtMs: 1000 });
+  const ck2 = pxEnv.makeDiffCacheKey("", "ws-1", "//depot/Game/A.cpp", "Game/A.cpp", null, { sinceMarker: true, markerStartedAtMs: 2000 });
+  assert.notEqual(ck1, ck2, "Resetting tracking marker must produce a distinct diff cache key");
+  await pxEnv.sendCheckpoint({ cwd: "/ws", on: null }, { event: "mark", workspace: "ws-1", label: "sprint" });
+  assert.ok(execCalls[0].args.includes("--event") && execCalls[0].args.includes("mark"));
+  assert.ok(execCalls[0].args.includes("--workspace") && execCalls[0].args.includes("ws-1"));
+  assert.ok(execCalls[0].args.includes("--label") && execCalls[0].args.includes("sprint"));
+  await pxEnv.sendCheckpoint({ cwd: "/ws", on: null }, { event: "clear-mark", allWorkspaces: true });
+  assert.ok(execCalls[1].args.includes("clear-mark") && execCalls[1].args.includes("--all-workspaces"));
+  await pxEnv.fetchFileDiff({ cwd: "/ws", on: null }, "ws-1", "//depot/Game/A.cpp", 1500, null, { sinceMarker: true, markerStartedAtMs: 1000, relPath: "Game/A.cpp" });
+  assert.ok(execCalls[2].args.includes("--since-marker"), "fetchFileDiff must emit --since-marker");
+
+  // 2. recent.js: marker labels, provenance, isTurnSinceMarker, and timeline badge
+  assert.equal(Recent.MODE_LABELS.marker, "Tracked");
+  assert.equal(Recent.formatBasisLabel("marker"), "Tracked");
+  assert.equal(Recent.formatBasisLabel({ sinceMarker: true }), "Tracked");
+  const markerProv = Recent.formatBasisProvenance({
+    meta: { basis_label: "Tracked (marker_start)" },
+    selBasis: { isMarker: true, markerTurnsSince: 3, label: "Tracked" },
+    isOpened: true,
+    showingRecent: true,
+  });
+  assert.equal(markerProv.shortLabel, "Marker snapshot");
+  assert.equal(markerProv.comparisonText, "Tracking marker → Working copy (3 turns)");
+  assert.equal(markerProv.isFallback, false);
+  const markerObj = { workspace_id: "ws-1", workspace_name: "agent-combat", started_at_ms: now - 120_000, label: "", turns_since: 2, baseline_file_count: 2, active_workspace_count: 1 };
+  assert.equal(Recent.isTurnSinceMarker({ started_at_ms: now - 60_000, ended_at_ms: now - 30_000, status: "done" }, markerObj), true);
+  assert.equal(Recent.isTurnSinceMarker({ started_at_ms: now - 240_000, ended_at_ms: now - 180_000, status: "done" }, markerObj), false);
+  assert.match(Recent.formatMarkerSummary(markerObj, now), /2 turns/);
+
+  // 3. panel.js + diff.js: full Start -> edit -> Esc (preserves marker!) -> Turns timeline badge -> Reset -> Clear flow
+  const turns = [
+    { id: 30, logical_turn: 3, status: "done", is_live: false, file_count: 1, added_total: 4, deleted_total: 0, cl_number: "100", agent_name: "claude", terminal_id: "t1", started_at_ms: now - 60_000, ended_at_ms: now - 20_000, materialized_at_ms: now - 15_000, files_preview: ["Combat.cpp"] },
+    { id: 10, logical_turn: 1, status: "done", is_live: false, file_count: 1, added_total: 2, deleted_total: 0, cl_number: "100", agent_name: "claude", terminal_id: "t1", started_at_ms: now - 300_000, ended_at_ms: now - 240_000, materialized_at_ms: now - 230_000, files_preview: ["Old.cpp"] },
+  ];
+  let activeMarker = null;
+  let markerFiles = [];
+  const checkpointCalls = [];
+  const sharedState = new Map();
+  const env = loadPanelModule({
+    sharedState,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    panes: [{ pane: "p1", tab: "t-1", cwd: "/work/ws-1", terminal: "t1" }],
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 3, cwd: "/work/ws-1" }],
+    fetchTree: async () => ({
+      generated_at: new Date(now).toISOString(),
+      cached: false,
+      workspaces: [{
+        workspace_id: "ws-1", name: "agent-combat", p4client: "dev_combat", role: "worker",
+        root_path: "/work/ws-1", opened_total: 1,
+        changelists: [{
+          change: "100", cl_number: 100, description: "Combat", status: "pending", shelved: false, shelved_count: 0,
+          files: [{ depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp", action: "edit", file_type: "text", have_rev: 1, head_rev: 1 }],
+        }],
+      }],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    sendCheckpoint: async (_target, opts) => {
+      checkpointCalls.push(opts);
+      if (opts.event === "mark") {
+        const started = activeMarker ? activeMarker.started_at_ms + 50_000 : now - 120_000;
+        activeMarker = {
+          workspace_id: "ws-1", workspace_name: "agent-combat", started_at_ms: started,
+          label: opts.label || "", anchor_turn_id: 10, anchor_logical_turn: 1,
+          turns_since: markerFiles.length > 0 ? 1 : 0, baseline_file_count: 1, active_workspace_count: 1,
+        };
+        return { recorded: true, event: "mark", workspace_id: "ws-1", workspace_count: 1, files_snapshotted: 1, marker: activeMarker };
+      }
+      if (opts.event === "clear-mark") {
+        activeMarker = null;
+        markerFiles = [];
+        return { recorded: true, event: "clear-mark", cleared: true, cleared_count: 1 };
+      }
+      return { recorded: true };
+    },
+    fetchRecent: async (_target, opts) => {
+      if (opts.window === "marker") {
+        return {
+          generated_at: new Date(now).toISOString(),
+          window: "marker",
+          effective_window: "marker",
+          fallback_note: activeMarker ? null : "No active tracking marker",
+          workspace_id: "ws-1",
+          workspace_name: "agent-combat",
+          turn: null,
+          turn_range: null,
+          tracking_marker: activeMarker,
+          available_turns: turns,
+          available_cls: [],
+          files: activeMarker ? markerFiles : [],
+        };
+      }
+      return {
+        generated_at: new Date(now).toISOString(),
+        window: "last-turn",
+        effective_window: "last-turn",
+        fallback_note: null,
+        workspace_id: "ws-1",
+        workspace_name: "agent-combat",
+        turn: turns[0],
+        turn_range: null,
+        tracking_marker: activeMarker,
+        available_turns: turns,
+        available_cls: [],
+        files: [],
+      };
+    },
+  });
+
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  // Initially inactive: mode strip displays #px-track-start ("Track")
+  let tree = panel.render(cx);
+  const startBtn = findNodeById(tree, "px-track-start");
+  assert.ok(startBtn, "expected #px-track-start button when no tracking marker is active");
+  startBtn._onClick({}, cx);
+  await cx.flush();
+  assert.equal(checkpointCalls.at(-1).event, "mark");
+  assert.equal(panel.recentMode, "marker");
+
+  // Reassuring empty state right after Start + #px-track-bar with Reset & Clear
+  tree = panel.render(cx);
+  assert.ok(findNodeById(tree, "px-track-bar"), "expected #px-track-bar in marker mode");
+  assert.ok(findNodeById(tree, "px-track-reset"), "expected #px-track-reset button");
+  assert.ok(findNodeById(tree, "px-track-clear"), "expected #px-track-clear button");
+  assert.ok(collectNodeText(tree).join(" ").includes("no file changes yet"));
+
+  // Simulate post-marker file edit -> refresh -> Wide Diff sync shows #pxd-marker-badge + Marker snapshot!
+  markerFiles = [{
+    workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+    depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp", action: "edit",
+    cl: "100", is_opened: true, is_binary: false, added: 3, deleted: 0,
+    modified_at_ms: now - 5_000, baseline_source: "marker_start",
+    diff: { lines: ["@@ -1,1 +1,4 @@", " int a = 1;", "+int m1 = 2;"], truncated: false, note: null, diff_basis: "marker", basis_label: "Tracked (marker_start)" },
+  }];
+  activeMarker = { ...activeMarker, turns_since: 1 };
+  panel.refreshRecent(cx, true);
+  await cx.flush();
+  assert.equal(panel.recentRows.length, 1);
+  const availBasis = panel.availableRecentBasis(panel.recentRows[0]);
+  assert.equal(availBasis.sinceMarker, true);
+
+  const diffEnv = loadDiffModule({
+    sharedState,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    panes: [{ pane: "p-diff", tab: "t-1", mod: "perforce-sidecar" }],
+    props: { view: "diff", space: "sp-1", on: null },
+  });
+  const diffPane = new diffEnv.DiffPane();
+  diffPane.init(cx);
+  diffPane.render(cx);
+  await cx.flush();
+  const diffTree = diffPane.render(cx);
+  assert.ok(findNodeById(diffTree, "pxd-marker-badge"), "Wide Diff Pane must show #pxd-marker-badge in marker mode");
+  assert.match(collectNodeText(findNodeById(diffTree, "pxd-marker-badge")).join(" "), /Tracked · 1 turn/);
+  assert.equal(collectNodeText(findNodeById(diffTree, "pxd-provenance")).join(""), "Marker snapshot");
+
+  // Esc unwinds diff -> returns to All CLs WITHOUT clearing the active tracking marker!
+  panel.key({ key: "escape" }, cx); // close diff
+  panel.key({ key: "escape" }, cx); // exit marker -> All CLs
+  await cx.flush();
+  assert.equal(panel.recentMode, "all");
+  assert.ok(panel.activeTrackingMarker(), "Esc must NEVER destroy an active tracking marker");
+  tree = panel.render(cx);
+  assert.ok(findNodeById(tree, "px-mode-marker"), "Active Tracked mode pill must stay visible in All CLs");
+
+  // In Turns mode with inline timeline open, post-marker Turn #3 gets 'Tracked' badge while pre-marker Turn #1 does not
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+  panel.turnListOpen = true;
+  tree = panel.render(cx);
+  const turnVlist = findAllNodes(tree, (n) => n._tag === "v_virtual_list" && n._id === "px-turn-list")[0];
+  const renderedRows = turnVlist._renderRange({ start: 0, end: 2 });
+  assert.ok(collectNodeText(renderedRows[0]).join(" ").includes("Tracked"), "post-marker turn must show Tracked badge in Turn Timeline");
+  assert.equal(collectNodeText(renderedRows[1]).join(" ").includes("Tracked"), false, "pre-marker turn must not show Tracked badge");
+
+  // Press `m` -> jumps back to Tracked view; click Reset -> sends mark; press `M` (Shift+m) -> clears marker & returns to Turns!
+  panel.key({ key: "m" }, cx);
+  await cx.flush();
+  assert.equal(panel.recentMode, "marker");
+
+  const prevStartMs = activeMarker.started_at_ms;
+  tree = panel.render(cx);
+  findNodeById(tree, "px-track-reset")._onClick({}, cx);
+  await cx.flush();
+  assert.ok(activeMarker.started_at_ms > prevStartMs, "Reset must advance marker started_at_ms");
+
+  panel.key({ key: "M" }, cx);
+  await cx.flush();
+  assert.equal(checkpointCalls.at(-1).event, "clear-mark");
+  assert.equal(panel.activeTrackingMarker(), null);
+  assert.equal(panel.recentMode, "last-turn", "Clearing active marker while viewing Tracked mode must return to Turns");
+
+  // 4. Regression: revisiting cached historical Turn #1 in turnCache MUST NOT resurrect cleared marker or hide active marker
+  const cacheKey10 = panel.turnCacheKey(10);
+  panel.turnCache.set(cacheKey10, {
+    _scopeSig: panel.recentScopeSig(),
+    turn: turns[1],
+    available_turns: turns,
+    available_cls: [],
+    tracking_marker: { workspace_id: "ws-1", workspace_name: "agent-combat", started_at_ms: now - 99_000, label: "stale", turns_since: 1, baseline_file_count: 1, active_workspace_count: 1 },
+    files: [],
+  });
+  panel.selectTurnById(10, cx);
+  assert.equal(panel.activeTrackingMarker(), null, "cached historical turn must NEVER resurrect a cleared tracking marker");
+  assert.equal(panel.recentData.tracking_marker, null, "merged cached payload must reflect live cleared marker state");
+
+  // 5. Regression: switching into rolling 15m window preserves active trackingMarker with zero pill flicker
+  panel.startTrackingMarker(cx);
+  await cx.flush();
+  assert.ok(panel.activeTrackingMarker());
+  panel.setRecentMode("15m", cx);
+  assert.ok(panel.activeTrackingMarker(), "switching to rolling 15m window must preserve activeTrackingMarker while fetch is in flight");
+  tree = panel.render(cx);
+  assert.ok(findNodeById(tree, "px-mode-marker"), "Tracked pill must not flicker back to Track while switching to rolling 15m");
+  await cx.flush();
+
+  // 6. Regression: background poll in marker mode refreshes inline diff when file edited manually on disk
+  panel.setRecentMode("marker", cx);
+  await cx.flush();
+  markerFiles = [{
+    workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+    depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp", action: "edit",
+    cl: "100", is_opened: true, is_binary: false, added: 1, deleted: 0,
+    modified_at_ms: now - 2_000, baseline_source: "marker_start",
+    diff: { lines: ["@@ -1,1 +1,2 @@", " int a = 1;", "+int manual_v1 = 1;"], truncated: false, note: null, diff_basis: "marker", basis_label: "Tracked (marker_start)" },
+  }];
+  panel.refreshRecent(cx, true);
+  await cx.flush();
+  assert.ok(panel.diff.rows.some((r) => r.text?.includes("manual_v1")));
+  // Now file changes on disk and background poll (force=false) returns updated inline diff under same marker started_at_ms
+  markerFiles = [{
+    ...markerFiles[0],
+    added: 2,
+    diff: { lines: ["@@ -1,1 +1,3 @@", " int a = 1;", "+int manual_v1 = 1;", "+int manual_v2 = 2;"], truncated: false, note: null, diff_basis: "marker", basis_label: "Tracked (marker_start)" },
+  }];
+  panel.refreshRecent(cx, false);
+  await cx.flush();
+  assert.ok(panel.diff.rows.some((r) => r.text?.includes("manual_v2")), "background poll in marker mode must refresh inline diff on manual disk edits");
+
+  // 7. Regression: multi-workspace Auto scope without latched agent clears ALL workspaces (allWorkspaces: true)
+  panel.tree = {
+    ...panel.tree,
+    workspaces: [
+      panel.tree.workspaces[0],
+      { workspace_id: "ws-2", name: "agent-tools", p4client: "dev_tools", role: "worker", root_path: "/work/ws-2", opened_total: 0, changelists: [] },
+    ],
+  };
+  panel.activeAgent = null;
+  panel.activeWsId = null;
+  panel.recentWsScope = null;
+  panel.clearTrackingMarker(cx);
+  await cx.flush();
+  assert.equal(checkpointCalls.at(-1).event, "clear-mark");
+  assert.equal(checkpointCalls.at(-1).allWorkspaces, true, "multi-ws Auto clear with no latched workspace must pass allWorkspaces: true");
 });

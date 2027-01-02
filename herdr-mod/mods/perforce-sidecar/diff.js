@@ -32,7 +32,9 @@ const EMPTY_DATA = Object.freeze({
 const selKey = (sel) => {
   if (!sel) return null;
   const b = sel.diffBasis;
-  const basisPart = b ? `${b.mode ?? ""}:${b.turnId ?? ""}:${b.fromTurn ?? ""}:${b.toTurn ?? ""}:${b.sinceMs ?? ""}` : "";
+  const basisPart = b
+    ? `${b.mode ?? ""}:${b.sinceMarker ? `marker:${b.markerStartedAtMs ?? ""}` : `${b.turnId ?? ""}:${b.fromTurn ?? ""}:${b.toTurn ?? ""}:${b.sinceMs ?? ""}`}`
+    : "";
   return `${sel.on ?? ""}|${sel.workspaceId}|${sel.depot ?? ""}|${sel.rel ?? ""}|${sel.shelvedCl ?? ""}|${basisPart}`;
 };
 
@@ -219,7 +221,7 @@ export class DiffPane {
 
   hasRecentBasis(sel) {
     const b = sel?.diffBasis;
-    return Boolean(b && (b.turnId != null || b.fromTurn != null || b.sinceMs != null));
+    return Boolean(b && (b.sinceMarker || b.turnId != null || b.fromTurn != null || b.sinceMs != null));
   }
 
   effectiveBasisMode(sel) {
@@ -297,7 +299,7 @@ export class DiffPane {
       { label: "Older / newer turn", shortcut: ", / ." },
       { label: "Jump to latest turn", shortcut: "0" },
       { header: true, label: "Diff & Review" },
-      { label: "Toggle diff basis (Delta / P4 Have)", shortcut: "d" },
+      { label: "Toggle diff basis (Turn / Tracked / Range vs P4 Have)", shortcut: "d" },
       { label: "Unified / Split view", shortcut: "u / s" },
       { label: "Mark / unmark file reviewed", shortcut: "v" },
       { header: true, label: "Display & Refresh" },
@@ -472,17 +474,23 @@ export class DiffPane {
     const useRecent = this.hasRecentBasis(sel) && effBasis !== "p4_have";
     let basisArg = null;
     if (useRecent) {
-      basisArg = sel.diffBasis.fromTurn != null
+      basisArg = sel.diffBasis.sinceMarker
         ? {
-            fromTurn: sel.diffBasis.fromTurn,
-            ...(sel.diffBasis.toTurn != null ? { toTurn: sel.diffBasis.toTurn } : {}),
+            sinceMarker: true,
+            markerStartedAtMs: sel.diffBasis.markerStartedAtMs ?? null,
             relPath: sel.diffBasis.relPath || sel.rel || null,
           }
-        : {
-            sinceTurn: sel.diffBasis.turnId ?? null,
-            sinceMs: sel.diffBasis.sinceMs ?? null,
-            relPath: sel.diffBasis.relPath || sel.rel || null,
-          };
+        : sel.diffBasis.fromTurn != null
+          ? {
+              fromTurn: sel.diffBasis.fromTurn,
+              ...(sel.diffBasis.toTurn != null ? { toTurn: sel.diffBasis.toTurn } : {}),
+              relPath: sel.diffBasis.relPath || sel.rel || null,
+            }
+          : {
+              sinceTurn: sel.diffBasis.turnId ?? null,
+              sinceMs: sel.diffBasis.sinceMs ?? null,
+              relPath: sel.diffBasis.relPath || sel.rel || null,
+            };
     } else if (!sel.depot && sel.rel) {
       basisArg = { relPath: sel.rel };
     }
@@ -830,12 +838,17 @@ export class DiffPane {
           ? "default CL"
           : `CL #${rawClFilter}`)
       : "");
-    const showRange = Boolean(recentBasisActive && effectiveSelBasis?.isRange);
+    const showMarker = Boolean(recentBasisActive && (effectiveSelBasis?.isMarker || effectiveSelBasis?.sinceMarker));
+    const markerTurnsSince = Number(effectiveSelBasis?.markerTurnsSince ?? 0);
+    const markerBadgeText = Number.isFinite(markerTurnsSince) && markerTurnsSince > 0
+      ? `Tracked · ${markerTurnsSince} turn${markerTurnsSince === 1 ? "" : "s"}`
+      : "Tracked";
+    const showRange = Boolean(recentBasisActive && !showMarker && effectiveSelBasis?.isRange);
     const rangeTurnsCount = Number(effectiveSelBasis?.rangeTurnCount ?? 0);
     const rangeBadgeText = rangeTurnsCount > 1 ? `Range · ${rangeTurnsCount} turns` : "Range";
-    const showHistorical = Boolean(recentBasisActive && prov.isHistorical && !showRange);
-    const showLiveWorking = Boolean(recentBasisActive && !prov.isHistorical && turnStatus === "working");
-    const showLiveBlocked = Boolean(recentBasisActive && !prov.isHistorical && turnStatus === "blocked");
+    const showHistorical = Boolean(recentBasisActive && !showMarker && prov.isHistorical && !showRange);
+    const showLiveWorking = Boolean(recentBasisActive && !showMarker && !prov.isHistorical && turnStatus === "working");
+    const showLiveBlocked = Boolean(recentBasisActive && !showMarker && !prov.isHistorical && turnStatus === "blocked");
     const historicalText = turnPosition
       ? `Historical (${turnPosition}) · frozen at turn end`
       : "Historical · frozen at turn end";
@@ -853,6 +866,13 @@ export class DiffPane {
           .text_size(10).font_semibold().text_color(t.ansi4)
           .tooltip(`Active scope: ${scopeBadgeText}`)
           .child(div().min_w(0).truncate().child(scopeBadgeText))
+      ))
+      .when(showMarker, (e) => e.child(
+        h_flex().id("pxd-marker-badge").flex_none().h(18).px(6).gap(4).items_center().rounded(4)
+          .bg(t.ansi2 + "22").text_size(10).font_semibold().text_color(t.ansi2)
+          .tooltip("Cumulative diff against active Start/Clear tracking marker")
+          .child(svg(PX.icon("check")).size(10).flex_none())
+          .child(markerBadgeText)
       ))
       .when(showRange, (e) => e.child(
         h_flex().id("pxd-range-badge").flex_none().h(18).px(6).gap(4).items_center().rounded(4)
@@ -896,15 +916,24 @@ export class DiffPane {
 
   renderEmptyPrompt(t) {
     const nav = this.navState();
+    const emptyMarker = Boolean(nav && nav.mode === "marker" && nav.total === 0);
     const emptyTurn = Boolean(nav && nav.mode === "last-turn" && nav.total === 0 && nav.turnLabel);
-    const title = emptyTurn
-      ? `No changed files in ${nav.turnLabel}`
-      : "Select any file in the P4 Sidecar panel to inspect its diff";
-    const sub = emptyTurn
-      ? "Use , / . to step turns, 0 to jump to Latest, or pick another turn in the P4 Sidecar panel"
-      : "Supports Unified & Split (u / s), hunks ([ / ]), files (j / k), basis (d), reviewed (v), CVD (c), and help (?)";
+    const title = emptyMarker
+      ? (nav.markerActive
+        ? `Tracking active — no changes since marker`
+        : "No active tracking marker")
+      : emptyTurn
+        ? `No changed files in ${nav.turnLabel}`
+        : "Select any file in the P4 Sidecar panel to inspect its diff";
+    const sub = emptyMarker
+      ? (nav.markerActive
+        ? "Edits and agent turns will accumulate here until you click Clear or Reset in the P4 Sidecar panel"
+        : "Click Track (m) in the P4 Sidecar panel to set a tracking baseline")
+      : emptyTurn
+        ? "Use , / . to step turns, 0 to jump to Latest, or pick another turn in the P4 Sidecar panel"
+        : "Supports Unified & Split (u / s), hunks ([ / ]), files (j / k), basis (d), reviewed (v), CVD (c), and help (?)";
     return v_flex().size_full().items_center().justify_center().p(24).gap(8)
-      .child(svg(PX.icon(emptyTurn ? "clock" : "perforce")).size(24).text_color(t.dim))
+      .child(svg(PX.icon(emptyMarker || emptyTurn ? "clock" : "perforce")).size(24).text_color(emptyMarker && nav.markerActive ? t.ansi2 : t.dim))
       .child(div().text_size(13).font_semibold().text_color(t.muted).child(title))
       .child(div().text_size(11.5).text_color(t.dim).child(sub));
   }

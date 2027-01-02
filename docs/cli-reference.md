@@ -316,6 +316,7 @@ px file-diff [OPTIONS]
 | `--from-turn <TURN_ID>` | — | Start of a multi-turn range diff (inclusive; baseline taken at the start of this turn). |
 | `--to-turn <TURN_ID>` | — | End of a multi-turn range diff (inclusive; defaults to working copy when omitted). |
 | `--since-ms <EPOCH_MS>` | — | Diff against the baseline captured at or before a specific Unix epoch millisecond timestamp. |
+| `--since-marker` | `false` | Diff against the workspace's active persistent tracking marker (`px checkpoint --event mark`). |
 | `--shelved <CL>` | — | Inspect shelved diff from a specific changelist (`p4 describe -S -du <cl>`). |
 | `--limit <LINES>` | `1500` | Maximum number of diff lines to emit (`0` disables truncation). |
 
@@ -328,9 +329,12 @@ px file-diff -w ws-agent-combat --rel-path Game/Source/Player/PlayerCharacter.h 
 
 # Cumulative multi-turn range diff (Turn #10 start -> Turn #12 end; omit --to-turn for working copy)
 px file-diff -w ws-agent-combat --rel-path Game/Source/Player/PlayerCharacter.h --from-turn 10 --to-turn 12
+
+# Cumulative diff against active Start/Clear tracking marker
+px file-diff -w ws-agent-combat --rel-path Game/Source/Player/PlayerCharacter.h --since-marker
 ```
 
-*(Flag rules: `--since-turn` cannot be combined with `--from-turn` / `--to-turn`, and `--to-turn` requires `--from-turn`.)*
+*(Flag rules: `--since-turn` cannot be combined with `--from-turn` / `--to-turn`; `--to-turn` requires `--from-turn`; `--since-marker` and `--shelved` cannot be combined with other basis flags.)*
 
 ---
 
@@ -441,7 +445,7 @@ px deny a1b2c3d4 --note "Shelve for review first; do not submit directly"
 ### Recent & Turn Tracking
 
 #### `px checkpoint`
-Record an agent turn boundary (`start`, `end`, or `tick`) in SQLite for turn-scoped diff tracking. Fails open (exits `0` with `recorded: false`) when recent tracking is disabled or outside a registered workspace.
+Record an agent turn boundary (`start`, `end`, `tick`) or manage a persistent user tracking marker (`mark`, `clear-mark`) in SQLite for turn-scoped and marker-scoped diff tracking. Fails open (exits `0` with `recorded: false`) when recent tracking is disabled or outside a registered workspace.
 
 ```text
 px checkpoint [OPTIONS]
@@ -450,15 +454,19 @@ px checkpoint [OPTIONS]
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--terminal <ID>` | `HC_TERMINAL_ID` or `"default"` | Herdr terminal ID. |
-| `--event <EVENT>` | `tick` | Lifecycle event: `start`, `end`, or `tick`. |
+| `--event <EVENT>` | `tick` | Lifecycle event: `start`, `end`, `tick`, `mark` (start/reset tracking marker), or `clear-mark`. |
 | `--turn <NUM>` | `0` | Raw agent turn counter. |
 | `--state <STATE>` | `"working"` (`start`), `"done"` (`end`) | Turn state label (e.g., `working`, `blocked`, `done`). |
 | `--agent <NAME>` | `PX_AGENT_NAME` / `CLAUDE_AGENT_NAME` / `CODEX_AGENT_NAME` / `agent` | Agent name metadata. |
 | `--cwd <PATH>` | current directory | Working directory used to resolve the registered workspace. |
+| `--label <TEXT>` | — | Optional short label attached to a tracking marker (`--event mark`). |
+| `--all-workspaces` | `false` | Apply `--event mark` or `--event clear-mark` across all registered workspaces. |
 
 ```sh
 px checkpoint --event start --turn 1 --terminal t1 --agent claude-code
 px checkpoint --event end --turn 1 --state done --terminal t1 --agent claude-code
+px checkpoint --event mark --label "sprint-review"
+px checkpoint --event clear-mark
 ```
 
 ---
@@ -494,7 +502,7 @@ px recent [OPTIONS]
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--terminal <ID>` | all terminals | Filter by Herdr terminal ID. |
-| `--window <MODE>` | `last-turn` | Window mode: `last-turn`, `live`, `5m`, `15m`, `1h`, or `all`. |
+| `--window <MODE>` | `last-turn` | Window mode: `last-turn`, `live`, `marker`, `5m`, `15m`, `1h`, or `all`. |
 | `--turn-id <ID>` | — | Inspect a specific logical turn ID from `agent_turns`. |
 | `--from-turn <ID>` | — | Start of a multi-turn range (inclusive; baseline taken at the start of this turn). |
 | `--to-turn <ID>` | — | End of a multi-turn range (inclusive; defaults to the latest turn / working copy when omitted). |
@@ -511,6 +519,9 @@ px recent -w ws-agent-combat --cl 101 --window last-turn --include-diffs --json
 
 # Net cumulative changes across a multi-turn range (omit --to-turn to compare through latest)
 px recent -w ws-agent-combat --from-turn 10 --to-turn 12 --include-diffs
+
+# Cumulative changes since your active Start/Clear tracking marker
+px recent -w ws-agent-combat --window marker --include-diffs
 ```
 
 *(Flag rules: `--turn-id` cannot be combined with `--from-turn` / `--to-turn`, and `--to-turn` requires `--from-turn`.)*

@@ -2,8 +2,9 @@ use crate::cli::{AppContext, EXIT_OK};
 use crate::config::{is_windows_path, HerdrContext};
 use crate::recent::{
     build_recent_report_with_options, normalize_rel_path, now_ms, record_hook_edit,
-    record_turn_end_with_budget, record_turn_start_with_budget, snapshot_workspace_files,
-    RecentReportOptions, DEFAULT_INLINE_DIFF_LIMIT, MAX_TURNS_PER_WORKSPACE,
+    record_tracking_marker, record_turn_end_with_budget, record_turn_start_with_budget,
+    snapshot_workspace_files, summarize_tracking_marker, RecentReportOptions,
+    DEFAULT_INLINE_DIFF_LIMIT, MAX_TURNS_PER_WORKSPACE,
 };
 use crate::store::WorkspaceRecord;
 use anyhow::{anyhow, Result};
@@ -18,7 +19,7 @@ pub struct CheckpointArgs {
     #[arg(long)]
     pub terminal: Option<String>,
 
-    /// Turn lifecycle event: start, end, or tick
+    /// Turn lifecycle event: start, end, tick, mark, or clear-mark
     #[arg(long, default_value = "tick")]
     pub event: String,
 
@@ -37,6 +38,14 @@ pub struct CheckpointArgs {
     /// Working directory to resolve the registered workspace (defaults to current directory)
     #[arg(long)]
     pub cwd: Option<PathBuf>,
+
+    /// Optional short label attached to a tracking marker (`--event mark`)
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Apply `--event mark` or `--event clear-mark` across all registered workspaces
+    #[arg(long)]
+    pub all_workspaces: bool,
 }
 
 #[derive(Args, Debug)]
@@ -68,7 +77,7 @@ pub struct RecentArgs {
     #[arg(long)]
     pub terminal: Option<String>,
 
-    /// Window mode: last-turn (default), live, 5m, 15m, 1h, all
+    /// Window mode: last-turn (default), live, marker, 5m, 15m, 1h, all
     #[arg(long, default_value = "last-turn")]
     pub window: String,
 
@@ -157,6 +166,124 @@ pub fn cmd_checkpoint(ctx: &AppContext, args: CheckpointArgs) -> Result<i32> {
         return emit_skipped(ctx.json, "recent_tracking_disabled");
     }
 
+    let event = args.event.trim().to_ascii_lowercase();
+    let now = now_ms();
+
+    if event == "mark" || event == "clear-mark" {
+        let herdr = HerdrContext::from_env();
+        let terminal_id = args
+            .terminal
+            .filter(|s| !s.trim().is_empty())
+            .or(herdr.terminal_id);
+        let label = args.label.as_deref().unwrap_or("");
+
+        if event == "mark" {
+            let target_workspaces: Vec<WorkspaceRecord> = if args.all_workspaces {
+                ctx.store.list_workspaces()?
+            } else {
+                let target_cwd = args.cwd.as_deref().unwrap_or(&ctx.cwd);
+                match resolve_workspace_for_dir(ctx, target_cwd)? {
+                    Some(ws) => vec![ws],
+                    None => return emit_skipped(ctx.json, "outside_registered_workspace"),
+                }
+            };
+            if target_workspaces.is_empty() {
+                return emit_skipped(ctx.json, "no_registered_workspaces");
+            }
+
+            let mut summaries = Vec::with_capacity(target_workspaces.len());
+            let mut total_snapshotted = 0usize;
+            for ws in &target_workspaces {
+                let (summary, snap_count) = record_tracking_marker(
+                    &ctx.store,
+                    ws,
+                    &ctx.config.settings.ignore_patterns,
+                    terminal_id.as_deref(),
+                    label,
+                    now,
+                )?;
+                total_snapshotted += snap_count;
+                summaries.push(summary);
+            }
+
+            if ctx.json {
+                let primary = if summaries.len() > 1 {
+                    summarize_tracking_marker(&ctx.store, None)?
+                } else {
+                    summaries.first().cloned()
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "recorded": true,
+                        "event": "mark",
+                        "workspace_id": if summaries.len() == 1 { Some(summaries[0].workspace_id.as_str()) } else { None },
+                        "workspace_count": summaries.len(),
+                        "files_snapshotted": total_snapshotted,
+                        "marker": primary,
+                        "markers": summaries,
+                    }))?
+                );
+            } else if summaries.len() == 1 {
+                println!(
+                    "checkpoint mark: ws={} snapshotted {} file(s)",
+                    summaries[0].workspace_name, total_snapshotted
+                );
+            } else {
+                println!(
+                    "checkpoint mark: {} workspaces, snapshotted {} file(s)",
+                    summaries.len(),
+                    total_snapshotted
+                );
+            }
+            return Ok(EXIT_OK);
+        }
+
+        // event == "clear-mark"
+        if args.all_workspaces {
+            let cleared_count = ctx.store.clear_all_tracking_markers()?;
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "recorded": true,
+                        "event": "clear-mark",
+                        "cleared": cleared_count > 0,
+                        "cleared_count": cleared_count,
+                        "all_workspaces": true,
+                    }))?
+                );
+            } else {
+                println!("checkpoint clear-mark: cleared {cleared_count} workspace marker(s)");
+            }
+            return Ok(EXIT_OK);
+        }
+
+        let target_cwd = args.cwd.as_deref().unwrap_or(&ctx.cwd);
+        let Some(ws) = resolve_workspace_for_dir(ctx, target_cwd)? else {
+            return emit_skipped(ctx.json, "outside_registered_workspace");
+        };
+        let cleared = ctx.store.clear_tracking_marker(&ws.id)?;
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "recorded": true,
+                    "event": "clear-mark",
+                    "workspace_id": ws.id,
+                    "cleared": cleared,
+                    "cleared_count": if cleared { 1 } else { 0 },
+                }))?
+            );
+        } else {
+            println!(
+                "checkpoint clear-mark: ws={} cleared={}",
+                ws.name, cleared
+            );
+        }
+        return Ok(EXIT_OK);
+    }
+
     let target_cwd = args.cwd.as_deref().unwrap_or(&ctx.cwd);
     let Some(ws) = resolve_workspace_for_dir(ctx, target_cwd)? else {
         return emit_skipped(ctx.json, "outside_registered_workspace");
@@ -173,9 +300,6 @@ pub fn cmd_checkpoint(ctx: &AppContext, args: CheckpointArgs) -> Result<i32> {
         .filter(|s| !s.trim().is_empty())
         .or(herdr.agent_name)
         .unwrap_or_else(|| "agent".to_string());
-
-    let event = args.event.trim().to_ascii_lowercase();
-    let now = now_ms();
 
     match event.as_str() {
         "start" => {
@@ -282,7 +406,7 @@ pub fn cmd_checkpoint(ctx: &AppContext, args: CheckpointArgs) -> Result<i32> {
             Ok(EXIT_OK)
         }
         other => Err(anyhow!(
-            "unsupported --event `{other}`; expected one of: start, end, tick"
+            "unsupported --event `{other}`; expected one of: start, end, tick, mark, clear-mark"
         )),
     }
 }
@@ -375,7 +499,26 @@ fn format_recent_report_output(report: &crate::recent::RecentReport, json_mode: 
         })
         .unwrap_or_default();
 
-    if let Some(ref tr) = report.turn_range {
+    if report.effective_window == "marker" {
+        if let Some(ref m) = report.tracking_marker {
+            let lbl = if m.label.is_empty() {
+                String::new()
+            } else {
+                format!(" \"{}\"", m.label)
+            };
+            let _ = writeln!(
+                out,
+                "Recent changes · Tracked{} ({} turn{}, ws={}){}",
+                lbl,
+                m.turns_since,
+                if m.turns_since == 1 { "" } else { "s" },
+                m.workspace_name,
+                cl_header_tag
+            );
+        } else {
+            let _ = writeln!(out, "Recent changes · Tracked (no active marker){cl_header_tag}");
+        }
+    } else if let Some(ref tr) = report.turn_range {
         let live_tag = if tr.to_turn.is_live { " LIVE" } else { "" };
         let _ = writeln!(
             out,
@@ -525,6 +668,8 @@ mod tests {
                 state: None,
                 agent: Some("claude".into()),
                 cwd: Some(ws_root.clone()),
+                label: None,
+                all_workspaces: false,
             },
         )
         .unwrap();
@@ -542,6 +687,8 @@ mod tests {
                 state: None,
                 agent: Some("claude".into()),
                 cwd: Some(ws_root.clone()),
+                label: None,
+                all_workspaces: false,
             },
         )
         .unwrap();
@@ -589,6 +736,8 @@ mod tests {
                     state: None,
                     agent: Some("claude".into()),
                     cwd: Some(ws_root.clone()),
+                label: None,
+                all_workspaces: false,
                 }
             )
             .unwrap(),
@@ -648,6 +797,8 @@ mod tests {
                     state: Some("done".into()),
                     agent: Some("claude".into()),
                     cwd: Some(ws_root.clone()),
+                label: None,
+                all_workspaces: false,
                 }
             )
             .unwrap(),
@@ -739,6 +890,8 @@ mod tests {
                     state: None,
                     agent: Some("claude".into()),
                     cwd: Some(ws_root.clone()),
+                label: None,
+                all_workspaces: false,
                 }
             )
             .unwrap(),
@@ -786,6 +939,8 @@ mod tests {
                     state: Some("done".into()),
                     agent: Some("claude".into()),
                     cwd: Some(ws_root.clone()),
+                label: None,
+                all_workspaces: false,
                 }
             )
             .unwrap(),
@@ -937,6 +1092,64 @@ mod tests {
                     EXIT_OK
                 );
             }
+        }
+
+        // End-to-end CLI tracking marker: checkpoint --event mark -> edit -> recent --window marker -> clear-mark
+        for json_mode in [true, false] {
+            ctx.json = json_mode;
+            assert_eq!(
+                cmd_checkpoint(
+                    &ctx,
+                    CheckpointArgs {
+                        terminal: Some("t-cl".into()),
+                        event: "mark".into(),
+                        turn: 0,
+                        state: None,
+                        agent: Some("claude".into()),
+                        cwd: Some(ws_root.clone()),
+                        label: Some("feature-check".into()),
+                        all_workspaces: false,
+                    }
+                )
+                .unwrap(),
+                EXIT_OK
+            );
+            assert!(ctx.store.get_tracking_marker(&ws.id).unwrap().is_some());
+            assert_eq!(
+                cmd_recent(
+                    &ctx,
+                    RecentArgs {
+                        terminal: None,
+                        window: "marker".into(),
+                        turn_id: None,
+                        from_turn: None,
+                        to_turn: None,
+                        cl: None,
+                        include_diffs: true,
+                        diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
+                    }
+                )
+                .unwrap(),
+                EXIT_OK
+            );
+            assert_eq!(
+                cmd_checkpoint(
+                    &ctx,
+                    CheckpointArgs {
+                        terminal: None,
+                        event: "clear-mark".into(),
+                        turn: 0,
+                        state: None,
+                        agent: None,
+                        cwd: Some(ws_root.clone()),
+                        label: None,
+                        all_workspaces: true,
+                    }
+                )
+                .unwrap(),
+                EXIT_OK
+            );
+            assert!(ctx.store.get_tracking_marker(&ws.id).unwrap().is_none());
         }
     }
 }

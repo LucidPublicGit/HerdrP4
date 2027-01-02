@@ -89,11 +89,17 @@ Use the mode strip at the top of the **P4 Sidecar** panel:
 
 - **`All CLs`** — Full multi-workspace `Workspace -> Pending CL -> File` tree. Files touched in the latest turn carry a `T#<N>` + clock badge.
 - **`Turns`** (toggle with `t`) — Isolates the files modified in the active agent's latest turn, any historical turn, or a cumulative multi-turn range (`Turns #A–#B`).
+- **`Track` / `Tracked`** (`m` to start/view, `M` to clear) — Pins a persistent SQLite workspace baseline right now (`px checkpoint --event mark`) and accumulates every subsequent edit and turn until you explicitly click **Reset** or **Clear** (survives mode switches, `Esc`, and restarts).
 - **`5m` | `15m` | `1h`** — Rolling time windows when you want a burst of recent edits across turns.
 
 From the CLI, run the equivalent queries anytime:
 
 ```sh
+px checkpoint --event mark --label "sprint-review"
+px recent --window marker --include-diffs
+px file-diff --rel-path Source/Player/PlayerCharacter.h --since-marker
+px checkpoint --event clear-mark
+
 px recent --window last-turn
 px recent --workspace agent-combat --cl 101 --window last-turn --include-diffs
 px recent --workspace agent-combat --from-turn 10 --to-turn 30 --include-diffs
@@ -117,7 +123,7 @@ When multiple agents or CLs are active simultaneously, narrow your view before i
 - Press **`R`** (or click **`Range`** / **`Since #N →`** / **`Since reviewed`**, or right-click any turn row) to inspect a cumulative multi-turn interdiff (`Turns #A–#B` or `Turn #A → Latest`) without falling all the way back to `P4 Have`.
 - Press **`,` / `.`** (or click the `<` / `>` chevrons in either the Sidecar Panel or Wide Diff Pane) to step to an older or newer turn. Historical turns show a **`Historical`** badge and freeze their diff at turn end.
 - Press **`0`** (or click **`Latest`**) to jump immediately back to the newest single turn.
-- Press **`d`** to toggle the diff basis between **`Δ Turn #N`** (just what this turn changed) and **`P4 Have`** (cumulative CL diff against Perforce) or **`Full File`** (for unopened hook-tracked files). Check the provenance bar below the toolbar to confirm whether the baseline is `Turn snapshot`, `Prior snapshot`, `Pre-edit hook`, `New file`, or an amber `P4 have fallback`. When you see an amber **`P4 have fallback`**, no pre-turn local baseline existed for that file, so the displayed diff falls back to `P4 Have` and may include earlier-turn edits from the same CL (see [Baseline Provenance](architecture.md#4-turn-scoped-recent-changes--cognitive-load-reduction)).
+- Press **`d`** to toggle the diff basis between **`Δ Turn #N`** (or **`Tracked`** marker / multi-turn range delta) and **`P4 Have`** (cumulative CL diff against Perforce) or **`Full File`** (for unopened hook-tracked files). Check the provenance bar below the toolbar to confirm whether the baseline is `Turn snapshot`, `Marker snapshot`, `Prior snapshot`, `Pre-edit hook`, `New file`, or an amber `P4 have fallback`. When you see an amber **`P4 have fallback`**, no pre-turn local baseline existed for that file, so the displayed diff falls back to `P4 Have` and may include earlier-turn edits from the same CL (see [Baseline Provenance](architecture.md#4-turn-scoped-recent-changes--cognitive-load-reduction)).
 
 ### Step 4: Prioritize High-Risk Files & Track Review Progress
 

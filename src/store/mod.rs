@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 const INIT_SQL: &str = include_str!("../../migrations/001_init.sql");
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 pub const PRUNE_INTERVAL_MS: i64 = 15 * 60 * 1000;
 pub const MAX_REVISIONS_PER_FILE: usize = 30;
@@ -233,6 +233,26 @@ pub struct AgentTurnRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnFileBaselineRecord {
     pub turn_id: i64,
+    pub rel_path: String,
+    pub depot_path: Option<String>,
+    pub local_path: String,
+    pub baseline_sha: Option<String>,
+    pub existed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackingMarkerRecord {
+    pub workspace_id: String,
+    pub started_at_ms: i64,
+    pub label: String,
+    pub anchor_turn_id: Option<i64>,
+    pub anchor_logical_turn: Option<i64>,
+    pub terminal_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackingMarkerBaselineRecord {
+    pub workspace_id: String,
     pub rel_path: String,
     pub depot_path: Option<String>,
     pub local_path: String,
@@ -2801,6 +2821,210 @@ impl Store {
         Ok(deleted)
     }
 
+    pub fn set_tracking_marker(
+        &self,
+        marker: &TrackingMarkerRecord,
+        baselines: &[TrackingMarkerBaselineRecord],
+    ) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        tx.execute(
+            "DELETE FROM tracking_marker_baselines WHERE workspace_id = ?1",
+            params![marker.workspace_id],
+        )?;
+        tx.execute(
+            "INSERT INTO tracking_markers (
+                workspace_id, started_at_ms, label, anchor_turn_id, anchor_logical_turn, terminal_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(workspace_id) DO UPDATE SET
+                started_at_ms = excluded.started_at_ms,
+                label = excluded.label,
+                anchor_turn_id = excluded.anchor_turn_id,
+                anchor_logical_turn = excluded.anchor_logical_turn,
+                terminal_id = excluded.terminal_id",
+            params![
+                marker.workspace_id,
+                marker.started_at_ms,
+                marker.label,
+                marker.anchor_turn_id,
+                marker.anchor_logical_turn,
+                marker.terminal_id,
+            ],
+        )?;
+        for b in baselines {
+            tx.execute(
+                "INSERT OR REPLACE INTO tracking_marker_baselines (
+                    workspace_id, rel_path, depot_path, local_path, baseline_sha, existed
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    marker.workspace_id,
+                    b.rel_path,
+                    b.depot_path,
+                    b.local_path,
+                    b.baseline_sha,
+                    if b.existed { 1 } else { 0 },
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_tracking_marker(&self, workspace_id: &str) -> Result<Option<TrackingMarkerRecord>> {
+        let rec = self
+            .conn
+            .query_row(
+                "SELECT workspace_id, started_at_ms, label, anchor_turn_id, anchor_logical_turn, terminal_id
+                 FROM tracking_markers
+                 WHERE workspace_id = ?1",
+                params![workspace_id],
+                row_to_tracking_marker,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn list_tracking_markers(&self) -> Result<Vec<TrackingMarkerRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT workspace_id, started_at_ms, label, anchor_turn_id, anchor_logical_turn, terminal_id
+             FROM tracking_markers
+             ORDER BY started_at_ms ASC, workspace_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_tracking_marker)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_tracking_marker(&self, workspace_id: &str) -> Result<bool> {
+        let tx = self.begin_immediate()?;
+        tx.execute(
+            "DELETE FROM tracking_marker_baselines WHERE workspace_id = ?1",
+            params![workspace_id],
+        )?;
+        let deleted = tx.execute(
+            "DELETE FROM tracking_markers WHERE workspace_id = ?1",
+            params![workspace_id],
+        )?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    pub fn clear_all_tracking_markers(&self) -> Result<usize> {
+        let tx = self.begin_immediate()?;
+        tx.execute("DELETE FROM tracking_marker_baselines", [])?;
+        let deleted = tx.execute("DELETE FROM tracking_markers", [])?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn list_tracking_marker_baselines(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<TrackingMarkerBaselineRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT workspace_id, rel_path, depot_path, local_path, baseline_sha, existed
+             FROM tracking_marker_baselines
+             WHERE workspace_id = ?1
+             ORDER BY rel_path ASC",
+        )?;
+        let rows = stmt.query_map(params![workspace_id], row_to_tracking_marker_baseline)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_tracking_marker_baseline_ci(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        case_insensitive: bool,
+    ) -> Result<Option<TrackingMarkerBaselineRecord>> {
+        let exact = self
+            .conn
+            .query_row(
+                "SELECT workspace_id, rel_path, depot_path, local_path, baseline_sha, existed
+                 FROM tracking_marker_baselines
+                 WHERE workspace_id = ?1 AND rel_path = ?2
+                 LIMIT 1",
+                params![workspace_id, rel_path],
+                row_to_tracking_marker_baseline,
+            )
+            .optional()?;
+        if exact.is_some() || !case_insensitive {
+            return Ok(exact);
+        }
+        let ci = self
+            .conn
+            .query_row(
+                "SELECT workspace_id, rel_path, depot_path, local_path, baseline_sha, existed
+                 FROM tracking_marker_baselines
+                 WHERE workspace_id = ?1 AND LOWER(rel_path) = LOWER(?2)
+                 LIMIT 1",
+                params![workspace_id, rel_path],
+                row_to_tracking_marker_baseline,
+            )
+            .optional()?;
+        Ok(ci)
+    }
+
+    pub fn count_tracking_marker_baselines(&self, workspace_id: &str) -> Result<usize> {
+        let cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tracking_marker_baselines WHERE workspace_id = ?1",
+            params![workspace_id],
+            |r| r.get(0),
+        )?;
+        Ok(cnt.max(0) as usize)
+    }
+
+    /// Count turns on `workspace_id` (or all workspaces if `None`) whose activity overlaps
+    /// strictly after `since_ms` (started >= since_ms, or still live, or ended > since_ms).
+    pub fn count_turns_since(&self, workspace_id: Option<&str>, since_ms: i64) -> Result<usize> {
+        let cnt: i64 = if let Some(wid) = workspace_id {
+            self.conn.query_row(
+                "SELECT COUNT(*)
+                 FROM agent_turns
+                 WHERE workspace_id = ?1
+                   AND (started_at_ms >= ?2 OR ended_at_ms > ?2 OR status IN ('working', 'blocked'))",
+                params![wid, since_ms],
+                |r| r.get(0),
+            )?
+        } else {
+            self.conn.query_row(
+                "SELECT COUNT(*)
+                 FROM agent_turns
+                 WHERE started_at_ms >= ?1 OR ended_at_ms > ?1 OR status IN ('working', 'blocked')",
+                params![since_ms],
+                |r| r.get(0),
+            )?
+        };
+        Ok(cnt.max(0) as usize)
+    }
+
+    pub fn list_turns_started_at_or_after(
+        &self,
+        workspace_id: &str,
+        since_ms: i64,
+    ) -> Result<Vec<AgentTurnRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
+                    logical_turn, status, end_state, started_at_ms, ended_at_ms,
+                    cl_number, file_count, added_total, deleted_total, materialized_at_ms
+             FROM agent_turns
+             WHERE workspace_id = ?1 AND started_at_ms >= ?2
+             ORDER BY started_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![workspace_id, since_ms], row_to_agent_turn)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         let val = self
             .conn
@@ -3286,7 +3510,8 @@ fn gc_unreferenced_blobs_tx(tx: &Transaction<'_>) -> Result<usize> {
          WHERE NOT EXISTS (SELECT 1 FROM file_revisions fr WHERE fr.blob_sha = content_blobs.sha256)
            AND NOT EXISTS (SELECT 1 FROM depot_rev_blobs dr WHERE dr.blob_sha = content_blobs.sha256)
            AND NOT EXISTS (SELECT 1 FROM turn_file_baselines tb WHERE tb.baseline_sha = content_blobs.sha256)
-           AND NOT EXISTS (SELECT 1 FROM turn_file_changes fc WHERE fc.baseline_sha = content_blobs.sha256 OR fc.current_sha = content_blobs.sha256)",
+           AND NOT EXISTS (SELECT 1 FROM turn_file_changes fc WHERE fc.baseline_sha = content_blobs.sha256 OR fc.current_sha = content_blobs.sha256)
+           AND NOT EXISTS (SELECT 1 FROM tracking_marker_baselines mb WHERE mb.baseline_sha = content_blobs.sha256)",
         [],
     )?;
     Ok(deleted)
@@ -3393,6 +3618,30 @@ fn row_to_turn_file_change(r: &rusqlite::Row<'_>) -> rusqlite::Result<TurnFileCh
 fn row_to_turn_file_baseline(r: &rusqlite::Row<'_>) -> rusqlite::Result<TurnFileBaselineRecord> {
     Ok(TurnFileBaselineRecord {
         turn_id: r.get(0)?,
+        rel_path: r.get(1)?,
+        depot_path: r.get(2)?,
+        local_path: r.get(3)?,
+        baseline_sha: r.get(4)?,
+        existed: r.get::<_, i64>(5)? != 0,
+    })
+}
+
+fn row_to_tracking_marker(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackingMarkerRecord> {
+    Ok(TrackingMarkerRecord {
+        workspace_id: r.get(0)?,
+        started_at_ms: r.get(1)?,
+        label: r.get(2)?,
+        anchor_turn_id: r.get(3)?,
+        anchor_logical_turn: r.get(4)?,
+        terminal_id: r.get(5)?,
+    })
+}
+
+fn row_to_tracking_marker_baseline(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<TrackingMarkerBaselineRecord> {
+    Ok(TrackingMarkerBaselineRecord {
+        workspace_id: r.get(0)?,
         rel_path: r.get(1)?,
         depot_path: r.get(2)?,
         local_path: r.get(3)?,
@@ -5260,8 +5509,21 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, 6);
         assert_eq!(ver, SCHEMA_VERSION);
+
+        for tbl in ["tracking_markers", "tracking_marker_baselines"] {
+            let found: Option<String> = store
+                .conn
+                .query_row(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![tbl],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(found.as_deref(), Some(tbl), "table {tbl} missing after migration");
+        }
 
         for idx in [
             "idx_agent_turns_ws_cl_time",
@@ -5593,8 +5855,21 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, 6);
         assert_eq!(ver, SCHEMA_VERSION);
+
+        for tbl in ["tracking_markers", "tracking_marker_baselines"] {
+            let found: Option<String> = store
+                .conn
+                .query_row(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![tbl],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(found.as_deref(), Some(tbl), "table {tbl} missing after migration");
+        }
 
         // Existing pre-v4 turn is preserved with default values for new columns
         let legacy_turns = store.list_turns(Some("term-legacy"), Some("ws-1"), 10).unwrap();
