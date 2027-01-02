@@ -1357,7 +1357,17 @@ impl Store {
         rel_path: &str,
         cutoff_ms: i64,
     ) -> Result<Option<FileRevisionRecord>> {
-        let rec = self
+        self.latest_file_revision_at_or_before_ci(workspace_id, rel_path, cutoff_ms, false)
+    }
+
+    pub fn latest_file_revision_at_or_before_ci(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        cutoff_ms: i64,
+        case_insensitive: bool,
+    ) -> Result<Option<FileRevisionRecord>> {
+        let exact = self
             .conn
             .query_row(
                 "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
@@ -1371,7 +1381,24 @@ impl Store {
                 row_to_file_revision,
             )
             .optional()?;
-        Ok(rec)
+        if exact.is_some() || !case_insensitive {
+            return Ok(exact);
+        }
+        let ci = self
+            .conn
+            .query_row(
+                "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                        existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                        terminal_id, turn_num, source
+                 FROM file_revisions
+                 WHERE workspace_id = ?1 AND LOWER(rel_path) = LOWER(?2) AND observed_at_ms <= ?3
+                 ORDER BY observed_at_ms DESC, id DESC
+                 LIMIT 1",
+                params![workspace_id, rel_path, cutoff_ms],
+                row_to_file_revision,
+            )
+            .optional()?;
+        Ok(ci)
     }
 
     pub fn list_recent_file_revisions(
@@ -1426,6 +1453,46 @@ impl Store {
              ORDER BY observed_at_ms ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![workspace_id, since_ms, until_ms], row_to_file_revision)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Path-scoped variant of `list_file_revisions_in_range` for single-file range diffs.
+    /// Uses `idx_file_rev_ws_path_time` on POSIX and `LOWER(rel_path)` on Windows so case-variant
+    /// renames mid-range are never missed.
+    pub fn list_file_revisions_for_path_in_range_ci(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        since_ms: i64,
+        until_ms: i64,
+        case_insensitive: bool,
+    ) -> Result<Vec<FileRevisionRecord>> {
+        let sql = if case_insensitive {
+            "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                    existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                    terminal_id, turn_num, source
+             FROM file_revisions
+             WHERE workspace_id = ?1 AND LOWER(rel_path) = LOWER(?2)
+               AND observed_at_ms >= ?3 AND observed_at_ms <= ?4
+             ORDER BY observed_at_ms ASC, id ASC"
+        } else {
+            "SELECT id, workspace_id, depot_path, rel_path, local_path, blob_sha,
+                    existed, is_binary, mtime_ms, byte_len, observed_at_ms,
+                    terminal_id, turn_num, source
+             FROM file_revisions
+             WHERE workspace_id = ?1 AND rel_path = ?2
+               AND observed_at_ms >= ?3 AND observed_at_ms <= ?4
+             ORDER BY observed_at_ms ASC, id ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(
+            params![workspace_id, rel_path, since_ms, until_ms],
+            row_to_file_revision,
+        )?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -2223,6 +2290,159 @@ impl Store {
         for row in rows {
             let (tid, summary) = row?;
             out.insert(tid, summary);
+        }
+        Ok(out)
+    }
+
+    /// Batched preview of top changed file basenames per turn (ordered by delta size DESC,
+    /// then recency DESC, then path ASC) without reading diff payloads or blobs.
+    pub fn list_turn_file_previews_batch(
+        &self,
+        turn_ids: &[i64],
+        workspace_id: Option<&str>,
+        cl_number: Option<&str>,
+        max_per_turn: usize,
+    ) -> Result<std::collections::HashMap<i64, Vec<String>>> {
+        let mut out: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
+        if turn_ids.is_empty() || max_per_turn == 0 {
+            return Ok(out);
+        }
+        let placeholders = vec!["?"; turn_ids.len()].join(", ");
+        let mut sql = format!(
+            "SELECT turn_id, rel_path
+             FROM turn_file_changes
+             WHERE turn_id IN ({placeholders})"
+        );
+        let mut param_values: Vec<rusqlite::types::Value> = turn_ids
+            .iter()
+            .map(|&id| rusqlite::types::Value::Integer(id))
+            .collect();
+
+        if let Some(wid) = workspace_id {
+            sql.push_str(" AND workspace_id = ?");
+            param_values.push(rusqlite::types::Value::Text(wid.to_string()));
+        }
+        if let Some(raw_cl) = cl_number.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw_cl.eq_ignore_ascii_case("unopened") {
+                sql.push_str(" AND (is_opened = 0 OR cl_number = '')");
+            } else if raw_cl.eq_ignore_ascii_case("default") {
+                sql.push_str(" AND cl_number = 'default'");
+            } else {
+                sql.push_str(" AND cl_number = ?");
+                param_values.push(rusqlite::types::Value::Text(raw_cl.to_string()));
+            }
+        }
+        sql.push_str(" ORDER BY turn_id ASC, (added + deleted) DESC, modified_at_ms DESC, rel_path ASC");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(param_values.iter()), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (tid, rel_path) = row?;
+            let list = out.entry(tid).or_default();
+            if list.len() >= max_per_turn {
+                continue;
+            }
+            let base = rel_path
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rel_path)
+                .to_string();
+            if !list.iter().any(|existing| existing == &base) {
+                list.push(base);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lightweight metadata & SHA projection of `turn_file_changes` across a set of turns
+    /// (never loads `diff_lines_json`), ordered chronologically by `turn_id ASC, rel_path ASC`.
+    pub fn list_turn_file_changes_meta_for_turns(
+        &self,
+        turn_ids: &[i64],
+        workspace_id: Option<&str>,
+    ) -> Result<Vec<TurnFileChangeRecord>> {
+        if turn_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; turn_ids.len()].join(", ");
+        let mut sql = format!(
+            "SELECT turn_id, workspace_id, cl_number, rel_path, depot_path, local_path,
+                    action, file_type, is_opened, is_binary, existed_before, existed_after,
+                    added, deleted, modified_at_ms, baseline_sha, current_sha, baseline_source,
+                    NULL AS diff_lines_json, 0 AS diff_truncated, NULL AS diff_note
+             FROM turn_file_changes
+             WHERE turn_id IN ({placeholders})"
+        );
+        let mut param_values: Vec<rusqlite::types::Value> = turn_ids
+            .iter()
+            .map(|&id| rusqlite::types::Value::Integer(id))
+            .collect();
+        if let Some(wid) = workspace_id {
+            sql.push_str(" AND workspace_id = ?");
+            param_values.push(rusqlite::types::Value::Text(wid.to_string()));
+        }
+        sql.push_str(" ORDER BY turn_id ASC, rel_path ASC");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(param_values.iter()),
+            row_to_turn_file_change,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// List turns in chronological order (`started_at_ms ASC, id ASC`) within the inclusive
+    /// `(start_ms, start_id) ..= (end_ms, end_id)` tuple bounds.
+    pub fn list_turns_in_range(
+        &self,
+        terminal_id: Option<&str>,
+        workspace_id: Option<&str>,
+        start_ms: i64,
+        start_id: i64,
+        end_ms: i64,
+        end_id: i64,
+    ) -> Result<Vec<AgentTurnRecord>> {
+        let mut sql = String::from(
+            "SELECT id, terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end,
+                    logical_turn, status, end_state, started_at_ms, ended_at_ms,
+                    cl_number, file_count, added_total, deleted_total, materialized_at_ms
+             FROM agent_turns
+             WHERE (started_at_ms > ? OR (started_at_ms = ? AND id >= ?))
+               AND (started_at_ms < ? OR (started_at_ms = ? AND id <= ?))",
+        );
+        let mut param_values: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Integer(start_ms),
+            rusqlite::types::Value::Integer(start_ms),
+            rusqlite::types::Value::Integer(start_id),
+            rusqlite::types::Value::Integer(end_ms),
+            rusqlite::types::Value::Integer(end_ms),
+            rusqlite::types::Value::Integer(end_id),
+        ];
+        if let Some(tid) = terminal_id {
+            sql.push_str(" AND terminal_id = ?");
+            param_values.push(rusqlite::types::Value::Text(tid.to_string()));
+        }
+        if let Some(wid) = workspace_id {
+            sql.push_str(" AND workspace_id = ?");
+            param_values.push(rusqlite::types::Value::Text(wid.to_string()));
+        }
+        sql.push_str(" ORDER BY started_at_ms ASC, id ASC");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(param_values.iter()),
+            row_to_agent_turn,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }

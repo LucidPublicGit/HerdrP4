@@ -6,7 +6,7 @@ export const RECENT_MODES = ["all", "last-turn", "5m", "15m", "1h"];
 
 export const MODE_LABELS = {
   all: "All CLs",
-  "last-turn": "Last Turn",
+  "last-turn": "Turns",
   "5m": "5m",
   "15m": "15m",
   "1h": "1h",
@@ -557,6 +557,17 @@ export function formatBasisLabel(basis) {
     if (kind === "live" || kind === "working") return "Live";
     if (kind === "have" || kind === "p4-have" || kind === "p4_have" || kind === "p4") return "P4 Have";
 
+    if (kind === "turn_range" || kind === "turn-range" || kind === "range") {
+      const fromVal = Number(basis.fromTurn ?? basis.from_turn);
+      const toVal = Number(basis.toTurn ?? basis.to_turn);
+      if (Number.isFinite(fromVal) && fromVal > 0 && Number.isFinite(toVal) && toVal > 0) {
+        return fromVal === toVal
+          ? `Turn #${Math.floor(fromVal)}`
+          : `Turns #${Math.floor(fromVal)}–#${Math.floor(toVal)}`;
+      }
+      return "Turn Range";
+    }
+
     if (kind === "turn" || kind === "last-turn" || kind === "checkpoint") {
       if (hasTurn) return `Turn #${Math.floor(turnVal)}`;
       if (isLive) return "Live";
@@ -653,11 +664,382 @@ export function describeTurnPosition(turn, availableTurns) {
 }
 
 /**
- * Format a turn record into concise display fields for the Turn History Picker overlay.
+ * Format a turn's `files_preview` array into a compact human-scannable summary such as
+ * `"PlayerCharacter.h, Weapon.cpp +2"`.
+ */
+export function formatTurnFilesPreview(filesPreview, fileCount = 0, maxChars = 42) {
+  const list = Array.isArray(filesPreview)
+    ? filesPreview.map((s) => nonEmptyString(String(s ?? ""))).filter(Boolean)
+    : [];
+  if (list.length === 0) return "";
+  const total = Math.max(list.length, Number.isFinite(Number(fileCount)) ? Math.floor(Number(fileCount)) : 0);
+  const shown = [];
+  let len = 0;
+  for (let i = 0; i < list.length; i++) {
+    const name = list[i];
+    const nextLen = shown.length === 0 ? name.length : len + 2 + name.length;
+    if (shown.length > 0 && nextLen > maxChars) break;
+    shown.push(name);
+    len = nextLen;
+  }
+  const remaining = Math.max(0, total - shown.length);
+  return remaining > 0 ? `${shown.join(", ")} +${remaining}` : shown.join(", ");
+}
+
+/**
+ * Format a multi-turn range label such as `"Turns #2–#4"` (or `"Turn #2 → Latest"` when requested).
+ */
+export function formatTurnRangeLabel(fromTurn, toTurn, opts = {}) {
+  const fromNum = fromTurn?.logical_turn ?? fromTurn?.turn ?? fromTurn?.id ?? null;
+  const toNum = toTurn?.logical_turn ?? toTurn?.turn ?? toTurn?.id ?? null;
+  if (fromNum == null && toNum == null) return "Turn Range";
+  if (fromNum != null && (toNum == null || String(fromNum) === String(toNum))) {
+    return `Turn #${fromNum}`;
+  }
+  if (opts?.preferLatestLabel && opts?.isToLatest && fromNum != null) {
+    return `Turn #${fromNum} → Latest`;
+  }
+  if (fromNum != null && toNum != null) {
+    return `Turns #${fromNum}–#${toNum}`;
+  }
+  return `Turn #${toNum}`;
+}
+
+/**
+ * Normalize any two turn IDs against a newest-first `availableTurns` array into a chronological
+ * range `{ fromTurnId, toTurnId, fromTurn, toTurn, turnCount, isSingle, isToLatest }`.
+ */
+export function normalizeTurnRangeSelection(anchorId, clickedId, availableTurns) {
+  const list = Array.isArray(availableTurns) ? availableTurns : [];
+  if (list.length === 0) return null;
+  const aIdx = anchorId != null ? list.findIndex((t) => t && t.id === anchorId) : -1;
+  const bIdx = clickedId != null ? list.findIndex((t) => t && t.id === clickedId) : -1;
+  if (aIdx < 0 && bIdx < 0) return null;
+  const idxA = aIdx >= 0 ? aIdx : bIdx;
+  const idxB = bIdx >= 0 ? bIdx : aIdx;
+  // availableTurns is newest-first: larger index is older (`fromTurn`), smaller index is newer (`toTurn`).
+  const olderIdx = Math.max(idxA, idxB);
+  const newerIdx = Math.min(idxA, idxB);
+  const fromTurn = list[olderIdx];
+  const toTurn = list[newerIdx];
+  const isSingle = fromTurn.id === toTurn.id;
+  const isToLatest = newerIdx === 0;
+  return {
+    fromTurnId: fromTurn.id,
+    toTurnId: isToLatest ? null : toTurn.id,
+    fromTurn,
+    toTurn,
+    turnCount: olderIdx - newerIdx + 1,
+    isSingle,
+    isToLatest,
+  };
+}
+
+/**
+ * Filter a newest-first `availableTurns` list to hide zero-edit non-live turns when `hideEmpty` is
+ * enabled, while always keeping active, range-endpoint, and live/blocked turns visible.
+ */
+export function filterVisibleTurns(availableTurns, opts = {}) {
+  const list = Array.isArray(availableTurns) ? availableTurns : [];
+  const {
+    hideEmpty = false,
+    activeTurnId = null,
+    rangeFromId = null,
+    rangeToId = null,
+  } = opts || {};
+
+  if (!hideEmpty) {
+    let emptyCount = 0;
+    for (const t of list) {
+      if (!t) continue;
+      const { isLive } = resolveTurnStatus(t);
+      if (!isLive && (Number(t.file_count) || 0) === 0) emptyCount++;
+    }
+    return { visibleTurns: list.slice(), hiddenEmptyCount: 0, totalEmptyCount: emptyCount };
+  }
+
+  const pinned = new Set([activeTurnId, rangeFromId, rangeToId].filter((id) => id != null));
+  const visibleTurns = [];
+  let hiddenEmptyCount = 0;
+  let totalEmptyCount = 0;
+  for (const t of list) {
+    if (!t) continue;
+    const { isLive } = resolveTurnStatus(t);
+    const isEmpty = !isLive && (Number(t.file_count) || 0) === 0;
+    if (isEmpty) totalEmptyCount++;
+    if (isEmpty && !pinned.has(t.id)) {
+      hiddenEmptyCount++;
+      continue;
+    }
+    visibleTurns.push(t);
+  }
+  return { visibleTurns, hiddenEmptyCount, totalEmptyCount };
+}
+
+/**
+ * Count how many files in `turnId` are marked reviewed in `reviewedKeys` (Set or Array).
+ * When `allowedFileKeys` is provided (e.g. under an active CL filter), only keys whose
+ * `<wsId>\0<relPath>` suffix belongs to `allowedFileKeys` are counted so cross-CL reviews
+ * cannot falsely satisfy a filtered turn's file_count.
+ */
+export function countReviewedForTurn(turnId, reviewedKeys, allowedFileKeys = null) {
+  if (turnId == null || !reviewedKeys) return 0;
+  const allowed = allowedFileKeys
+    ? (typeof allowedFileKeys.has === "function" ? allowedFileKeys : new Set(allowedFileKeys))
+    : null;
+  if (allowed && allowed.size === 0) return 0;
+  const prefix = `turn:${String(turnId).trim()}\0`;
+  let count = 0;
+  for (const k of reviewedKeys) {
+    if (typeof k !== "string" || !k.startsWith(prefix)) continue;
+    if (allowed && !allowed.has(k.slice(prefix.length))) continue;
+    count++;
+  }
+  return count;
+}
+
+/**
+ * Find the newest historical turn (index >= 1) whose files have all been marked reviewed,
+ * returning the span of newer turns since it (`{ reviewedTurn, fromTurn, toTurn, newTurnCount }`)
+ * or `null` when no such anchor exists.
+ *
+ * When `opts.clFilter` is active, only turns with an exact scoped file-key set in
+ * `opts.scopedFileKeysByTurn` are evaluated so reviews from other CLs never produce false matches.
+ */
+export function findSinceLastReviewedCandidate(availableTurns, reviewedKeys, opts = {}) {
+  const list = Array.isArray(availableTurns) ? availableTurns : [];
+  if (list.length < 2 || !reviewedKeys) return null;
+  const clActive = Boolean(opts && opts.clFilter);
+  const rawMap = opts?.scopedFileKeysByTurn;
+  const scopedMap = rawMap && typeof rawMap.has === "function" && typeof rawMap.get === "function"
+    ? rawMap
+    : null;
+  for (let i = 1; i < list.length; i++) {
+    const t = list[i];
+    if (!t || t.id == null) continue;
+    const fc = Number(t.file_count ?? 0);
+    if (!Number.isFinite(fc) || fc <= 0) continue;
+    let allowed = null;
+    if (clActive) {
+      if (!scopedMap || !scopedMap.has(t.id)) continue;
+      allowed = scopedMap.get(t.id);
+    }
+    const rev = countReviewedForTurn(t.id, reviewedKeys, allowed);
+    if (rev >= fc) {
+      const fromTurn = list[i - 1];
+      const toTurn = list[0];
+      if (!fromTurn || !toTurn) return null;
+      return {
+        reviewedTurn: t,
+        fromTurn,
+        toTurn,
+        newTurnCount: i,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Pure projection of the active Turn Bar state (handling optimistic in-flight switches for both
+ * single turns and ranges without leaking misleading filtered range counts while in-flight).
+ */
+export function resolveTurnBarState({
+  recentMode = "last-turn",
+  recentBusy = false,
+  recentTurnId = null,
+  turnRangeFromId = null,
+  turnRangeToId = null,
+  recentData = null,
+} = {}) {
+  const availTurns = Array.isArray(recentData?.available_turns) ? recentData.available_turns : [];
+  let activeRange = recentMode === "last-turn" ? (recentData?.turn_range ?? null) : null;
+  let turn = recentMode === "last-turn" ? (recentData?.turn ?? null) : null;
+  let isSwitchingTurn = false;
+
+  if (recentMode === "last-turn" && recentBusy) {
+    if (turnRangeFromId !== null) {
+      const fromT = availTurns.find((x) => x.id === turnRangeFromId) ?? activeRange?.from_turn ?? null;
+      const toT = turnRangeToId !== null
+        ? (availTurns.find((x) => x.id === turnRangeToId) ?? activeRange?.to_turn ?? null)
+        : (availTurns[0] ?? activeRange?.to_turn ?? null);
+      if (
+        fromT &&
+        toT &&
+        (activeRange?.from_turn?.id !== fromT.id || activeRange?.to_turn?.id !== toT.id)
+      ) {
+        const norm = normalizeTurnRangeSelection(fromT.id, toT.id, availTurns);
+        activeRange = {
+          from_turn: norm?.fromTurn ?? fromT,
+          to_turn: norm?.toTurn ?? toT,
+          turn_count: null, // Defer exact span count to backend response while in-flight
+          is_to_latest: norm ? norm.isToLatest : turnRangeToId === null,
+        };
+        turn = activeRange.to_turn;
+        isSwitchingTurn = true;
+      }
+    } else if (recentTurnId !== null && (recentTurnId !== turn?.id || Boolean(activeRange))) {
+      const targetTurn = availTurns.find((x) => x.id === recentTurnId);
+      if (targetTurn) {
+        turn = targetTurn;
+        activeRange = null;
+        isSwitchingTurn = true;
+      }
+    } else if (
+      recentTurnId === null &&
+      availTurns.length > 0 &&
+      ((turn && turn.id !== availTurns[0].id) || Boolean(activeRange))
+    ) {
+      turn = availTurns[0];
+      activeRange = null;
+      isSwitchingTurn = true;
+    }
+  }
+
+  const isRange = Boolean(activeRange?.from_turn && activeRange?.to_turn);
+  const pos = turn
+    ? describeTurnPosition(turn, availTurns)
+    : {
+        index: -1,
+        total: availTurns.length,
+        positionLabel: "",
+        isLatest: recentTurnId === null,
+        isHistorical: recentTurnId !== null,
+        statusLabel: "Done",
+        isLive: false,
+      };
+  const isHistorical = isRange
+    ? Boolean(!activeRange.is_to_latest)
+    : Boolean(turn && (recentTurnId !== null || pos.isHistorical));
+  const olderAnchorId = isRange ? activeRange.from_turn.id : turn?.id;
+  const newerAnchorId = isRange ? activeRange.to_turn.id : turn?.id;
+  const olderIdx = olderAnchorId != null ? availTurns.findIndex((x) => x.id === olderAnchorId) : -1;
+  const newerIdx = newerAnchorId != null ? availTurns.findIndex((x) => x.id === newerAnchorId) : -1;
+
+  return {
+    availTurns,
+    activeRange,
+    turn,
+    isSwitchingTurn,
+    isRange,
+    pos,
+    isHistorical,
+    showSteppers: Boolean(turn || isRange) && availTurns.length > 1,
+    hasOlder: olderIdx >= 0 && olderIdx < availTurns.length - 1,
+    hasNewer: newerIdx > 0,
+  };
+}
+
+/**
+ * Pure projection of the inline collapsible Turn Timeline model.
+ */
+export function buildTurnTimelineModel({
+  availableTurns = [],
+  turnRange = null,
+  turn = null,
+  recentTurnId = null,
+  turnRangeFromId = null,
+  turnRangeToId = null,
+  turnRangePickMode = false,
+  hideEmptyTurns = false,
+  reviewedKeys = null,
+  anchorId = null,
+  clFilter = null,
+  scopedFileKeysByTurn = null,
+} = {}) {
+  const availTurns = Array.isArray(availableTurns) ? availableTurns : [];
+  if (availTurns.length === 0) return null;
+
+  const rangeFromId = turnRangeFromId ?? turnRange?.from_turn?.id ?? null;
+  const rangeToId = rangeFromId != null
+    ? (turnRangeToId ?? turnRange?.to_turn?.id ?? availTurns[0]?.id ?? null)
+    : null;
+  const isRange = rangeFromId != null && rangeToId != null && rangeFromId !== rangeToId;
+  const activeTurnId = isRange
+    ? null
+    : (recentTurnId ?? turn?.id ?? availTurns[0]?.id ?? null);
+
+  const { visibleTurns, hiddenEmptyCount, totalEmptyCount } = filterVisibleTurns(availTurns, {
+    hideEmpty: hideEmptyTurns,
+    activeTurnId,
+    rangeFromId: isRange ? rangeFromId : null,
+    rangeToId: isRange ? rangeToId : null,
+  });
+
+  const fromIdxFull = isRange ? availTurns.findIndex((x) => x.id === rangeFromId) : -1;
+  const toIdxFull = isRange ? availTurns.findIndex((x) => x.id === rangeToId) : -1;
+  const spanLo = fromIdxFull >= 0 && toIdxFull >= 0 ? Math.min(fromIdxFull, toIdxFull) : -1;
+  const spanHi = fromIdxFull >= 0 && toIdxFull >= 0 ? Math.max(fromIdxFull, toIdxFull) : -1;
+
+  const clActive = Boolean(clFilter);
+  const scopedMap = scopedFileKeysByTurn && typeof scopedFileKeysByTurn.has === "function" && typeof scopedFileKeysByTurn.get === "function"
+    ? scopedFileKeysByTurn
+    : null;
+
+  const items = visibleTurns.map((t) => {
+    const fullIdx = availTurns.findIndex((x) => x.id === t.id);
+    const isLatest = fullIdx === 0;
+    const isFrom = isRange && t.id === rangeFromId;
+    const isTo = isRange && t.id === rangeToId;
+    const inRange = isRange && spanLo >= 0 && fullIdx >= spanLo && fullIdx <= spanHi;
+    const isSelected = isRange ? (isFrom || isTo) : (t.id === activeTurnId);
+    const rangeEdge = isFrom ? "From" : (isTo ? "To" : "");
+    const reviewedCount = clActive
+      ? (scopedMap?.has(t.id) ? countReviewedForTurn(t.id, reviewedKeys, scopedMap.get(t.id)) : 0)
+      : countReviewedForTurn(t.id, reviewedKeys);
+    return {
+      key: `turn:${t.id}`,
+      turn: t,
+      isSelected,
+      inRange,
+      rangeEdge,
+      isLatest,
+      reviewedCount,
+      pickMode: turnRangePickMode,
+    };
+  });
+
+  const effAnchorId = anchorId ?? rangeFromId ?? activeTurnId ?? availTurns[0]?.id ?? null;
+  const anchorTurn = availTurns.find((x) => x.id === effAnchorId) ?? availTurns[0];
+  const singleHistorical = !isRange && activeTurnId != null && availTurns.length > 1 && availTurns[0]?.id !== activeTurnId;
+  const sinceReviewed = !turnRangePickMode
+    ? findSinceLastReviewedCandidate(availTurns, reviewedKeys, {
+        clFilter,
+        scopedFileKeysByTurn: scopedMap,
+      })
+    : null;
+  const showSinceReviewed = Boolean(
+    sinceReviewed &&
+    !(isRange && rangeFromId === sinceReviewed.fromTurn.id && rangeToId === sinceReviewed.toTurn.id) &&
+    !(!isRange && sinceReviewed.newTurnCount === 1 && activeTurnId === sinceReviewed.toTurn.id)
+  );
+
+  return {
+    availTurns,
+    isRange,
+    activeTurnId,
+    items,
+    hiddenEmptyCount,
+    totalEmptyCount,
+    anchorTurn,
+    singleHistorical,
+    sinceReviewed,
+    showSinceReviewed,
+    showHideEmptyBtn: totalEmptyCount > 0 || hideEmptyTurns,
+  };
+}
+
+/**
+ * Format a turn record into concise display fields for the Turn History Picker overlay & timeline.
  * Returns `{ label, sublabel, badge, statusKind }`.
  */
 export function formatTurnPickerItem(t, opts = {}) {
-  const { isCurrent = false, isLatest = false, nowMs = Date.now() } = opts || {};
+  const {
+    isCurrent = false,
+    isLatest = false,
+    nowMs = Date.now(),
+    reviewedCount = 0,
+  } = opts || {};
   if (!t || typeof t !== "object") {
     return { label: "Turn", sublabel: "", badge: "", statusKind: "done" };
   }
@@ -674,9 +1056,9 @@ export function formatTurnPickerItem(t, opts = {}) {
   const rawCount = t.file_count;
   const parsedCount =
     rawCount != null && rawCount !== "" && typeof rawCount !== "boolean" ? Number(rawCount) : NaN;
-  const filePart = Number.isFinite(parsedCount) && parsedCount >= 0
-    ? `${Math.floor(parsedCount)}f`
-    : null;
+  const fileCountNum = Number.isFinite(parsedCount) && parsedCount >= 0 ? Math.floor(parsedCount) : null;
+  const filePart = fileCountNum !== null ? `${fileCountNum}f` : null;
+  const filesPreviewText = formatTurnFilesPreview(t.files_preview, fileCountNum ?? 0, 38);
 
   const parts = [turnTitle];
   if (statusKind === "live" || statusKind === "blocked") {
@@ -702,6 +1084,9 @@ export function formatTurnPickerItem(t, opts = {}) {
   }
 
   const subParts = [];
+  if (filesPreviewText) {
+    subParts.push(filesPreviewText);
+  }
   const clNum = nonEmptyString(t.cl_number);
   if (clNum) {
     subParts.push(clNum === "default" ? "default CL" : `CL #${clNum}`);
@@ -712,6 +1097,10 @@ export function formatTurnPickerItem(t, opts = {}) {
   const deletedTotal = Number.isFinite(rawDeleted) && rawDeleted > 0 ? Math.floor(rawDeleted) : 0;
   if (addedTotal + deletedTotal > 0) {
     subParts.push(`+${addedTotal}/-${deletedTotal}`);
+  }
+  const revNum = Number.isFinite(Number(reviewedCount)) ? Math.floor(Number(reviewedCount)) : 0;
+  if (revNum > 0 && fileCountNum && fileCountNum > 0) {
+    subParts.push(revNum >= fileCountNum ? `${fileCountNum}/${fileCountNum} reviewed` : `${revNum}/${fileCountNum} reviewed`);
   }
   const agent = nonEmptyString(t.agent_name) || nonEmptyString(t.agent);
   const term = nonEmptyString(t.terminal_id) || nonEmptyString(t.terminal);
@@ -815,6 +1204,10 @@ export function formatBasisProvenance(opts = {}) {
   }
 
   const isHistorical = Boolean(selBasis?.isHistorical);
+  const isRange = Boolean(selBasis?.isRange);
+  const rangeTurnCount = Number(selBasis?.rangeTurnCount ?? 0);
+  const fromLogical = selBasis?.fromTurnLogical ?? null;
+  const toLogical = selBasis?.toTurnLogical ?? null;
   const mapped = source ? BASIS_PROVENANCE_MAP[source] ?? null : null;
   const basisLabelText = nonEmptyString(selBasis?.label);
 
@@ -823,7 +1216,22 @@ export function formatBasisProvenance(opts = {}) {
   const isFallback = mapped ? mapped.isFallback : false;
 
   let comparisonText;
-  if (isHistorical && basisLabelText) {
+  if (isRange) {
+    const countSuffix = rangeTurnCount > 1 ? ` (${rangeTurnCount} turns)` : "";
+    if (isFallback) {
+      comparisonText = isHistorical && toLogical != null
+        ? `P4 have → Turn #${toLogical} end (fallback)`
+        : "P4 have → Working copy (fallback)";
+    } else if (isHistorical && fromLogical != null && toLogical != null) {
+      comparisonText = `Turn #${fromLogical} start → Turn #${toLogical} end${countSuffix} (frozen)`;
+    } else if (fromLogical != null) {
+      comparisonText = `Turn #${fromLogical} start → Working copy${countSuffix}`;
+    } else if (basisLabelText) {
+      comparisonText = `${basisLabelText} → Working copy${countSuffix}`;
+    } else {
+      comparisonText = `Turn range → Working copy${countSuffix}`;
+    }
+  } else if (isHistorical && basisLabelText) {
     comparisonText = isFallback
       ? `P4 have → ${basisLabelText} end (fallback)`
       : `${basisLabelText} start → end (frozen)`;
@@ -1186,6 +1594,7 @@ export function formatScopeBreadcrumb(opts = {}) {
     allWorkspaces = false,
     clFilter = null,
     turn = null,
+    turnRange = null,
     turnPosition = null,
   } = opts || {};
 
@@ -1205,7 +1614,9 @@ export function formatScopeBreadcrumb(opts = {}) {
     else parts.push(/^cl\s*#/i.test(cl) ? cl : `CL #${cl}`);
   }
 
-  if (turn && typeof turn === "object") {
+  if (turnRange && typeof turnRange === "object" && turnRange.from_turn && turnRange.to_turn) {
+    parts.push(formatTurnRangeLabel(turnRange.from_turn, turnRange.to_turn));
+  } else if (turn && typeof turn === "object") {
     const turnNum = turn.logical_turn ?? turn.turn ?? turn.id;
     if (turnNum != null && turnNum !== "") {
       parts.push(`Turn #${turnNum}`);
@@ -1213,7 +1624,7 @@ export function formatScopeBreadcrumb(opts = {}) {
   }
 
   const pos = nonEmptyString(turnPosition);
-  if (pos) {
+  if (pos && !turnRange) {
     parts.push(pos);
   }
 

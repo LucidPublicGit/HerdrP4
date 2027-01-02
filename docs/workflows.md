@@ -83,12 +83,12 @@ px check-locks //depot/Game/Source/Weapons/Weapon.cpp //depot/Game/Content/Maps/
 
 Reviewing a 25-file, 6-turn agent CL in one monolithic diff causes review fatigue and missed regressions. Instead, review **one turn at a time** in the Herdr **P4 Sidecar** panel (or `px recent`), verify high-risk files first, and check off files as you go.
 
-### Step 1: Isolate What Just Changed (`Last Turn` & Rolling Windows)
+### Step 1: Isolate What Just Changed (`Turns` & Rolling Windows)
 
 Use the mode strip at the top of the **P4 Sidecar** panel:
 
 - **`All CLs`** — Full multi-workspace `Workspace -> Pending CL -> File` tree. Files touched in the latest turn carry a `T#<N>` + clock badge.
-- **`Last Turn`** (toggle with `t`) — Isolates only the files modified during the active agent's latest turn (even inside a long-lived CL).
+- **`Turns`** (toggle with `t`) — Isolates the files modified in the active agent's latest turn, any historical turn, or a cumulative multi-turn range (`Turns #A–#B`).
 - **`5m` | `15m` | `1h`** — Rolling time windows when you want a burst of recent edits across turns.
 
 From the CLI, run the equivalent queries anytime:
@@ -96,7 +96,9 @@ From the CLI, run the equivalent queries anytime:
 ```sh
 px recent --window last-turn
 px recent --workspace agent-combat --cl 101 --window last-turn --include-diffs
+px recent --workspace agent-combat --from-turn 10 --to-turn 30 --include-diffs
 px file-diff --rel-path Source/Player/PlayerCharacter.h --since-turn 42
+px file-diff --rel-path Source/Player/PlayerCharacter.h --from-turn 10 --to-turn 30
 ```
 
 ### Step 2: Narrow Scope Before Reading Diffs (`W`, `L`, Right-Click Drill-Down)
@@ -105,15 +107,16 @@ When multiple agents or CLs are active simultaneously, narrow your view before i
 
 - Press **`W`** to cycle workspace scope (`Auto` → `All WS` → active workspace → `Auto`), or click a workspace pill in the scope strip.
 - Press **`L`** to open the **CL Scope Picker** and filter turns to a specific `CL #<N>`, `default`, or `unopened` local files.
-- **Drill down directly from `All CLs`:** Right-click any changelist row and choose **"Inspect turns for CL #…"** (or right-click a workspace row and choose **"Inspect turns for workspace `<name>`"**) to jump straight into `Last Turn` mode pre-scoped to that CL or workspace.
+- **Drill down directly from `All CLs`:** Right-click any changelist row and choose **"Inspect turns for CL #…"** (or right-click a workspace row and choose **"Inspect turns for workspace `<name>`"**) to jump straight into `Turns` mode pre-scoped to that CL or workspace.
 - When edits in a turn span multiple changelists, the sidecar automatically displays **CL-grouped turn file lists** with per-CL `+added / -deleted` totals; click any CL group header to filter to that CL.
 - Press **`g`** to open the **Agent Picker** to pin a specific live Herdr terminal or return to **`Auto-latch active terminal`**.
 
-### Step 3: Step Through Turn History & Verify Diff Basis
+### Step 3: Browse the Turn Timeline, Compare Multi-Turn Ranges & Verify Diff Basis
 
-- Press **`T`** (or click the turn label) to open the **Turn History Picker** showing every recorded turn with file count, `+added/-deleted` delta, CL, and live/blocked/done status.
-- Press **`,` / `.`** (or click the `<` / `>` chevrons) to step to an older or newer turn. Historical turns show a **`Historical`** badge and freeze their diff at turn end.
-- Press **`0`** (or click **`Latest`**) to jump immediately back to the newest turn.
+- Press **`T`** (or click the bordered turn combobox) in **Turns** mode to expand the inline **Turn Timeline** directly above the file list. Each turn row previews its top touched filenames, `+added / −deleted` diffstat pips, CL, timestamp, and reviewed progress (`✓`), and stays open while you click through turns to compare them. Toggle **`Hide 0f`** to collapse zero-edit turns.
+- Press **`R`** (or click **`Range`** / **`Since #N →`** / **`Since reviewed`**, or right-click any turn row) to inspect a cumulative multi-turn interdiff (`Turns #A–#B` or `Turn #A → Latest`) without falling all the way back to `P4 Have`.
+- Press **`,` / `.`** (or click the `<` / `>` chevrons in either the Sidecar Panel or Wide Diff Pane) to step to an older or newer turn. Historical turns show a **`Historical`** badge and freeze their diff at turn end.
+- Press **`0`** (or click **`Latest`**) to jump immediately back to the newest single turn.
 - Press **`d`** to toggle the diff basis between **`Δ Turn #N`** (just what this turn changed) and **`P4 Have`** (cumulative CL diff against Perforce) or **`Full File`** (for unopened hook-tracked files). Check the provenance bar below the toolbar to confirm whether the baseline is `Turn snapshot`, `Prior snapshot`, `Pre-edit hook`, `New file`, or an amber `P4 have fallback`. When you see an amber **`P4 have fallback`**, no pre-turn local baseline existed for that file, so the displayed diff falls back to `P4 Have` and may include earlier-turn edits from the same CL (see [Baseline Provenance](architecture.md#4-turn-scoped-recent-changes--cognitive-load-reduction)).
 
 ### Step 4: Prioritize High-Risk Files & Track Review Progress
@@ -124,7 +127,7 @@ When multiple agents or CLs are active simultaneously, narrow your view before i
   3. **`Largest Δ`** — Tackles biggest line changes while attention is freshest.
 - Press **`v`** to mark or unmark the active file as reviewed (persisted per host, showing a `reviewed/total` progress pill in both the sidecar and wide diff pane).
 - Press **`Enter`** to open or focus the **Wide Diff Pane** (`Unified` via `u`, `Split` side-by-side via `s`, hunk jumps via `[` / `]` or `p` / `n`, cross-file stepping via `j` / `k`, and **`c`** to toggle the synced **CVD-safe Blue/Amber** palette).
-- Press **`Esc`** to unwind cleanly in stages: close inline diff → clear recent workspace/CL scope → exit back to `All CLs` → clear active tree filters.
+- Press **`Esc`** to unwind cleanly in stages: cancel range pick → close inline turn timeline → exit active turn range → close inline diff → clear recent workspace/CL scope → exit back to `All CLs` → clear active tree filters.
 
 *(For the complete Sidecar Panel and Wide Diff Pane keybinding reference, see [Keyboard Shortcuts in `herdr-mod/RECIPE.md`](../herdr-mod/RECIPE.md#keyboard-shortcuts).)*
 
@@ -240,7 +243,7 @@ warn_default_cl = true
 HerdrP4 is built to coexist cleanly alongside [`wkruan/herdr-app-perforce`](https://github.com/wkruan/herdr-app-perforce) without modifying Herdr's core binaries:
 
 - **`wkruan/herdr-app-perforce`** gives you a deep, P4V-style pending changelist view for the focused space's single client.
-- **`perforce-sidecar` (`px`)** complements it with **multi-workspace** change & diff visibility across every registered P4 client at once, `Last Turn` / rolling-window turn diffs, cross-workspace `+l` lock/overlap alerts, and pending `px approvals` gates.
+- **`perforce-sidecar` (`px`)** complements it with **multi-workspace** change & diff visibility across every registered P4 client at once, `Turns` / multi-turn range & rolling-window diffs, cross-workspace `+l` lock/overlap alerts, and pending `px approvals` gates.
 
 ### Hot-Reloading Updates
 

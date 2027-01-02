@@ -313,6 +313,8 @@ px file-diff [OPTIONS]
 | `--depot <DEPOT>` | — | Depot path of the file (e.g., `//depot/Game/Source/Player/PlayerCharacter.h`). |
 | `--rel-path <PATH>` | — | Workspace-relative path (supports both opened and unopened local files). |
 | `--since-turn <TURN_ID>` | — | Diff against the baseline captured for a specific tracked agent turn ID (`Δ Turn #N`). |
+| `--from-turn <TURN_ID>` | — | Start of a multi-turn range diff (inclusive; baseline taken at the start of this turn). |
+| `--to-turn <TURN_ID>` | — | End of a multi-turn range diff (inclusive; defaults to working copy when omitted). |
 | `--since-ms <EPOCH_MS>` | — | Diff against the baseline captured at or before a specific Unix epoch millisecond timestamp. |
 | `--shelved <CL>` | — | Inspect shelved diff from a specific changelist (`p4 describe -S -du <cl>`). |
 | `--limit <LINES>` | `1500` | Maximum number of diff lines to emit (`0` disables truncation). |
@@ -323,7 +325,12 @@ px file-diff -w ws-agent-combat --depot //depot/Game/Source/Player/PlayerCharact
 
 # Isolated single-turn delta diff
 px file-diff -w ws-agent-combat --rel-path Game/Source/Player/PlayerCharacter.h --since-turn 12
+
+# Cumulative multi-turn range diff (Turn #10 start -> Turn #12 end; omit --to-turn for working copy)
+px file-diff -w ws-agent-combat --rel-path Game/Source/Player/PlayerCharacter.h --from-turn 10 --to-turn 12
 ```
+
+*(Flag rules: `--since-turn` cannot be combined with `--from-turn` / `--to-turn`, and `--to-turn` requires `--from-turn`.)*
 
 ---
 
@@ -489,6 +496,8 @@ px recent [OPTIONS]
 | `--terminal <ID>` | all terminals | Filter by Herdr terminal ID. |
 | `--window <MODE>` | `last-turn` | Window mode: `last-turn`, `live`, `5m`, `15m`, `1h`, or `all`. |
 | `--turn-id <ID>` | — | Inspect a specific logical turn ID from `agent_turns`. |
+| `--from-turn <ID>` | — | Start of a multi-turn range (inclusive; baseline taken at the start of this turn). |
+| `--to-turn <ID>` | — | End of a multi-turn range (inclusive; defaults to the latest turn / working copy when omitted). |
 | `--cl <CL>` | all CLs | Filter turns and files to a specific Perforce changelist number, `"default"`, or `"unopened"`. |
 | `--include-diffs` | `false` | Embed pre-computed unified diffs inline per file (up to 6,000 total lines across the response). |
 | `--diff-limit <LINES>` | `1500` | Maximum lines per inline diff when `--include-diffs` is enabled. |
@@ -499,7 +508,12 @@ px recent --window last-turn
 
 # CL-scoped turn files with inline diffs for a specific workspace
 px recent -w ws-agent-combat --cl 101 --window last-turn --include-diffs --json
+
+# Net cumulative changes across a multi-turn range (omit --to-turn to compare through latest)
+px recent -w ws-agent-combat --from-turn 10 --to-turn 12 --include-diffs
 ```
+
+*(Flag rules: `--turn-id` cannot be combined with `--from-turn` / `--to-turn`, and `--to-turn` requires `--from-turn`.)*
 
 ---
 

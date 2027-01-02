@@ -37,6 +37,14 @@ pub struct FileDiffArgs {
     #[arg(long)]
     pub since_turn: Option<i64>,
 
+    /// Start of a multi-turn range diff (inclusive; baseline taken at start of this turn)
+    #[arg(long)]
+    pub from_turn: Option<i64>,
+
+    /// End of a multi-turn range diff (inclusive; defaults to working copy when omitted)
+    #[arg(long)]
+    pub to_turn: Option<i64>,
+
     /// Diff against the baseline captured at or before a specific epoch timestamp (ms)
     #[arg(long)]
     pub since_ms: Option<i64>,
@@ -1125,14 +1133,20 @@ pub fn cmd_file_diff(ctx: &AppContext, args: FileDiffArgs) -> Result<i32> {
     }
 
     let ws = ctx.resolve_workspace()?;
-    let result = if args.since_turn.is_some() || args.since_ms.is_some() {
-        crate::recent::compute_recent_file_diff(
+    let result = if args.since_turn.is_some()
+        || args.from_turn.is_some()
+        || args.to_turn.is_some()
+        || args.since_ms.is_some()
+    {
+        crate::recent::compute_recent_file_diff_with_range(
             &ctx.store,
             ctx.runner(),
             &ws,
             args.depot.as_deref(),
             args.rel_path.as_deref(),
             args.since_turn,
+            args.from_turn,
+            args.to_turn,
             args.since_ms,
             args.limit,
         )?
@@ -1677,5 +1691,90 @@ mod tests {
             err.to_string().contains("is not registered"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_cmd_file_diff_range_dispatch_and_conflict_validation() {
+        use crate::config::{AppConfig, PolicyConfig};
+        use crate::p4::SystemP4Runner;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws");
+        fs::create_dir_all(ws_root.join("Source")).unwrap();
+        let file_path = ws_root.join("Source/Combat.cpp");
+        fs::write(&file_path, "int hp = 1;\n").unwrap();
+
+        let db_path = dir.path().join("state.db");
+        let store = Store::open(&db_path).unwrap();
+        let ws = WorkspaceRecord {
+            id: "ws-fd".into(),
+            name: "worker-fd".into(),
+            root_path: ws_root.to_string_lossy().to_string(),
+            p4client: "client_fd".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2027-01-01T00:00:00Z".into(),
+        };
+        store.upsert_workspace(&ws).unwrap();
+
+        let t0 = 1_700_200_000_000i64;
+        let (t1, _) = crate::recent::record_turn_start(&store, &ws, &[], "t1", "claude", 1, t0).unwrap();
+        crate::recent::record_hook_edit(&store, &ws, &[], &file_path, "pre", Some("t1"), t0 + 1000).unwrap();
+        fs::write(&file_path, "int hp = 1;\nint step1 = 2;\n").unwrap();
+        crate::recent::record_hook_edit(&store, &ws, &[], &file_path, "post", Some("t1"), t0 + 2000).unwrap();
+        crate::recent::record_turn_end(&store, &ws, &[], "t1", "claude", 1, "done", t0 + 3000).unwrap();
+
+        let (t2, _) = crate::recent::record_turn_start(&store, &ws, &[], "t1", "claude", 2, t0 + 4000).unwrap();
+        fs::write(&file_path, "int hp = 1;\nint step1 = 2;\nint step2 = 3;\n").unwrap();
+        crate::recent::record_turn_end(&store, &ws, &[], "t1", "claude", 2, "done", t0 + 5000).unwrap();
+
+        let ctx = AppContext {
+            config: AppConfig::default(),
+            policy: PolicyConfig::default(),
+            db_path,
+            store,
+            runner: SystemP4Runner::default(),
+            json: true,
+            workspace_override: Some(ws.id.clone()),
+            cwd: ws_root,
+        };
+
+        // Valid range dispatch exits 0
+        assert_eq!(
+            cmd_file_diff(
+                &ctx,
+                FileDiffArgs {
+                    depot: None,
+                    rel_path: Some("Source/Combat.cpp".into()),
+                    since_turn: None,
+                    from_turn: Some(t1.id),
+                    to_turn: Some(t2.id),
+                    since_ms: None,
+                    shelved: None,
+                    limit: 1500,
+                }
+            )
+            .unwrap(),
+            EXIT_OK
+        );
+
+        // Conflicting --since-turn + --from-turn errors cleanly
+        let err = cmd_file_diff(
+            &ctx,
+            FileDiffArgs {
+                depot: None,
+                rel_path: Some("Source/Combat.cpp".into()),
+                since_turn: Some(t1.id),
+                from_turn: Some(t1.id),
+                to_turn: Some(t2.id),
+                since_ms: None,
+                shelved: None,
+                limit: 1500,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--since-turn cannot be combined"));
     }
 }

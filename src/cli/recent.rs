@@ -76,6 +76,14 @@ pub struct RecentArgs {
     #[arg(long)]
     pub turn_id: Option<i64>,
 
+    /// Start of a multi-turn range (inclusive; baseline taken at start of this turn)
+    #[arg(long)]
+    pub from_turn: Option<i64>,
+
+    /// End of a multi-turn range (inclusive; defaults to latest turn / working copy when omitted)
+    #[arg(long)]
+    pub to_turn: Option<i64>,
+
     /// Filter turns and files to a specific Perforce changelist number, "default", or "unopened"
     #[arg(long)]
     pub cl: Option<String>,
@@ -367,7 +375,20 @@ fn format_recent_report_output(report: &crate::recent::RecentReport, json_mode: 
         })
         .unwrap_or_default();
 
-    if let Some(ref turn) = report.turn {
+    if let Some(ref tr) = report.turn_range {
+        let live_tag = if tr.to_turn.is_live { " LIVE" } else { "" };
+        let _ = writeln!(
+            out,
+            "Recent changes · Turns #{}–#{} ({} turns, terminal={}, agent={}){}{}",
+            tr.from_turn.logical_turn,
+            tr.to_turn.logical_turn,
+            tr.turn_count,
+            tr.to_turn.terminal_id,
+            tr.to_turn.agent_name,
+            live_tag,
+            cl_header_tag
+        );
+    } else if let Some(ref turn) = report.turn {
         let live_tag = if turn.is_live { " LIVE" } else { "" };
         let _ = writeln!(
             out,
@@ -453,6 +474,8 @@ pub fn cmd_recent(ctx: &AppContext, args: RecentArgs) -> Result<i32> {
             include_diffs: args.include_diffs,
             diff_limit: args.diff_limit,
             cl_filter: args.cl,
+            from_turn_id: args.from_turn,
+            to_turn_id: args.to_turn,
         },
     )?;
 
@@ -642,6 +665,8 @@ mod tests {
                     terminal: Some("t1".into()),
                     window: "last-turn".into(),
                     turn_id: None,
+                    from_turn: None,
+                    to_turn: None,
                     cl: None,
                     include_diffs: false,
                     diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
@@ -780,6 +805,7 @@ mod tests {
                 include_diffs: false,
                 diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
                 cl_filter: Some("100".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -799,6 +825,7 @@ mod tests {
                 include_diffs: false,
                 diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
                 cl_filter: Some("unopened".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -837,7 +864,38 @@ mod tests {
         assert!(text_default.contains("Source/Combat.cpp (default,"), "text_default={text_default}");
         assert!(!text_default.contains("CL#default"), "text_default={text_default}");
 
-        // Exercise cmd_recent with cl: Some("100") and cl: Some("unopened") in both JSON and text modes
+        // Verify range text header output from format_recent_report_output
+        let mut rep_range = rep_100.clone();
+        let t_one = rep_100.turn.clone().unwrap();
+        let mut t_two = t_one.clone();
+        t_two.id += 1;
+        t_two.logical_turn = 2;
+        rep_range.effective_window = "turn-range".into();
+        rep_range.turn_range = Some(crate::recent::RecentTurnRange {
+            from_turn: t_one,
+            to_turn: t_two,
+            turn_count: 2,
+            is_to_latest: true,
+        });
+        let text_range = format_recent_report_output(&rep_range, false).unwrap();
+        assert!(
+            text_range.contains("Recent changes · Turns #1–#2 (2 turns,"),
+            "text_range={text_range}"
+        );
+
+        // Add a second turn so cmd_recent exercises end-to-end --from-turn / --to-turn (bounded + open-ended)
+        let t1_id = rep_100.turn.as_ref().unwrap().id;
+        let t2_start_ms = rep_100.turn.as_ref().unwrap().started_at_ms + 5_000;
+        let (t2_rec, _) = ctx
+            .store
+            .begin_or_continue_turn("t-cl", "claude", Some(&ws.id), 2, t2_start_ms, 0)
+            .unwrap();
+        fs::write(&f100, "int hp = 1;\nint hp2 = 2;\nint hp3 = 3;\n").unwrap();
+        ctx.store
+            .finish_turn("t-cl", "claude", Some(&ws.id), 2, "done", t2_start_ms + 1_000)
+            .unwrap();
+
+        // Exercise cmd_recent with cl: Some("100") and cl: Some("unopened"), plus end-to-end range flags in JSON and text modes
         ctx.workspace_override = Some(ws.name.clone());
         for json_mode in [true, false] {
             ctx.json = json_mode;
@@ -849,7 +907,28 @@ mod tests {
                             terminal: Some("t-cl".into()),
                             window: "last-turn".into(),
                             turn_id: None,
+                            from_turn: None,
+                            to_turn: None,
                             cl: Some(cl.into()),
+                            include_diffs: false,
+                            diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
+                        }
+                    )
+                    .unwrap(),
+                    EXIT_OK
+                );
+            }
+            for to_turn in [Some(t2_rec.id), None] {
+                assert_eq!(
+                    cmd_recent(
+                        &ctx,
+                        RecentArgs {
+                            terminal: Some("t-cl".into()),
+                            window: "last-turn".into(),
+                            turn_id: None,
+                            from_turn: Some(t1_id),
+                            to_turn,
+                            cl: None,
                             include_diffs: false,
                             diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
                         }

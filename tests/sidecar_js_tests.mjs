@@ -795,6 +795,7 @@ test("GPUI mod static audit: zero .on_click( calls inside virtual-list row rende
     ["panel.js:fileRow", extractBraceBlock(panelSrc, /\bfileRow\s*\([^)]*\)\s*\{/, "panel.js:fileRow")],
     ["panel.js:recentGroupRow", extractBraceBlock(panelSrc, /\brecentGroupRow\s*\([^)]*\)\s*\{/, "panel.js:recentGroupRow")],
     ["panel.js:recentFileRow", extractBraceBlock(panelSrc, /\brecentFileRow\s*\([^)]*\)\s*\{/, "panel.js:recentFileRow")],
+    ["panel.js:turnRow", extractBraceBlock(panelSrc, /\bturnRow\s*\([^)]*\)\s*\{/, "panel.js:turnRow")],
     ["panel.js:renderAlertItem", extractBraceBlock(panelSrc, /\bconst\s+renderAlertItem\s*=\s*\([^)]*\)\s*=>\s*\{/, "panel.js:renderAlertItem")],
     ["panel.js:renderMenuRow", extractBraceBlock(panelSrc, /\bfunction\s+renderMenuRow\s*\([^)]*\)\s*\{/, "panel.js:renderMenuRow")],
     ["px.js:diffRow", extractBraceBlock(pxSrc, /\bexport\s+function\s+diffRow\s*\([^)]*\)\s*\{/, "px.js:diffRow")],
@@ -909,6 +910,11 @@ test("GPUI mod hygiene: safe localStorage wrappers, no swallowed errors, no bott
   for (const [name, src] of [["panel.js", panelSrc], ["diff.js", diffSrc], ["px.js", pxSrc], ["recent.js", recentSrc]]) {
     assert.equal(src.includes(".catch(() => {})"), false, `${name} must not silently swallow errors`);
     if (name === "panel.js" || name === "diff.js") {
+      assert.equal(
+        /\.flex_shrink\(\s*\)/.test(src),
+        false,
+        `${name} must pass explicit numeric factor to .flex_shrink(n)`
+      );
       assert.equal(
         src.includes(".absolute().bottom(0)"),
         false,
@@ -2104,6 +2110,7 @@ function createFakeGpui() {
     const node = {
       _tag: tag,
       _id: null,
+      _h: null,
       _children: [],
       _onClick: null,
       _onItemClick: null,
@@ -2115,6 +2122,7 @@ function createFakeGpui() {
       get(target, prop) {
         if (typeof prop === "string" && prop.startsWith("_")) return target[prop];
         if (prop === "id") return (v) => { target._id = v; return proxy; };
+        if (prop === "h") return (v) => { target._h = v; return proxy; };
         if (prop === "child") return (c) => { if (c !== undefined && c !== null) target._children.push(c); return proxy; };
         if (prop === "children") return (arr) => { if (Array.isArray(arr)) target._children.push(...arr); return proxy; };
         if (prop === "when") return (cond, fn) => { if (cond && typeof fn === "function") fn(proxy); return proxy; };
@@ -4549,29 +4557,41 @@ test("GPUI panel.js: historical turn picker overlay, position 2/3, Historical/La
   assert.ok(trigger, "expected px-turn-picker-trigger");
   assert.match(collectNodeText(trigger).join(" "), /Turn #2 · 2\/3/, "turn label must show position 2/3");
 
-  // Click turn picker trigger -> opens overlay with formatted turns + Jump to Latest
+  // Click turn picker trigger in Turns mode -> toggles inline collapsible Turn Timeline (no transient popup!)
   trigger._onClick({}, cx);
+  assert.equal(panel.turnListOpen, true, "clicking px-turn-picker-trigger in Turns mode must open inline turn timeline");
+  assert.equal(env.overlays.length, 0, "inline turn timeline must not open a modal popup");
+  tree = panel.render(cx);
+  const timeline = findNodeById(tree, "px-turn-timeline");
+  assert.ok(timeline, "expected inline #px-turn-timeline drawer");
+  const turnVlist = findAllNodes(timeline, (n) => n._tag === "v_virtual_list" && n._id === "px-turn-list")[0];
+  assert.ok(turnVlist, "expected virtualized px-turn-list inside inline timeline");
+  turnVlist._onItemClick("turn:10", cx);
+  await cx.flush();
+  assert.equal(panel.recentTurnId, 10);
+  assert.equal(panel.turnListOpen, true, "clicking a turn in inline timeline keeps timeline open for rapid browsing");
+  tree = panel.render(cx);
+  assert.match(collectNodeText(findNodeById(tree, "px-turn-picker-trigger")).join(" "), /Turn #1 · 3\/3/);
+
+  // Direct openTurnPicker() overlay also works cleanly and dispatches select-turn
+  panel.openTurnPicker();
   assert.equal(env.overlays.length, 1);
   const pickerMenu = env.overlays[0].props.menu;
   assert.ok(pickerMenu.some((item) => item.label === "Jump to Latest" && item.shortcut === "0"));
-  const turn1ItemIdx = pickerMenu.findIndex((item) => String(item.label || "").includes("Turn #1"));
-  assert.ok(turn1ItemIdx >= 0, "expected Turn #1 entry in turn picker overlay");
-
-  // Render overlay via copyMenu() and click Turn #1 -> dispatches PANEL_ACTION and jumps directly
+  const turn2ItemIdx = pickerMenu.findIndex((item) => String(item.label || "").includes("Turn #2"));
+  assert.ok(turn2ItemIdx >= 0, "expected Turn #2 entry in turn picker overlay");
   env.setProps({ menu: pickerMenu, overlay: "ov-turn-picker" });
   const overlayTree = env.copyMenu();
-  const turn1Row = findNodeById(overlayTree, `px-menu-${turn1ItemIdx}`);
-  assert.ok(turn1Row && typeof turn1Row._onClick === "function");
-  turn1Row._onClick({}, cx);
+  const turn2Row = findNodeById(overlayTree, `px-menu-${turn2ItemIdx}`);
+  assert.ok(turn2Row && typeof turn2Row._onClick === "function");
+  turn2Row._onClick({}, cx);
   assert.equal(env.closeOverlays, 1);
   assert.equal(env.sharedState.get("perforce-sidecar.panel-action").action, "select-turn");
-  assert.equal(env.sharedState.get("perforce-sidecar.panel-action").turnId, 10);
-
+  assert.equal(env.sharedState.get("perforce-sidecar.panel-action").turnId, 20);
   panel.pollSharedRequests(cx);
   await cx.flush();
-  assert.equal(panel.recentTurnId, 10);
-  tree = panel.render(cx);
-  assert.match(collectNodeText(findNodeById(tree, "px-turn-picker-trigger")).join(" "), /Turn #1 · 3\/3/);
+  assert.equal(panel.recentTurnId, 20);
+  panel.turnListOpen = false;
 
   // Press `0` -> returns to latest turn
   panel.key({ key: "0" }, cx);
@@ -8754,4 +8774,672 @@ test("GPUI panel.js R5: Auto-scope cross-workspace agent switch clears incompati
   await cx.flush();
   assert.equal(panel.activeAgent?.workspaceId, "ws-1");
   assert.equal(panel.recentClFilter, null, "unpinAgent back to ws-1 in Auto scope must clear ws-2 CL #200");
+});
+
+/* -------------------------------------------------------------------------- */
+/* Option 3: Inline Turn Timeline, File Previews, Ranges, & Wide Diff Sync    */
+/* -------------------------------------------------------------------------- */
+
+test("recent.js: formatTurnFilesPreview, formatTurnRangeLabel, normalizeTurnRangeSelection, filterVisibleTurns, and findSinceLastReviewedCandidate", () => {
+  assert.equal(Recent.MODE_LABELS["last-turn"], "Turns");
+  assert.equal(
+    Recent.formatTurnFilesPreview(["PlayerCharacter.h", "Weapon.cpp", "DashAbility.cpp"], 4, 34),
+    "PlayerCharacter.h, Weapon.cpp +2",
+  );
+  assert.equal(Recent.formatTurnFilesPreview(["VeryLongFileNameHere.cpp"], 1, 10), "VeryLongFileNameHere.cpp");
+  assert.equal(Recent.formatTurnFilesPreview([], 0), "");
+
+  const t1 = { id: 10, logical_turn: 1, status: "done", is_live: false, file_count: 2, files_preview: ["A.cpp", "B.cpp"] };
+  const t2 = { id: 20, logical_turn: 2, status: "done", is_live: false, file_count: 0, files_preview: [] };
+  const t3 = { id: 30, logical_turn: 3, status: "done", is_live: false, file_count: 1, files_preview: ["C.cpp"] };
+  const t4 = { id: 40, logical_turn: 4, status: "done", is_live: false, file_count: 1, files_preview: ["D.cpp"] };
+  const avail = [t4, t3, t2, t1]; // newest-first
+
+  assert.equal(Recent.formatTurnRangeLabel(t1, t4), "Turns #1–#4");
+  assert.equal(Recent.formatTurnRangeLabel(t1, t4, { preferLatestLabel: true, isToLatest: true }), "Turn #1 → Latest");
+  assert.equal(Recent.formatTurnRangeLabel(t3, t3), "Turn #3");
+  assert.equal(Recent.formatBasisLabel({ kind: "turn_range", fromTurn: 2, toTurn: 4 }), "Turns #2–#4");
+
+  // Order-insensitive normalization
+  const rFwd = Recent.normalizeTurnRangeSelection(10, 40, avail);
+  const rRev = Recent.normalizeTurnRangeSelection(40, 10, avail);
+  assert.equal(rFwd.fromTurnId, 10);
+  assert.equal(rFwd.toTurnId, null); // 40 is newest (index 0)
+  assert.equal(rFwd.turnCount, 4);
+  assert.equal(rFwd.isToLatest, true);
+  assert.equal(rFwd.isSingle, false);
+  assert.deepEqual(rRev, rFwd);
+
+  const rBounded = Recent.normalizeTurnRangeSelection(30, 10, avail);
+  assert.equal(rBounded.fromTurnId, 10);
+  assert.equal(rBounded.toTurnId, 30);
+  assert.equal(rBounded.turnCount, 3);
+  assert.equal(rBounded.isToLatest, false);
+
+  const rSingle = Recent.normalizeTurnRangeSelection(30, 30, avail);
+  assert.equal(rSingle.isSingle, true);
+
+  // filterVisibleTurns hides 0f turns unless pinned or live
+  const filt = Recent.filterVisibleTurns(avail, { hideEmpty: true, activeTurnId: 40 });
+  assert.deepEqual(filt.visibleTurns.map((t) => t.id), [40, 30, 10]);
+  assert.equal(filt.hiddenEmptyCount, 1);
+  assert.equal(filt.totalEmptyCount, 1);
+
+  const filtPinned = Recent.filterVisibleTurns(avail, { hideEmpty: true, activeTurnId: 20 });
+  assert.deepEqual(filtPinned.visibleTurns.map((t) => t.id), [40, 30, 20, 10]);
+  assert.equal(filtPinned.hiddenEmptyCount, 0);
+
+  // findSinceLastReviewedCandidate detects newest fully-reviewed historical turn
+  const reviewed = new Set([
+    Recent.makeReviewKey({ turnId: 10, wsId: "ws-1", relPath: "A.cpp" }),
+    Recent.makeReviewKey({ turnId: 10, wsId: "ws-1", relPath: "B.cpp" }),
+  ]);
+  assert.equal(Recent.countReviewedForTurn(10, reviewed), 2);
+  const sinceRev = Recent.findSinceLastReviewedCandidate(avail, reviewed);
+  assert.ok(sinceRev);
+  assert.equal(sinceRev.reviewedTurn.id, 10);
+  assert.equal(sinceRev.fromTurn.id, 20);
+  assert.equal(sinceRev.toTurn.id, 40);
+  assert.equal(sinceRev.newTurnCount, 3);
+
+  // formatTurnPickerItem includes files_preview and reviewed progress in sublabel
+  const picked = Recent.formatTurnPickerItem(t1, { reviewedCount: 2 });
+  assert.ok(picked.sublabel.includes("A.cpp, B.cpp"), `expected files preview in sublabel, got: ${picked.sublabel}`);
+  assert.ok(picked.sublabel.includes("2/2 reviewed"), `expected reviewed count in sublabel, got: ${picked.sublabel}`);
+
+  // formatBasisProvenance handles range (live, frozen, fallback)
+  const provLive = Recent.formatBasisProvenance({
+    meta: { basis_label: "Turns #2–#4 (turn_start)" },
+    selBasis: { isRange: true, isHistorical: false, rangeTurnCount: 3, fromTurnLogical: 2, toTurnLogical: 4, label: "Turns #2–#4" },
+    showingRecent: true,
+  });
+  assert.equal(provLive.comparisonText, "Turn #2 start → Working copy (3 turns)");
+
+  const provFrozen = Recent.formatBasisProvenance({
+    meta: { basis_label: "Turns #1–#3 (turn_start)" },
+    selBasis: { isRange: true, isHistorical: true, rangeTurnCount: 3, fromTurnLogical: 1, toTurnLogical: 3, label: "Turns #1–#3" },
+    showingRecent: true,
+  });
+  assert.equal(provFrozen.comparisonText, "Turn #1 start → Turn #3 end (3 turns) (frozen)");
+
+  const bc = Recent.formatScopeBreadcrumb({
+    workspaceName: "worker-1",
+    clFilter: "100",
+    turnRange: { from_turn: t1, to_turn: t3 },
+  });
+  assert.equal(bc, "worker-1 · CL #100 · Turns #1–#3");
+});
+
+test("px.js: fetchRecent, fetchFileDiff, and makeDiffCacheKey emit exact --from-turn / --to-turn range args", async () => {
+  const calls = [];
+  const px = loadPxModule({
+    exec: async (_cmd, args) => {
+      calls.push(Array.from(args));
+      return { code: 0, stdout: JSON.stringify({ files: [], lines: [] }), stderr: "" };
+    },
+  });
+
+  await px.fetchRecent({ cwd: "/w", on: null }, { window: "last-turn", fromTurn: 10, toTurn: 30, includeDiffs: true });
+  assert.deepEqual(calls[0], ["recent", "--window", "last-turn", "--from-turn", "10", "--to-turn", "30", "--include-diffs", "--json"]);
+
+  await px.fetchRecent({ cwd: "/w", on: null }, { window: "last-turn", fromTurn: 10 });
+  assert.deepEqual(calls[1], ["recent", "--window", "last-turn", "--from-turn", "10", "--json"]);
+
+  await px.fetchFileDiff({ cwd: "/w", on: null }, "ws-1", "//depot/A.cpp", 1500, null, { fromTurn: 10, toTurn: 30, relPath: "A.cpp" });
+  assert.deepEqual(calls[2], ["file-diff", "--workspace", "ws-1", "--depot", "//depot/A.cpp", "--rel-path", "A.cpp", "--limit", "1500", "--from-turn", "10", "--to-turn", "30", "--json"]);
+
+  assert.equal(
+    px.makeDiffCacheKey("", "ws-1", "//depot/A.cpp", "A.cpp", null, { fromTurn: 10, toTurn: 30 }),
+    "|ws-1|//depot/A.cpp|A.cpp||range:10:30",
+  );
+  assert.equal(
+    px.makeDiffCacheKey("", "ws-1", "//depot/A.cpp", "A.cpp", null, { fromTurn: 10 }),
+    "|ws-1|//depot/A.cpp|A.cpp||range:10:latest",
+  );
+});
+
+test("GPUI panel.js + diff.js: inline Turn Timeline, Hide 0f, Range pick (R), Since #N, Since reviewed, right-click menu, Esc cascade, and Wide Diff turn stepping", async () => {
+  const now = Date.now();
+  const turns = [
+    { id: 40, logical_turn: 4, status: "done", is_live: false, file_count: 1, added_total: 8, deleted_total: 2, cl_number: "100", agent_name: "claude", terminal_id: "t1", ended_at_ms: now - 30_000, materialized_at_ms: now - 25_000, files_preview: ["Weapon.cpp"] },
+    { id: 30, logical_turn: 3, status: "done", is_live: false, file_count: 0, added_total: 0, deleted_total: 0, cl_number: "100", agent_name: "claude", terminal_id: "t1", ended_at_ms: now - 90_000, materialized_at_ms: now - 85_000, files_preview: [] },
+    { id: 20, logical_turn: 2, status: "done", is_live: false, file_count: 2, added_total: 20, deleted_total: 5, cl_number: "100", agent_name: "claude", terminal_id: "t1", ended_at_ms: now - 180_000, materialized_at_ms: now - 175_000, files_preview: ["Combat.cpp", "Dash.cpp"] },
+    { id: 10, logical_turn: 1, status: "done", is_live: false, file_count: 1, added_total: 12, deleted_total: 0, cl_number: "100", agent_name: "claude", terminal_id: "t1", ended_at_ms: now - 300_000, materialized_at_ms: now - 295_000, files_preview: ["Combat.cpp"] },
+  ];
+
+  const mkFile = (rel, added, deleted) => ({
+    workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+    depot_path: `//depot/Game/${rel}`, rel_path: `Game/${rel}`, action: "edit",
+    cl: "100", is_opened: true, is_binary: false, added, deleted,
+    modified_at_ms: now - 10_000, baseline_source: "turn_start",
+    diff: { lines: ["@@ -1,1 +1,2 @@", " int x = 1;", `+int y = ${added};`], truncated: false, note: null, diff_basis: "turn", basis_label: "Turn (turn_start)" },
+  });
+
+  const sharedState = new Map();
+  const storage = new Map();
+  const recentCalls = [];
+  const env = loadPanelModule({
+    sharedState,
+    storage,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    panes: [{ pane: "p1", tab: "t-1", cwd: "/work/ws-1", terminal: "t1" }],
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 4, cwd: "/work/ws-1" }],
+    fetchTree: async () => ({
+      generated_at: new Date(now).toISOString(),
+      cached: false,
+      workspaces: [{
+        workspace_id: "ws-1", name: "agent-combat", p4client: "dev_combat", role: "worker",
+        root_path: "/work/ws-1", opened_total: 2,
+        changelists: [{
+          change: "100", cl_number: 100, description: "Combat polish", status: "pending", shelved: false, shelved_count: 0,
+          files: [
+            { depot_path: "//depot/Game/Weapon.cpp", rel_path: "Game/Weapon.cpp", action: "edit", file_type: "text", have_rev: 1, head_rev: 1 },
+            { depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp", action: "edit", file_type: "text", have_rev: 1, head_rev: 1 },
+          ],
+        }],
+      }],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async (_target, opts) => {
+      recentCalls.push({ ...opts });
+      if (opts?.fromTurn != null) {
+        const fromT = turns.find((x) => x.id === opts.fromTurn) ?? turns[turns.length - 1];
+        const toT = opts.toTurn != null ? (turns.find((x) => x.id === opts.toTurn) ?? turns[0]) : turns[0];
+        const fromIdx = turns.findIndex((x) => x.id === fromT.id);
+        const toIdx = turns.findIndex((x) => x.id === toT.id);
+        return {
+          generated_at: new Date(now).toISOString(),
+          window: "last-turn",
+          effective_window: "turn-range",
+          turn: toT,
+          turn_range: {
+            from_turn: fromT,
+            to_turn: toT,
+            turn_count: Math.abs(fromIdx - toIdx) + 1,
+            is_to_latest: toIdx === 0,
+          },
+          available_turns: turns,
+          available_cls: [],
+          files: [mkFile("Combat.cpp", 28, 7), mkFile("Weapon.cpp", 8, 2)],
+        };
+      }
+      const targetTurn = opts?.turnId != null ? (turns.find((x) => x.id === opts.turnId) ?? turns[0]) : turns[0];
+      const files = targetTurn.id === 30
+        ? []
+        : targetTurn.id === 20
+          ? [mkFile("Combat.cpp", 15, 3), mkFile("Dash.cpp", 5, 2)]
+          : [mkFile(targetTurn.files_preview[0] || "Weapon.cpp", targetTurn.added_total, targetTurn.deleted_total)];
+      return {
+        generated_at: new Date(now).toISOString(),
+        window: "last-turn",
+        effective_window: "last-turn",
+        turn: targetTurn,
+        turn_range: null,
+        available_turns: turns,
+        available_cls: [],
+        files,
+      };
+    },
+  });
+
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  // Switch into Turns mode and press T -> opens inline Turn Timeline
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+  assert.equal(panel.turnListOpen, false);
+  panel.key({ key: "T" }, cx);
+  assert.equal(panel.turnListOpen, true);
+
+  let tree = panel.render(cx);
+  assert.ok(findNodeById(tree, "px-turn-timeline"), "inline turn timeline must render when turnListOpen=true");
+  let turnList = findAllNodes(tree, (n) => n._tag === "v_virtual_list" && n._id === "px-turn-list")[0];
+  assert.equal(turnList._count, 4);
+  // Zero .on_click on virtualized turn rows & file previews shown in row text
+  const renderedTurnRows = turnList._renderRange({ start: 0, end: 4 });
+  for (const r of renderedTurnRows) assert.equal(r._onClick, null);
+  assert.ok(collectNodeText(renderedTurnRows[2]).join(" ").includes("Combat.cpp, Dash.cpp"));
+
+  // Toggle Hide 0f -> hides Turn #3 (0f), persists preference, renders footer "Show 1 empty turn"
+  findNodeById(tree, "px-turn-hide-empty")._onClick({}, cx);
+  assert.equal(panel.hideEmptyTurns, true);
+  assert.equal(storage.get("px-sidecar-hide-empty:local"), "1");
+  tree = panel.render(cx);
+  turnList = findAllNodes(tree, (n) => n._tag === "v_virtual_list" && n._id === "px-turn-list")[0];
+  assert.equal(turnList._count, 3, "empty Turn #3 must be hidden when hideEmptyTurns=true");
+  assert.ok(findNodeById(tree, "px-turn-show-empty"), "expected Show 1 empty turn footer");
+
+  // Click Turn #1 -> selects Turn #1, shows "Since #1 →" button; mark its file reviewed so "Since reviewed" appears later
+  turnList._onItemClick("turn:10", cx);
+  await cx.flush();
+  assert.equal(panel.recentTurnId, 10);
+  assert.equal(panel.turnListOpen, true, "inline timeline stays open while auditioning turns");
+  panel.toggleReviewed(panel.selKey, cx); // marks Game/Combat.cpp reviewed in Turn #1 (1/1)
+  tree = panel.render(cx);
+  assert.ok(findNodeById(tree, "px-turn-since-selected"), "expected Since #1 → shortcut on historical turn");
+  assert.ok(findNodeById(tree, "px-turn-since-reviewed"), "expected Since reviewed shortcut when Turn #1 is 1/1 reviewed");
+
+  // Click "Since #1 →" -> fetches range fromTurn=10 to latest!
+  findNodeById(tree, "px-turn-since-selected")._onClick({}, cx);
+  await cx.flush();
+  assert.equal(panel.turnRangeFromId, 10);
+  assert.equal(panel.turnRangeToId, null);
+  assert.equal(recentCalls.at(-1).fromTurn, 10);
+  assert.equal(recentCalls.at(-1).toTurn, undefined);
+
+  tree = panel.render(cx);
+  assert.ok(findNodeById(tree, "px-turn-range-badge"), "expected Range badge in turn bar");
+  assert.match(collectNodeText(findNodeById(tree, "px-turn-picker-trigger")).join(" "), /Turns #1–#4/);
+
+  // Right-click Turn #2 in timeline -> context menu offers range options
+  panel.turnItemMenu("turn:20");
+  const ctxMenu = env.overlays.at(-1).props.menu;
+  assert.ok(ctxMenu.some((m) => m.action === "select-turn-range" && m.payload.fromTurnId === 20));
+
+  // Press R -> enters range pick mode; clicking Turn #2 while anchored at Turn #1 sets bounded range Turns #1–#2
+  panel.key({ key: "R" }, cx);
+  assert.equal(panel.turnRangePickMode, true);
+  turnList._onItemClick("turn:20", cx);
+  await cx.flush();
+  assert.equal(panel.turnRangePickMode, false);
+  assert.equal(panel.turnRangeFromId, 10);
+  assert.equal(panel.turnRangeToId, 20);
+  assert.equal(recentCalls.at(-1).fromTurn, 10);
+  assert.equal(recentCalls.at(-1).toTurn, 20);
+
+  // Sync Wide Diff Pane: verifies #pxd-turn-nav, #pxd-range-badge, and `,` / `.` / `0` turn navigation!
+  const diffEnv = loadDiffModule({
+    sharedState,
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    panes: [{ pane: "p-diff", tab: "t-1", mod: "perforce-sidecar" }],
+    props: { view: "diff", space: "sp-1", on: null },
+  });
+  const diffPane = new diffEnv.DiffPane();
+  diffPane.init(cx);
+  diffPane.render(cx);
+  await cx.flush();
+  const diffTree = diffPane.render(cx);
+  assert.ok(findNodeById(diffTree, "pxd-turn-nav"), "Wide Diff Pane must show turn stepper in Turns mode");
+  assert.ok(findNodeById(diffTree, "pxd-range-badge"), "Wide Diff Pane must show Range provenance badge");
+  assert.match(collectNodeText(findNodeById(diffTree, "pxd-turn-nav")).join(" "), /Turns #1–#2/);
+
+  // Press `0` in Wide Diff Pane -> jumps panel back to latest single turn!
+  diffPane.key({ key: "0" }, cx);
+  panel.pollSharedRequests(cx);
+  await cx.flush();
+  assert.equal(panel.turnRangeFromId, null);
+  assert.equal(panel.recentTurnId, null);
+
+  // Esc unwind: Range Pick Mode -> closes Turn Timeline -> closes Diff
+  panel.key({ key: "R" }, cx);
+  assert.equal(panel.turnRangePickMode, true);
+  panel.key({ key: "escape" }, cx);
+  assert.equal(panel.turnRangePickMode, false);
+  assert.equal(panel.turnListOpen, true);
+  panel.key({ key: "escape" }, cx);
+  assert.equal(panel.turnListOpen, false);
+});
+
+test("GPUI panel.js R2 hardening: reveal-all-cls clears range/timeline, frozen cache hit cancels stale in-flight fetch, Esc exits range, net-0 range empty state, and short-window diff reserve", async () => {
+  const now = Date.now();
+  const turns = [
+    { id: 30, logical_turn: 3, status: "done", is_live: false, file_count: 1, added_total: 4, deleted_total: 1, cl_number: "100", agent_name: "claude", terminal_id: "t1", ended_at_ms: now - 20_000, materialized_at_ms: now - 15_000, files_preview: ["Combat.cpp"] },
+    { id: 20, logical_turn: 2, status: "done", is_live: false, file_count: 1, added_total: 6, deleted_total: 2, cl_number: "100", agent_name: "claude", terminal_id: "t1", ended_at_ms: now - 60_000, materialized_at_ms: now - 55_000, files_preview: ["Combat.cpp"] },
+    { id: 10, logical_turn: 1, status: "done", is_live: false, file_count: 1, added_total: 5, deleted_total: 0, cl_number: "100", agent_name: "claude", terminal_id: "t1", ended_at_ms: now - 120_000, materialized_at_ms: now - 115_000, files_preview: ["Combat.cpp"] },
+  ];
+  const mkFile = (added) => ({
+    workspace_id: "ws-1", workspace_name: "agent-combat", p4client: "dev_combat",
+    depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp", action: "edit",
+    cl: "100", is_opened: true, is_binary: false, added, deleted: 0,
+    modified_at_ms: now - 10_000, baseline_source: "turn_start",
+    diff: { lines: ["@@ -1,1 +1,2 @@", " int a = 1;", `+int b = ${added};`], truncated: false, note: null, diff_basis: "turn", basis_label: "Turn (turn_start)" },
+  });
+
+  let releaseSlowFetch = null;
+  let stallNextFetch = false;
+  let returnEmptyRange = false;
+  const recentCalls = [];
+  const env = loadPanelModule({
+    spaces: [{ id: "sp-1", active: true, folder: "/work/ws-1", tabs: [{ id: "t-1", active: true }] }],
+    panes: [{ pane: "p1", tab: "t-1", cwd: "/work/ws-1", terminal: "t1" }],
+    terminals: [{ id: "t1", agent: "claude", status: "done", turn: 3, cwd: "/work/ws-1" }],
+    fetchTree: async () => ({
+      generated_at: new Date(now).toISOString(),
+      cached: false,
+      workspaces: [{
+        workspace_id: "ws-1", name: "agent-combat", p4client: "dev_combat", role: "worker",
+        root_path: "/work/ws-1", opened_total: 1,
+        changelists: [{
+          change: "100", cl_number: 100, description: "Combat", status: "pending", shelved: false, shelved_count: 0,
+          files: [{ depot_path: "//depot/Game/Combat.cpp", rel_path: "Game/Combat.cpp", action: "edit", file_type: "text", have_rev: 1, head_rev: 1 }],
+        }],
+      }],
+      active_overlaps: [],
+      pending_approvals: [],
+    }),
+    fetchRecent: async (_target, opts) => {
+      recentCalls.push({ ...opts });
+      if (stallNextFetch) {
+        stallNextFetch = false;
+        await new Promise((resolve) => { releaseSlowFetch = resolve; });
+      }
+      if (opts?.fromTurn != null) {
+        const fromT = turns.find((t) => t.id === opts.fromTurn) ?? turns[2];
+        const toT = opts.toTurn != null ? (turns.find((t) => t.id === opts.toTurn) ?? turns[0]) : turns[0];
+        const isToLatest = toT.id === turns[0].id;
+        return {
+          generated_at: new Date(now).toISOString(),
+          window: "last-turn",
+          effective_window: "turn-range",
+          turn: toT,
+          turn_range: { from_turn: fromT, to_turn: toT, turn_count: isToLatest ? 3 : 2, is_to_latest: isToLatest },
+          available_turns: turns,
+          available_cls: [],
+          files: returnEmptyRange ? [] : [mkFile(9)],
+        };
+      }
+      const target = opts?.turnId != null ? (turns.find((t) => t.id === opts.turnId) ?? turns[0]) : turns[0];
+      return {
+        generated_at: new Date(now).toISOString(),
+        window: "last-turn",
+        effective_window: "last-turn",
+        turn: target,
+        turn_range: null,
+        available_turns: turns,
+        available_cls: [],
+        files: [mkFile(target.added_total)],
+      };
+    },
+  });
+
+  const cx = makeTestCx();
+  cx.trackSpawns = false;
+  const panel = new env.Panel();
+  panel.init(cx);
+  cx.trackSpawns = true;
+  panel.tick(cx, false);
+  await cx.flush();
+
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+
+  // 1. Seed frozen historical Turn #1 (id=10) into turnCache, then start a stalled fetch for Turn #2 (id=20),
+  //    then jump back to cached Turn #1 BEFORE Turn #2 resolves -> stale Turn #2 must NOT clobber Turn #1!
+  panel.selectTurnById(10, cx);
+  await cx.flush();
+  assert.equal(panel.recentData.turn.id, 10);
+
+  stallNextFetch = true;
+  panel.selectTurnById(20, cx);
+  assert.equal(panel.recentBusy, true);
+  // Immediately select cached frozen Turn #1 while Turn #2 fetch is still in flight
+  panel.selectTurnById(10, cx);
+  assert.equal(panel.recentBusy, false, "frozen cache hit must clear recentBusy");
+  assert.equal(panel.recentData.turn.id, 10);
+  // Resolve the stale Turn #2 fetch -> must be ignored because recentRunId was bumped!
+  releaseSlowFetch();
+  await cx.flush();
+  assert.equal(panel.recentData.turn.id, 10, "stale in-flight Turn #2 must NOT clobber frozen cached Turn #1");
+
+  // 2. Net-0 empty turn range displays accurate range empty state + Return to Latest button
+  returnEmptyRange = true;
+  panel.setTurnRange(10, 20, cx);
+  await cx.flush();
+  let tree = panel.render(cx);
+  const emptyText = collectNodeText(tree).join(" ");
+  assert.ok(emptyText.includes("No net file changes across Turns #1–#2"), `expected net-0 range message, got: ${emptyText}`);
+  const returnLatestBtn = findNodeById(tree, "px-recent-range-latest");
+  assert.ok(returnLatestBtn, "expected #px-recent-range-latest recovery button");
+  returnEmptyRange = false;
+
+  // 3. Esc stage 3 exits active turn range (when timeline is closed) back to latest single turn
+  panel.turnListOpen = false;
+  panel.key({ key: "escape" }, cx);
+  await cx.flush();
+  assert.equal(panel.turnRangeFromId, null, "Esc must exit active turn range back to latest single turn");
+
+  // 4. Open-ended range + open inline Turn Timeline + Reveal in All CLs -> clears range, closes timeline, refreshes latest turn
+  panel.setTurnRange(10, null, cx);
+  await cx.flush();
+  panel.turnListOpen = true;
+  const callsBeforeReveal = recentCalls.length;
+  panel.applyPanelAction({ action: "reveal-all-cls", fk: "ws-1\0//depot/Game/Combat.cpp" }, cx);
+  await cx.flush();
+  assert.equal(panel.recentMode, "all");
+  assert.equal(panel.turnRangeFromId, null, "reveal-all-cls must clear turnRangeFromId");
+  assert.equal(panel.turnRangeToId, null, "reveal-all-cls must clear turnRangeToId");
+  assert.equal(panel.turnListOpen, false, "reveal-all-cls must close inline turn timeline");
+  assert.ok(recentCalls.length > callsBeforeReveal, "reveal-all-cls from open-ended range must refresh latest single turn");
+  assert.equal(recentCalls.at(-1).fromTurn, undefined, "refreshed All CLs recent fetch must be single latest turn");
+
+  // 5. Short-window layout (height=480, width=380) & ultra-short (height=360) with Turn Timeline open:
+  //    verifies numeric listH leaves >= 96px diff reserve at 480px, proportional split at 360px, and hides #px-turn-meta-bar on empty turns
+  panel.setRecentMode("last-turn", cx);
+  await cx.flush();
+  panel.size = { width: 380, height: 480 };
+  panel.turnListOpen = true;
+  tree = panel.render(cx);
+  assert.ok(findNodeById(tree, "px-turn-bar"), "expected #px-turn-bar");
+  assert.ok(findNodeById(tree, "px-turn-meta-bar"), "expected separate #px-turn-meta-bar so #px-turn-bar never crowds at 380px");
+  assert.ok(findNodeById(tree, "px-turn-timeline-actions"), "expected scrollable #px-turn-timeline-actions");
+  assert.ok(findNodeById(tree, "px-diff-basis-bar"), "inline diff must still render in 480px window with timeline open");
+  const listContainer480 = findAllNodes(tree, (n) => n._h != null && n._children?.some((ch) => ch?._id === "px-recent-list"))[0];
+  assert.ok(listContainer480 && listContainer480._h > 0, "expected explicit numeric listH on recent list container");
+  assert.ok(listContainer480._h <= 120, `expected bounded listH at 480px height, got ${listContainer480._h}`);
+
+  panel.size = { width: 380, height: 360 };
+  tree = panel.render(cx);
+  const listContainer360 = findAllNodes(tree, (n) => n._h != null && n._children?.some((ch) => ch?._id === "px-recent-list"))[0];
+  assert.ok(listContainer360 && listContainer360._h <= 52, `ultra-short 360px viewport must not pin listH > 52, got ${listContainer360?._h}`);
+
+  // 6. Empty rolling window omits redundant #px-turn-meta-bar
+  panel.recentData = { ...panel.recentData, turn: null, turn_range: null, files: [] };
+  panel.recentMode = "15m";
+  tree = panel.render(cx);
+  assert.equal(findNodeById(tree, "px-turn-meta-bar"), null, "empty rolling window must omit #px-turn-meta-bar");
+
+  // 7. Open-ended range availableRecentBasis passes concrete toTurn id so px file-diff matches px recent on multi-terminal workspaces
+  panel.recentMode = "last-turn";
+  panel.recentData = {
+    ...panel.recentData,
+    turn: turns[0],
+    turn_range: { from_turn: turns[2], to_turn: turns[0], turn_count: 3, is_to_latest: true },
+    files: [mkFile(9)],
+  };
+  panel.rebuildRecent();
+  const rangeBasis = panel.availableRecentBasis(panel.recentRows[0]);
+  assert.equal(rangeBasis.fromTurn, 10);
+  assert.equal(rangeBasis.toTurn, 30, "availableRecentBasis must pass concrete toTurn id even when is_to_latest=true");
+
+  // 8. Mode strip tooltip reflects multi-turn browsing/ranges
+  tree = panel.render(cx);
+  const turnsModeBtn = findNodeById(tree, "px-mode-last-turn");
+  assert.match(turnsModeBtn?._tooltip ?? "", /turns.*ranges/i, "Turns mode pill tooltip must mention turns and ranges");
+
+  // 9. Cross-terminal to-latest range must NOT be misclassified as historical by isViewingHistoricalTurn()
+  const crossTurns = [
+    { ...turns[0], id: 40, logical_turn: 4, terminal_id: "t2" },
+    { ...turns[1], id: 20, logical_turn: 2, terminal_id: "t1" },
+  ];
+  panel.recentData = {
+    ...panel.recentData,
+    available_turns: crossTurns,
+    turn: crossTurns[0],
+    turn_range: { from_turn: crossTurns[1], to_turn: crossTurns[0], turn_count: 2, is_to_latest: true },
+  };
+  panel.setTurnRange(20, null, cx);
+  assert.equal(panel.turnRangeToId, 40, "cross-terminal to-latest range pins concrete toTurnId");
+  assert.equal(panel.isViewingHistoricalTurn(), false, "cross-terminal to-latest range must not be classified as historical");
+
+  // 10. End-to-end Panel CL-scoped reviewed counts & Since reviewed via buildScopedTurnFileKeys() + turnCache
+  const clReviewed = new Set(["turn:20\0ws-1\0Source/OtherCl.cpp"]);
+  assert.equal(
+    Recent.countReviewedForTurn(20, clReviewed, new Set(["ws-1\0Source/Combat.cpp"])),
+    0,
+    "reviewed file in another CL must not count toward filtered CL turn"
+  );
+  assert.equal(
+    Recent.findSinceLastReviewedCandidate(turns, clReviewed, {
+      clFilter: "100",
+      scopedFileKeysByTurn: new Map([[20, new Set(["ws-1\0Source/Combat.cpp"])]]),
+    }),
+    null,
+    "CL-filtered Since reviewed must not trigger from reviews in another CL"
+  );
+  // Render real Panel with active recentClFilter, seeded turnCache, open Turn Timeline, and openTurnPicker()
+  panel.recentMode = "last-turn";
+  panel.turnRangeFromId = null;
+  panel.turnRangeToId = null;
+  panel.recentTurnId = null;
+  panel.recentClFilter = "100";
+  panel.turnListOpen = true;
+  panel.reviewedKeys = new Set(["turn:10\0ws-1\0Source/OtherCl.cpp"]);
+  panel.recentData = {
+    ...panel.recentData,
+    available_turns: turns,
+    turn: turns[0],
+    turn_range: null,
+    files: [mkFile(9)],
+  };
+  const cacheKey10 = panel.turnCacheKey(10);
+  panel.turnCache.set(cacheKey10, {
+    turn: turns[2],
+    available_turns: turns,
+    files: [{ ...mkFile(5), rel_path: "Source/Combat.cpp" }],
+  });
+  panel.rebuildRecent();
+  tree = panel.render(cx);
+  assert.equal(
+    findNodeById(tree, "px-turn-since-reviewed"),
+    null,
+    "Panel render with active CL filter must not trigger Since reviewed from another CL's reviewed key"
+  );
+  env.overlays.length = 0;
+  panel.openTurnPicker();
+  assert.equal(env.overlays.length, 1, "openTurnPicker() must succeed under active recentClFilter");
+  // Now mark Turn #1's CL#100 file reviewed (resolved via turnCache while Turn #3 is active) -> Since reviewed appears!
+  panel.reviewedKeys.add("turn:10\0ws-1\0Source/Combat.cpp");
+  tree = panel.render(cx);
+  assert.ok(
+    findNodeById(tree, "px-turn-since-reviewed"),
+    "Panel buildScopedTurnFileKeys() must match turnCache entries using '|' delimiter and surface Since reviewed"
+  );
+  // Verify turnItemMenu Copy px recent command preserves active --cl filter
+  env.overlays.length = 0;
+  panel.turnItemMenu("turn:10");
+  const copyCmdItem = env.overlays[0]?.props?.menu?.find((m) => m.label === "Copy px recent command");
+  assert.ok(copyCmdItem?.text?.includes("--cl 100"), `expected --cl 100 in copied command, got: ${copyCmdItem?.text}`);
+
+  // Verify hidden turnListOpen on 0-turn scope does not consume a silent Esc press (clears CL scope directly!)
+  panel.recentData = { ...panel.recentData, available_turns: [], turn: null, turn_range: null, files: [] };
+  panel.rebuildRecent();
+  panel.select(null);
+  panel.turnListOpen = true;
+  panel.key({ key: "escape" }, cx);
+  assert.equal(panel.turnListOpen, false, "hidden turnListOpen must clear on Esc");
+  assert.equal(panel.recentClFilter, null, "single Esc with invisible timeline must fall through to clear CL scope");
+  panel.recentClFilter = null;
+  panel.turnListOpen = false;
+
+  // 11. Failed fetchRecent while prior turn rows remain mounted surfaces visible #px-recent-error banner with Retry + Dismiss
+  panel.recentData = {
+    ...panel.recentData,
+    available_turns: turns,
+    turn: turns[0],
+    turn_range: null,
+    files: [mkFile(5)],
+  };
+  panel.rebuildRecent();
+  panel.recentError = "turn #999 not found";
+  tree = panel.render(cx);
+  const recentErrBanner = findNodeById(tree, "px-recent-error");
+  assert.ok(recentErrBanner, "recentError must render inline #px-recent-error banner even when prior turn rows remain mounted");
+  assert.ok(collectNodeText(recentErrBanner).join(" ").includes("turn #999 not found"));
+  assert.ok(findNodeById(tree, "px-recent-error-retry"), "expected Retry button on #px-recent-error banner");
+  const dismissErrBtn = findNodeById(tree, "px-recent-error-dismiss");
+  assert.ok(dismissErrBtn, "expected Dismiss button on #px-recent-error banner");
+  dismissErrBtn._onClick({}, cx);
+  assert.equal(panel.recentError, null, "dismissing #px-recent-error must clear recentError");
+});
+
+test("GPUI diff.js R3: Wide Diff toolbar uses scrollable controls container and deduplicates Range label alongside #pxd-turn-nav", async () => {
+  const sharedState = new Map([
+    ["perforce-sidecar.nav", {
+      byHost: {
+        "": {
+          host: "",
+          mode: "last-turn",
+          total: 2,
+          index: 0,
+          canPrev: false,
+          canNext: true,
+          reviewed: false,
+          reviewedCount: 0,
+          turnLabel: "Turns #1–#3",
+          isRange: true,
+          isHistoricalTurn: false,
+          canOlderTurn: true,
+          canNewerTurn: false,
+        },
+      },
+    }],
+    ["perforce-sidecar.selection", {
+      byHost: {
+        "": {
+          workspaceId: "ws-1",
+          workspaceName: "ws-1",
+          client: "client_ws_1",
+          role: "worker",
+          cl: "100",
+          clKind: "feature",
+          clDesc: "Combat polish",
+          depot: "//depot/Game/Combat.cpp",
+          rel: "Source/Combat.cpp",
+          action: "edit",
+          fileType: "text",
+          isOpened: true,
+          diffBasis: { fromTurn: 10, toTurn: 30, label: "Turns #1–#3" },
+          basisMeta: { rangeTurnCount: 3, isToLatest: true, fromTurnLogical: 1, toTurnLogical: 3 },
+          cwd: "/ws",
+          on: null,
+        },
+      },
+    }],
+  ]);
+  const diffEnv = loadDiffModule({
+    sharedState,
+    spaces: [{ id: "sp-1", active: true, folder: "/ws", tabs: [{ id: "t-1", active: true }] }],
+    panes: [{ pane: "p-diff", tab: "t-1", mod: "perforce-sidecar" }],
+    props: { view: "diff", space: "sp-1", on: null },
+  });
+  const cx = makeTestCx();
+  const pane = new diffEnv.DiffPane();
+  pane.init(cx);
+  pane.render(cx);
+  await cx.flush();
+  const diffTree = pane.render(cx);
+  assert.ok(findNodeById(diffTree, "pxd-toolbar-controls"), "expected scrollable #pxd-toolbar-controls wrapper");
+  const basisBtn = findNodeById(diffTree, "pxd-basis-recent");
+  assert.ok(basisBtn, "expected #pxd-basis-recent toggle");
+  assert.equal(collectNodeText(basisBtn).join(" ").trim(), "Range", "pxd-basis-recent must deduplicate range label to 'Range' when #pxd-turn-nav shows Turns #1–#3");
+  assert.match(basisBtn._tooltip ?? "", /Turns #1–#3/, "pxd-basis-recent tooltip must still include full range label");
+  assert.match(collectNodeText(findNodeById(diffTree, "pxd-turn-nav")).join(" "), /Turns #1–#3/);
+
+  // Stepping onto a 0-edit turn clears selection and renders a turn-specific empty prompt instead of generic text
+  sharedState.set("perforce-sidecar.selection", { byHost: { "": null } });
+  sharedState.set("perforce-sidecar.nav", {
+    byHost: { "": { host: "", mode: "last-turn", total: 0, index: -1, turnLabel: "Turn #2", isRange: false, isHistoricalTurn: true, canOlderTurn: true, canNewerTurn: true } },
+  });
+  const emptyTurnTree = pane.render(cx);
+  assert.ok(
+    collectNodeText(emptyTurnTree).join(" ").includes("No changed files in Turn #2"),
+    "Wide Diff empty prompt must explain 0-edit active turn instead of generic prompt"
+  );
 });

@@ -29,11 +29,13 @@ export const icon = (name) => `mods/${MOD}/${name}.svg`;
 
 export function makeDiffCacheKey(host, workspaceId, depot, rel, shelvedCl, basisArg) {
   const b = basisArg
-    ? (basisArg.sinceTurn != null
-      ? `turn:${basisArg.sinceTurn}`
-      : basisArg.sinceMs != null
-        ? `ms:${basisArg.sinceMs}`
-        : `rel:${basisArg.relPath ?? ""}`)
+    ? (basisArg.fromTurn != null
+      ? `range:${basisArg.fromTurn}:${basisArg.toTurn ?? "latest"}`
+      : basisArg.sinceTurn != null
+        ? `turn:${basisArg.sinceTurn}`
+        : basisArg.sinceMs != null
+          ? `ms:${basisArg.sinceMs}`
+          : `rel:${basisArg.relPath ?? ""}`)
     : "p4_have";
   return `${host ?? ""}|${workspaceId ?? ""}|${depot ?? ""}|${rel ?? ""}|${shelvedCl ?? ""}|${b}`;
 }
@@ -157,11 +159,16 @@ export async function fetchFileDiff(target, workspaceId, depot, limit = 1500, sh
     ...(basis?.relPath ? ["--rel-path", String(basis.relPath)] : []),
     "--limit", String(limit),
     ...(shelved ? ["--shelved", String(shelved)] : []),
-    ...(basis?.sinceTurn != null
-      ? ["--since-turn", String(basis.sinceTurn)]
-      : basis?.sinceMs != null
-        ? ["--since-ms", String(basis.sinceMs)]
-        : []),
+    ...(basis?.fromTurn != null
+      ? [
+          "--from-turn", String(basis.fromTurn),
+          ...(basis.toTurn != null ? ["--to-turn", String(basis.toTurn)] : []),
+        ]
+      : basis?.sinceTurn != null
+        ? ["--since-turn", String(basis.sinceTurn)]
+        : basis?.sinceMs != null
+          ? ["--since-ms", String(basis.sinceMs)]
+          : []),
     "--json",
   ];
   const r = await exec("px", args, execOpts(target));
@@ -178,7 +185,14 @@ export async function fetchRecent(target, opts = {}) {
     ...(opts.terminal ? ["--terminal", String(opts.terminal)] : []),
     ...(opts.workspace ? ["--workspace", String(opts.workspace)] : []),
     ...(opts.window ? ["--window", String(opts.window)] : []),
-    ...(opts.turnId != null ? ["--turn-id", String(opts.turnId)] : []),
+    ...(opts.fromTurn != null
+      ? [
+          "--from-turn", String(opts.fromTurn),
+          ...(opts.toTurn != null ? ["--to-turn", String(opts.toTurn)] : []),
+        ]
+      : opts.turnId != null
+        ? ["--turn-id", String(opts.turnId)]
+        : []),
     ...(opts.cl ? ["--cl", String(opts.cl)] : []),
     ...(opts.includeDiffs ? ["--include-diffs"] : []),
     ...(opts.diffLimit != null ? ["--diff-limit", String(opts.diffLimit)] : []),

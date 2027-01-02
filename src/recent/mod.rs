@@ -1,4 +1,10 @@
 pub mod diff;
+mod range;
+
+use range::{
+    collect_span_turns, effective_span_terminal, evaluate_turn_range_files, order_turn_pair,
+    resolve_range_file_baseline,
+};
 
 use crate::cli::inspect::{
     derive_rel_path, is_binary_filetype, resolve_local_disk_path, sanitize_diff_line,
@@ -30,6 +36,7 @@ const LIVE_MTIME_SAFE_AGE_MS: i64 = 2_000;
 const DEFAULT_PRUNE_RETENTION_HOURS: u64 = 168;
 const RECENT_CANDIDATE_LOOKBACK_MS: i64 = 24 * 3600 * 1000;
 const AVAILABLE_TURNS_LIMIT: usize = 25;
+const TURN_PREVIEW_FILES_MAX: usize = 3;
 
 pub fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
@@ -1918,6 +1925,8 @@ pub struct RecentTurnSummary {
     pub cl_number: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub materialized_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_preview: Vec<String>,
 }
 
 impl RecentTurnSummary {
@@ -1939,8 +1948,17 @@ impl RecentTurnSummary {
             deleted_total: r.deleted_total.max(0) as usize,
             cl_number: (!r.cl_number.is_empty()).then(|| r.cl_number.clone()),
             materialized_at_ms: r.materialized_at_ms,
+            files_preview: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentTurnRange {
+    pub from_turn: RecentTurnSummary,
+    pub to_turn: RecentTurnSummary,
+    pub turn_count: usize,
+    pub is_to_latest: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1971,6 +1989,8 @@ pub struct RecentReportOptions {
     pub include_diffs: bool,
     pub diff_limit: usize,
     pub cl_filter: Option<String>,
+    pub from_turn_id: Option<i64>,
+    pub to_turn_id: Option<i64>,
 }
 
 impl Default for RecentReportOptions {
@@ -1979,6 +1999,8 @@ impl Default for RecentReportOptions {
             include_diffs: false,
             diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
             cl_filter: None,
+            from_turn_id: None,
+            to_turn_id: None,
         }
     }
 }
@@ -2018,12 +2040,48 @@ pub struct RecentReport {
     pub workspace_id: Option<String>,
     pub workspace_name: Option<String>,
     pub turn: Option<RecentTurnSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_range: Option<RecentTurnRange>,
     pub available_turns: Vec<RecentTurnSummary>,
     #[serde(default)]
     pub available_cls: Vec<RecentClFacet>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cl_filter: Option<String>,
     pub files: Vec<RecentFileChange>,
+}
+
+fn file_basename(rel_path: &str) -> String {
+    rel_path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(rel_path)
+        .to_string()
+}
+
+fn derive_files_preview_from_changes(files: &[RecentFileChange], max_items: usize) -> Vec<String> {
+    if files.is_empty() || max_items == 0 {
+        return Vec::new();
+    }
+    let mut idxs: Vec<usize> = (0..files.len()).collect();
+    idxs.sort_by(|&a, &b| {
+        let da = files[a].added.saturating_add(files[a].deleted);
+        let db = files[b].added.saturating_add(files[b].deleted);
+        db.cmp(&da)
+            .then_with(|| files[b].modified_at_ms.cmp(&files[a].modified_at_ms))
+            .then_with(|| files[a].rel_path.cmp(&files[b].rel_path))
+    });
+    let mut out = Vec::with_capacity(max_items);
+    for idx in idxs {
+        if out.len() >= max_items {
+            break;
+        }
+        let base = file_basename(&files[idx].rel_path);
+        if !out.iter().any(|existing| existing == &base) {
+            out.push(base);
+        }
+    }
+    out
 }
 
 fn infer_action(
@@ -3462,6 +3520,105 @@ fn evaluate_turn_files(
     Ok((files, resolved_ws_id, resolved_ws_name))
 }
 
+fn baseline_from_turn_baseline_rec(b: &TurnFileBaselineRecord) -> ResolvedBaseline {
+    if !b.existed {
+        ResolvedBaseline {
+            sha: None,
+            text: Some(String::new()),
+            existed: false,
+            is_binary: false,
+            source: "turn_start".to_string(),
+            mtime_ms: None,
+            byte_len: Some(0),
+        }
+    } else if let Some(ref sha) = b.baseline_sha {
+        ResolvedBaseline {
+            sha: Some(sha.clone()),
+            text: None,
+            existed: true,
+            is_binary: false,
+            source: "turn_start".to_string(),
+            mtime_ms: None,
+            byte_len: None,
+        }
+    } else {
+        ResolvedBaseline {
+            sha: None,
+            text: None,
+            existed: true,
+            is_binary: true,
+            source: "turn_start".to_string(),
+            mtime_ms: None,
+            byte_len: None,
+        }
+    }
+}
+
+fn baseline_from_turn_file_change(fc: &TurnFileChangeRecord) -> Option<ResolvedBaseline> {
+    if !fc.existed_before {
+        return Some(ResolvedBaseline {
+            sha: None,
+            text: Some(String::new()),
+            existed: false,
+            is_binary: false,
+            source: fc.baseline_source.clone(),
+            mtime_ms: None,
+            byte_len: Some(0),
+        });
+    }
+    if fc.is_binary {
+        return Some(ResolvedBaseline {
+            sha: None,
+            text: None,
+            existed: true,
+            is_binary: true,
+            source: fc.baseline_source.clone(),
+            mtime_ms: None,
+            byte_len: None,
+        });
+    }
+    fc.baseline_sha.as_ref().map(|sha| ResolvedBaseline {
+        sha: Some(sha.clone()),
+        text: None,
+        existed: true,
+        is_binary: false,
+        source: fc.baseline_source.clone(),
+        mtime_ms: None,
+        byte_len: None,
+    })
+}
+
+fn after_state_from_turn_file_change(fc: &TurnFileChangeRecord) -> AfterState {
+    if !fc.existed_after {
+        AfterState {
+            sha: None,
+            text: Some(String::new()),
+            existed: false,
+            is_binary: false,
+            mtime_ms: fc.modified_at_ms,
+            byte_len: Some(0),
+        }
+    } else if fc.is_binary {
+        AfterState {
+            sha: None,
+            text: None,
+            existed: true,
+            is_binary: true,
+            mtime_ms: fc.modified_at_ms,
+            byte_len: None,
+        }
+    } else {
+        AfterState {
+            sha: fc.current_sha.clone(),
+            text: None,
+            existed: true,
+            is_binary: false,
+            mtime_ms: fc.modified_at_ms,
+            byte_len: None,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_recent_report_at_with_options(
     store: &Store,
@@ -3483,7 +3640,19 @@ pub fn build_recent_report_at_with_options(
         }
     };
 
+    if explicit_turn_id.is_some()
+        && (options.from_turn_id.is_some() || options.to_turn_id.is_some())
+    {
+        return Err(anyhow!(
+            "--turn-id cannot be combined with --from-turn or --to-turn"
+        ));
+    }
+    if options.to_turn_id.is_some() && options.from_turn_id.is_none() {
+        return Err(anyhow!("--to-turn requires --from-turn"));
+    }
+
     if explicit_turn_id.is_none()
+        && options.from_turn_id.is_none()
         && !matches!(
             norm_window.as_str(),
             "last-turn" | "live" | "5m" | "15m" | "1h" | "all"
@@ -3500,10 +3669,12 @@ pub fn build_recent_report_at_with_options(
     let mut raw_turns =
         store.list_turns_filtered(terminal_filter, ws_id_filter, cl_filter, AVAILABLE_TURNS_LIMIT)?;
 
+    let is_range_request = options.from_turn_id.is_some();
     let is_turn_window =
-        explicit_turn_id.is_some() || norm_window == "last-turn" || norm_window == "live";
+        is_range_request || explicit_turn_id.is_some() || norm_window == "last-turn" || norm_window == "live";
 
     let mut selected_turn: Option<AgentTurnRecord> = None;
+    let mut range_meta: Option<(AgentTurnRecord, AgentTurnRecord, usize, bool)> = None;
     let mut effective_window = norm_window.clone();
     let mut fallback_note: Option<String> = None;
 
@@ -3513,7 +3684,101 @@ pub fn build_recent_report_at_with_options(
     let real_now = now_ms();
 
     if is_turn_window {
-        if let Some(tid) = explicit_turn_id {
+        if let Some(from_id) = options.from_turn_id {
+            let from_rec = store
+                .get_turn_by_id(from_id)?
+                .ok_or_else(|| anyhow!("turn #{from_id} not found"))?;
+            let to_rec = match options.to_turn_id {
+                Some(to_id) => store
+                    .get_turn_by_id(to_id)?
+                    .ok_or_else(|| anyhow!("turn #{to_id} not found"))?,
+                None => raw_turns
+                    .iter()
+                    .find(|t| t.terminal_id == from_rec.terminal_id)
+                    .or_else(|| raw_turns.first())
+                    .cloned()
+                    .unwrap_or_else(|| from_rec.clone()),
+            };
+            let (start_turn, mut end_turn) = order_turn_pair(from_rec, to_rec);
+            for t_ref in [&start_turn, &end_turn] {
+                if !raw_turns.iter().any(|t| t.id == t_ref.id) {
+                    raw_turns.push(t_ref.clone());
+                }
+            }
+            raw_turns.sort_by(|a, b| {
+                b.started_at_ms
+                    .cmp(&a.started_at_ms)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            if raw_turns.len() > AVAILABLE_TURNS_LIMIT {
+                let keep_ids = [start_turn.id, end_turn.id];
+                let mut trimmed: Vec<AgentTurnRecord> = Vec::with_capacity(AVAILABLE_TURNS_LIMIT);
+                for t in &raw_turns {
+                    if trimmed.len() < AVAILABLE_TURNS_LIMIT {
+                        trimmed.push(t.clone());
+                    }
+                }
+                for kid in keep_ids {
+                    if !trimmed.iter().any(|t| t.id == kid) {
+                        if let Some(rec) = raw_turns.iter().find(|t| t.id == kid) {
+                            if let Some(drop_idx) = trimmed.iter().rposition(|t| !keep_ids.contains(&t.id)) {
+                                trimmed[drop_idx] = rec.clone();
+                            } else {
+                                trimmed.push(rec.clone());
+                            }
+                        }
+                    }
+                }
+                trimmed.sort_by(|a, b| {
+                    b.started_at_ms
+                        .cmp(&a.started_at_ms)
+                        .then_with(|| b.id.cmp(&a.id))
+                });
+                raw_turns = trimmed;
+            }
+
+            if start_turn.id == end_turn.id {
+                let (turn_files, r_ws_id, r_ws_name) = evaluate_turn_files(
+                    store,
+                    runner,
+                    &mut end_turn,
+                    &mut raw_turns,
+                    ws_filter,
+                    ws_id_filter,
+                    cl_filter,
+                    now,
+                    real_now,
+                    &options,
+                )?;
+                files = turn_files;
+                resolved_ws_id = r_ws_id;
+                resolved_ws_name = r_ws_name;
+                effective_window = "last-turn".to_string();
+                selected_turn = Some(end_turn);
+            } else {
+                let (range_files, r_ws_id, r_ws_name, turn_count, is_to_latest) =
+                    evaluate_turn_range_files(
+                        store,
+                        runner,
+                        &start_turn,
+                        &end_turn,
+                        &raw_turns,
+                        ws_filter,
+                        terminal_filter,
+                        ws_id_filter,
+                        cl_filter,
+                        now,
+                        real_now,
+                        &options,
+                    )?;
+                files = range_files;
+                resolved_ws_id = r_ws_id;
+                resolved_ws_name = r_ws_name;
+                effective_window = "turn-range".to_string();
+                selected_turn = Some(end_turn.clone());
+                range_meta = Some((start_turn, end_turn, turn_count, is_to_latest));
+            }
+        } else if let Some(tid) = explicit_turn_id {
             let mut found = store
                 .get_turn_by_id(tid)?
                 .ok_or_else(|| anyhow!("turn #{tid} not found"))?;
@@ -3725,19 +3990,32 @@ pub fn build_recent_report_at_with_options(
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
 
-    let selected_id = selected_turn.as_ref().map(|t| t.id);
+    let is_range_active = range_meta.is_some();
+    let selected_id = if is_range_active {
+        None
+    } else {
+        selected_turn.as_ref().map(|t| t.id)
+    };
     let file_count = files.len();
     let selected_added: usize = files.iter().map(|f| f.added).sum();
     let selected_deleted: usize = files.iter().map(|f| f.deleted).sum();
+    let selected_preview = derive_files_preview_from_changes(&files, TURN_PREVIEW_FILES_MAX);
 
-    let turn_summary = selected_turn.as_ref().map(|t| {
-        let mut s = RecentTurnSummary::from_record(t, Some(file_count));
-        s.added_total = selected_added;
-        s.deleted_total = selected_deleted;
-        s
-    });
-    let estimated_counts =
+    let (estimated_counts, unmat_previews) =
         estimate_turn_file_counts_batch(store, &raw_turns, selected_id, ws_filter, cl_filter, now)?;
+
+    let materialized_preview_ids: Vec<i64> = raw_turns
+        .iter()
+        .filter(|t| t.materialized_at_ms.is_some() && Some(t.id) != selected_id)
+        .map(|t| t.id)
+        .collect();
+    let mat_previews = store.list_turn_file_previews_batch(
+        &materialized_preview_ids,
+        ws_id_filter,
+        cl_filter,
+        TURN_PREVIEW_FILES_MAX,
+    )?;
+
     let mut available_turns: Vec<RecentTurnSummary> = Vec::with_capacity(raw_turns.len());
     for t in &raw_turns {
         let is_selected = Some(t.id) == selected_id;
@@ -3762,8 +4040,56 @@ pub fn build_recent_report_at_with_options(
             summary.added_total = added;
             summary.deleted_total = deleted;
         }
+        if is_selected {
+            summary.files_preview = selected_preview.clone();
+        } else if let Some(prev) = mat_previews.get(&t.id) {
+            summary.files_preview = prev.clone();
+        } else if let Some(prev) = unmat_previews.get(&t.id) {
+            summary.files_preview = prev.clone();
+        }
         available_turns.push(summary);
     }
+
+    let turn_range = range_meta.map(|(from_rec, to_rec, turn_count, is_to_latest)| {
+        let from_summary = available_turns
+            .iter()
+            .find(|s| s.id == from_rec.id)
+            .cloned()
+            .unwrap_or_else(|| {
+                RecentTurnSummary::from_record(
+                    &from_rec,
+                    from_rec.file_count.map(|c| c.max(0) as usize),
+                )
+            });
+        let to_summary = available_turns
+            .iter()
+            .find(|s| s.id == to_rec.id)
+            .cloned()
+            .unwrap_or_else(|| {
+                RecentTurnSummary::from_record(
+                    &to_rec,
+                    to_rec.file_count.map(|c| c.max(0) as usize),
+                )
+            });
+        RecentTurnRange {
+            from_turn: from_summary,
+            to_turn: to_summary,
+            turn_count,
+            is_to_latest,
+        }
+    });
+
+    let turn_summary = if let Some(ref tr) = turn_range {
+        Some(tr.to_turn.clone())
+    } else {
+        selected_turn.as_ref().map(|t| {
+            let mut s = RecentTurnSummary::from_record(t, Some(file_count));
+            s.added_total = selected_added;
+            s.deleted_total = selected_deleted;
+            s.files_preview = selected_preview.clone();
+            s
+        })
+    };
 
     let available_cls =
         collect_available_cl_facets(store, ws_filter, terminal_filter, &files, now)?;
@@ -3779,6 +4105,7 @@ pub fn build_recent_report_at_with_options(
         workspace_id: resolved_ws_id,
         workspace_name: resolved_ws_name,
         turn: turn_summary,
+        turn_range,
         available_turns,
         available_cls,
         cl_filter: cl_filter_owned,
@@ -3786,11 +4113,12 @@ pub fn build_recent_report_at_with_options(
     })
 }
 
-/// Batched O(R log R) file-count (and filtered line-total) estimator across all `available_turns`.
+/// Batched O(R log R) file-count (and filtered line-total + unmaterialized preview) estimator across all `available_turns`.
 /// Materialized turns read `agent_turns.file_count` directly in O(1) when unfiltered, or use
 /// a single batched covering-index `summarize_turn_file_changes_batch` query when ws/cl filtered
 /// (returning CL-scoped `(file_count, Some((added_total, deleted_total)))` with zero N+1 blob loads);
 /// only unmaterialized turns fall back to the batched revision sweep.
+#[allow(clippy::type_complexity)]
 fn estimate_turn_file_counts_batch(
     store: &Store,
     turns: &[AgentTurnRecord],
@@ -3798,9 +4126,13 @@ fn estimate_turn_file_counts_batch(
     ws_filter: Option<&WorkspaceRecord>,
     cl_filter: Option<&str>,
     now: i64,
-) -> Result<HashMap<i64, (usize, Option<(usize, usize)>)>> {
+) -> Result<(
+    HashMap<i64, (usize, Option<(usize, usize)>)>,
+    HashMap<i64, Vec<String>>,
+)> {
     let mut counts: HashMap<i64, (usize, Option<(usize, usize)>)> =
         HashMap::with_capacity(turns.len());
+    let mut previews: HashMap<i64, Vec<String>> = HashMap::new();
     let mut materialized_filtered_ids: Vec<i64> = Vec::new();
     let mut pending_turns: Vec<&AgentTurnRecord> = Vec::new();
     let ws_id_filter = ws_filter.map(|w| w.id.as_str());
@@ -3839,7 +4171,7 @@ fn estimate_turn_file_counts_batch(
     }
 
     if pending_turns.is_empty() {
-        return Ok(counts);
+        return Ok((counts, previews));
     }
 
     // Load workspaces once
@@ -3964,6 +4296,7 @@ fn estimate_turn_file_counts_batch(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let mut changed_count = 0usize;
+        let mut changed_preview_paths: Vec<(i64, String)> = Vec::new();
 
         for wid in turn_ws_ids {
             let norm = &norm_roots[wid];
@@ -4092,14 +4425,32 @@ fn estimate_turn_file_counts_batch(
 
                 if changed {
                     changed_count += 1;
+                    changed_preview_paths.push((after.mtime_ms, after.rel_path.clone()));
                 }
+            }
+        }
+
+        if !changed_preview_paths.is_empty() {
+            changed_preview_paths.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut turn_prev: Vec<String> = Vec::with_capacity(TURN_PREVIEW_FILES_MAX);
+            for (_, rel) in changed_preview_paths {
+                if turn_prev.len() >= TURN_PREVIEW_FILES_MAX {
+                    break;
+                }
+                let base = file_basename(&rel);
+                if !turn_prev.iter().any(|existing| existing == &base) {
+                    turn_prev.push(base);
+                }
+            }
+            if !turn_prev.is_empty() {
+                previews.insert(turn.id, turn_prev);
             }
         }
 
         counts.insert(turn.id, (changed_count, None));
     }
 
-    Ok(counts)
+    Ok((counts, previews))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4346,8 +4697,46 @@ pub fn compute_recent_file_diff(
     since_ms: Option<i64>,
     limit: usize,
 ) -> Result<FileDiffResult> {
+    compute_recent_file_diff_with_range(
+        store,
+        runner,
+        ws,
+        depot_opt,
+        rel_opt,
+        since_turn_id,
+        None,
+        None,
+        since_ms,
+        limit,
+    )
+}
+
+/// Compute a unified diff for a single file against a single turn (`since_turn_id`),
+/// a multi-turn range (`from_turn_id` ..= optional `to_turn_id`), a rolling timestamp
+/// (`since_ms`), or local baseline for unopened files.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_recent_file_diff_with_range(
+    store: &Store,
+    runner: &dyn P4Runner,
+    ws: &WorkspaceRecord,
+    depot_opt: Option<&str>,
+    rel_opt: Option<&str>,
+    since_turn_id: Option<i64>,
+    from_turn_id: Option<i64>,
+    to_turn_id: Option<i64>,
+    since_ms: Option<i64>,
+    limit: usize,
+) -> Result<FileDiffResult> {
     if depot_opt.is_none() && rel_opt.is_none() {
         return Err(anyhow!("either --depot or --rel-path must be provided"));
+    }
+    if since_turn_id.is_some() && (from_turn_id.is_some() || to_turn_id.is_some()) {
+        return Err(anyhow!(
+            "--since-turn cannot be combined with --from-turn or --to-turn"
+        ));
+    }
+    if to_turn_id.is_some() && from_turn_id.is_none() {
+        return Err(anyhow!("--to-turn requires --from-turn"));
     }
 
     let norm_root = NormalizedRoot::new(ws);
@@ -4422,7 +4811,185 @@ pub fn compute_recent_file_diff(
     let ftype = opened_meta.as_ref().map(|o| o.file_type.as_str());
     let now = now_ms();
 
-    let (baseline, after, diff_basis, basis_label) = if let Some(turn_id) = since_turn_id {
+    let effective_single_turn_id = if let Some(tid) = since_turn_id {
+        Some(tid)
+    } else if let Some(fid) = from_turn_id {
+        if to_turn_id == Some(fid) {
+            Some(fid)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (baseline, after, diff_basis, basis_label) = if let Some(from_id) =
+        from_turn_id.filter(|_| effective_single_turn_id.is_none())
+    {
+        let from_rec = store
+            .get_turn_by_id(from_id)?
+            .ok_or_else(|| anyhow!("turn #{from_id} not found"))?;
+        let to_rec = match to_turn_id {
+            Some(tid) => store
+                .get_turn_by_id(tid)?
+                .ok_or_else(|| anyhow!("turn #{tid} not found"))?,
+            None => store
+                .list_turns(
+                    Some(&from_rec.terminal_id),
+                    from_rec.workspace_id.as_deref().or(Some(&ws.id)),
+                    1,
+                )?
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| from_rec.clone()),
+        };
+        let (start_turn, end_turn) = order_turn_pair(from_rec, to_rec);
+        let span_term = effective_span_terminal(&start_turn, &end_turn, None);
+        let span_turns = collect_span_turns(
+            store,
+            &start_turn,
+            &end_turn,
+            span_term,
+            Some(&ws.id),
+        )?;
+        let span_ids: Vec<i64> = span_turns.iter().map(|t| t.id).collect();
+        let turn_meta_by_id: HashMap<i64, (usize, i64)> = span_turns
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| (t.id, (idx, t.started_at_ms)))
+            .collect();
+        let is_win = is_windows_path(&ws.root_path);
+        let target_key = norm_root.key(&rel_path);
+
+        let is_latest_for_ws = store
+            .list_turns(None, Some(&ws.id), 1)?
+            .first()
+            .map(|t| t.id == end_turn.id)
+            .unwrap_or(true);
+        let end_is_live = end_turn.status == "working" || end_turn.status == "blocked";
+        let use_live_disk = end_is_live || is_latest_for_ws;
+        let range_cutoff = if use_live_disk {
+            now
+        } else {
+            end_turn.ended_at_ms.unwrap_or(now)
+        };
+
+        // Batched SQL lookups (zero per-turn loops, zero diff_lines_json reads!)
+        let mut all_baselines = store.list_turn_baselines_for_turns(&span_ids)?;
+        all_baselines.sort_by_key(|b| {
+            turn_meta_by_id
+                .get(&b.turn_id)
+                .map(|(idx, _)| *idx)
+                .unwrap_or(usize::MAX)
+        });
+        let start_baseline = all_baselines
+            .iter()
+            .find(|b| b.turn_id == start_turn.id && norm_root.key(&b.rel_path) == target_key);
+        let later_baseline = all_baselines
+            .iter()
+            .find(|b| b.turn_id != start_turn.id && norm_root.key(&b.rel_path) == target_key)
+            .and_then(|b| {
+                turn_meta_by_id
+                    .get(&b.turn_id)
+                    .map(|&(order, started_ms)| (b, started_ms, order))
+            });
+
+        let mut all_span_changes =
+            store.list_turn_file_changes_meta_for_turns(&span_ids, Some(&ws.id))?;
+        all_span_changes.sort_by_key(|fc| {
+            turn_meta_by_id
+                .get(&fc.turn_id)
+                .map(|(idx, _)| *idx)
+                .unwrap_or(usize::MAX)
+        });
+        let matching_fcs: Vec<&TurnFileChangeRecord> = all_span_changes
+            .iter()
+            .filter(|fc| norm_root.key(&fc.rel_path) == target_key)
+            .collect();
+        let earliest_fc = matching_fcs.first().copied().and_then(|fc| {
+            turn_meta_by_id
+                .get(&fc.turn_id)
+                .map(|&(order, started_ms)| (fc, started_ms, order))
+        });
+
+        let prior_rev = store.latest_file_revision_at_or_before_ci(
+            &ws.id,
+            &rel_path,
+            start_turn.started_at_ms,
+            is_win,
+        )?;
+        let range_revs = store.list_file_revisions_for_path_in_range_ci(
+            &ws.id,
+            &rel_path,
+            start_turn.started_at_ms,
+            range_cutoff,
+            is_win,
+        )?;
+        let mut first_rev_ms: Option<i64> = None;
+        let mut hook_pre: Option<&FileRevisionRecord> = None;
+        let mut latest_in_range_rev: Option<&FileRevisionRecord> = None;
+        for r in &range_revs {
+            first_rev_ms = Some(first_rev_ms.map_or(r.observed_at_ms, |m| m.min(r.observed_at_ms)));
+            if r.source == "hook_pre" {
+                match hook_pre {
+                    None => hook_pre = Some(r),
+                    Some(prev) => {
+                        if let Some(tid) = span_term {
+                            if prev.terminal_id.as_deref() != Some(tid)
+                                && r.terminal_id.as_deref() == Some(tid)
+                                && r.observed_at_ms <= prev.observed_at_ms
+                            {
+                                hook_pre = Some(r);
+                            }
+                        }
+                    }
+                }
+            }
+            latest_in_range_rev = Some(r);
+        }
+
+        let base = resolve_range_file_baseline(
+            store,
+            runner,
+            ws,
+            &rel_path,
+            opened_meta.as_ref(),
+            start_baseline,
+            prior_rev.as_ref(),
+            later_baseline,
+            hook_pre,
+            earliest_fc,
+            first_rev_ms,
+            now,
+        )?;
+
+        let aft = if use_live_disk {
+            read_live_after_state(&disk_path, ftype)?
+        } else if let Some(rev) = latest_in_range_rev {
+            after_state_from_revision_lazy(Some(rev), Some(&base))
+        } else if let Some(fc) = matching_fcs.last().copied() {
+            after_state_from_turn_file_change(fc)
+        } else if let Some(rev) = prior_rev.as_ref() {
+            after_state_from_revision_lazy(Some(rev), Some(&base))
+        } else {
+            after_state_from_revision_lazy(None, Some(&base))
+        };
+
+        let label = if start_turn.id == end_turn.id {
+            format!("Turn #{} ({})", start_turn.logical_turn, base.source)
+        } else {
+            format!(
+                "Turns #{}–#{} ({})",
+                start_turn.logical_turn, end_turn.logical_turn, base.source
+            )
+        };
+        let basis_kind = if start_turn.id == end_turn.id {
+            "turn".to_string()
+        } else {
+            "turn_range".to_string()
+        };
+        (base, aft, basis_kind, label)
+    } else if let Some(turn_id) = effective_single_turn_id {
         let turn = store
             .get_turn_by_id(turn_id)?
             .ok_or_else(|| anyhow!("turn #{turn_id} not found"))?;
@@ -5840,7 +6407,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: None,
+                cl_filter: None,                ..Default::default()
             },
         )
         .unwrap();
@@ -5897,7 +6464,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: None,
+                cl_filter: None,                ..Default::default()
             },
         )
         .unwrap();
@@ -5999,7 +6566,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: Some("101".to_string()),
+                cl_filter: Some("101".to_string()),                ..Default::default()
             },
         )
         .unwrap();
@@ -6118,7 +6685,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: false,
                 diff_limit: 1500,
-                cl_filter: Some("101".into()),
+                cl_filter: Some("101".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -6150,7 +6717,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: false,
                 diff_limit: 1500,
-                cl_filter: Some("UNOPENED".into()),
+                cl_filter: Some("UNOPENED".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -6182,7 +6749,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: false,
                 diff_limit: 1500,
-                cl_filter: Some("default".into()),
+                cl_filter: Some("default".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -6211,7 +6778,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: false,
                 diff_limit: 1500,
-                cl_filter: Some("101".into()),
+                cl_filter: Some("101".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -6317,7 +6884,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: Some("101".into()),
+                cl_filter: Some("101".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -6348,7 +6915,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: false,
                 diff_limit: 1500,
-                cl_filter: Some("101".into()),
+                cl_filter: Some("101".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -6372,7 +6939,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: Some("unopened".into()),
+                cl_filter: Some("unopened".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -6436,7 +7003,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: None,
+                cl_filter: None,                ..Default::default()
             },
         )
         .unwrap();
@@ -6472,7 +7039,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: None,
+                cl_filter: None,                ..Default::default()
             },
         )
         .unwrap();
@@ -6509,7 +7076,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: None,
+                cl_filter: None,                ..Default::default()
             },
         )
         .unwrap();
@@ -6566,7 +7133,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: None,
+                cl_filter: None,                ..Default::default()
             },
         )
         .unwrap();
@@ -6676,7 +7243,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: false,
                 diff_limit: 1500,
-                cl_filter: Some("101".into()),
+                cl_filter: Some("101".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -6774,7 +7341,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: false,
                 diff_limit: 1500,
-                cl_filter: Some("999".into()),
+                cl_filter: Some("999".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -6867,7 +7434,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: false,
                 diff_limit: 1500,
-                cl_filter: Some("unopened".into()),
+                cl_filter: Some("unopened".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -6888,7 +7455,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: false,
                 diff_limit: 1500,
-                cl_filter: Some("200".into()),
+                cl_filter: Some("200".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -6909,7 +7476,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: false,
                 diff_limit: 1500,
-                cl_filter: Some("100".into()),
+                cl_filter: Some("100".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -6938,7 +7505,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: false,
                 diff_limit: 1500,
-                cl_filter: Some("100".into()),
+                cl_filter: Some("100".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -7009,7 +7576,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: None,
+                cl_filter: None,                ..Default::default()
             },
         )
         .unwrap();
@@ -7027,7 +7594,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: Some("100".into()),
+                cl_filter: Some("100".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -7088,7 +7655,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: None,
+                cl_filter: None,                ..Default::default()
             },
         )
         .unwrap();
@@ -7169,7 +7736,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: false,
                 diff_limit: 1500,
-                cl_filter: Some("100".into()),
+                cl_filter: Some("100".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -7258,7 +7825,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: Some("100".into()),
+                cl_filter: Some("100".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -7283,7 +7850,7 @@ mod tests {
             RecentReportOptions {
                 include_diffs: true,
                 diff_limit: 1500,
-                cl_filter: Some("200".into()),
+                cl_filter: Some("200".into()),                ..Default::default()
             },
         )
         .unwrap();
@@ -7298,6 +7865,935 @@ mod tests {
                 .iter()
                 .any(|l| l == "+int extra = 1;"),
             "CL 200 query must reflect the post-turn edit on CL 200"
+        );
+    }
+
+    #[test]
+    fn test_turn_files_preview_and_multi_turn_range_interdiff() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        fs::create_dir_all(root.join("Source")).unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let ws = WorkspaceRecord {
+            id: "ws-range".into(),
+            name: "worker-range".into(),
+            root_path: root.to_string_lossy().to_string(),
+            p4client: "client_range".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2027-01-01T00:00:00Z".into(),
+        };
+        store.upsert_workspace(&ws).unwrap();
+
+        let fa = root.join("Source/Alpha.cpp");
+        let fb = root.join("Source/Beta.cpp");
+        let fc = root.join("Source/Gamma.cpp");
+        fs::write(&fa, "int a = 1;\n").unwrap();
+        fs::write(&fb, "int b = 1;\n").unwrap();
+
+        let open_rec = |rel: &str, cl: &str| crate::p4::models::OpenedFile {
+            depot_file: format!("//depot/Game/{rel}"),
+            client_file: Some(format!("//client_range/{rel}")),
+            local_path: Some(root.join(rel).to_string_lossy().to_string()),
+            rev: Some(1),
+            have_rev: Some(1),
+            head_rev: Some(1),
+            action: "edit".into(),
+            change: cl.into(),
+            file_type: "text".into(),
+            user: "alex".into(),
+            client: "client_range".into(),
+            our_lock: false,
+            other_lock: false,
+            exclusive: false,
+            unresolved: false,
+            other_opens: vec![],
+        };
+        store
+            .replace_opened_files_for_client(
+                &ws.p4client,
+                &[
+                    open_rec("Source/Alpha.cpp", "100"),
+                    open_rec("Source/Beta.cpp", "100"),
+                ],
+            )
+            .unwrap();
+
+        let t0 = 1_700_000_000_000i64;
+        // Turn 1: edit Alpha (+2 lines) and Beta (+1 line)
+        let (turn1, _) = record_turn_start(&store, &ws, &[], "t1", "claude", 1, t0).unwrap();
+        fs::write(&fa, "int a = 1;\nint a2 = 2;\nint a3 = 3;\n").unwrap();
+        fs::write(&fb, "int b = 1;\nint b2 = 2;\n").unwrap();
+        record_turn_end(&store, &ws, &[], "t1", "claude", 1, "done", t0 + 10_000).unwrap();
+
+        // Turn 2: edit Alpha (+1 line), revert Beta back to original, and create unopened Gamma via hook
+        let (turn2, _) = record_turn_start(&store, &ws, &[], "t1", "claude", 2, t0 + 20_000).unwrap();
+        fs::write(&fa, "int a = 1;\nint a2 = 2;\nint a3 = 3;\nint a4 = 4;\n").unwrap();
+        fs::write(&fb, "int b = 1;\n").unwrap();
+        record_hook_edit(&store, &ws, &[], &fc, "pre", Some("t1"), t0 + 22_000).unwrap();
+        fs::write(&fc, "int g = 9;\n").unwrap();
+        record_hook_edit(&store, &ws, &[], &fc, "post", Some("t1"), t0 + 23_000).unwrap();
+        record_turn_end(&store, &ws, &[], "t1", "claude", 2, "done", t0 + 30_000).unwrap();
+
+        // Turn 3: edit Gamma (+1 line)
+        let (turn3, _) = record_turn_start(&store, &ws, &[], "t1", "claude", 3, t0 + 40_000).unwrap();
+        fs::write(&fc, "int g = 9;\nint g2 = 10;\n").unwrap();
+        record_turn_end(&store, &ws, &[], "t1", "claude", 3, "done", t0 + 50_000).unwrap();
+
+        // 1. Standard report populates files_preview for every turn in available_turns
+        let latest = build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t1"),
+            "last-turn",
+            None,
+            168,
+            t0 + 55_000,
+            RecentReportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(latest.available_turns.len(), 3);
+        let t1_sum = latest.available_turns.iter().find(|t| t.id == turn1.id).unwrap();
+        assert_eq!(t1_sum.files_preview, vec!["Alpha.cpp".to_string(), "Beta.cpp".to_string()]);
+        let t3_sum = latest.available_turns.iter().find(|t| t.id == turn3.id).unwrap();
+        assert_eq!(t3_sum.files_preview, vec!["Gamma.cpp".to_string()]);
+
+        // 2. Bounded range Turn 1 -> Turn 2 (also testing reversed order args turn2, turn1):
+        //    Alpha has net +3 lines; Beta was edited in T1 and reverted in T2 so net diff is 0 (omitted!);
+        //    Gamma was created in T2 so net +1 line (not T3's +2 line!).
+        let range_1_2 = build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t1"),
+            "last-turn",
+            None,
+            168,
+            t0 + 55_000,
+            RecentReportOptions {
+                include_diffs: true,
+                diff_limit: 1500,
+                cl_filter: None,
+                from_turn_id: Some(turn2.id),
+                to_turn_id: Some(turn1.id),
+            },
+        )
+        .unwrap();
+        assert_eq!(range_1_2.effective_window, "turn-range");
+        let tr = range_1_2.turn_range.as_ref().expect("expected turn_range");
+        assert_eq!(tr.from_turn.id, turn1.id);
+        assert_eq!(tr.to_turn.id, turn2.id);
+        assert_eq!(tr.turn_count, 2);
+        assert_eq!(tr.is_to_latest, false);
+        assert!(
+            !range_1_2.files.iter().any(|f| f.rel_path == "Source/Beta.cpp"),
+            "reverted Beta.cpp must be omitted from net Turn 1..2 interdiff"
+        );
+        let alpha_1_2 = range_1_2.files.iter().find(|f| f.rel_path == "Source/Alpha.cpp").unwrap();
+        assert_eq!(alpha_1_2.added, 3);
+        assert_eq!(alpha_1_2.deleted, 0);
+        assert_eq!(alpha_1_2.baseline_source, "turn_start");
+        let gamma_1_2 = range_1_2.files.iter().find(|f| f.rel_path == "Source/Gamma.cpp").unwrap();
+        assert_eq!(gamma_1_2.added, 1);
+        assert!(!gamma_1_2.is_opened);
+
+        // 3. Open-ended range `--from-turn turn1` (to latest Turn 3 / working copy) + CL filter
+        let range_to_latest = build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t1"),
+            "last-turn",
+            None,
+            168,
+            t0 + 55_000,
+            RecentReportOptions {
+                include_diffs: true,
+                diff_limit: 1500,
+                cl_filter: None,
+                from_turn_id: Some(turn1.id),
+                to_turn_id: None,
+            },
+        )
+        .unwrap();
+        let tr_latest = range_to_latest.turn_range.as_ref().unwrap();
+        assert_eq!(tr_latest.from_turn.id, turn1.id);
+        assert_eq!(tr_latest.to_turn.id, turn3.id);
+        assert_eq!(tr_latest.turn_count, 3);
+        assert_eq!(tr_latest.is_to_latest, true);
+        let gamma_1_3 = range_to_latest.files.iter().find(|f| f.rel_path == "Source/Gamma.cpp").unwrap();
+        assert_eq!(gamma_1_3.added, 2);
+
+        // 4. CL filter works cleanly with turn range
+        let range_cl100 = build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t1"),
+            "last-turn",
+            None,
+            168,
+            t0 + 55_000,
+            RecentReportOptions {
+                include_diffs: false,
+                diff_limit: 1500,
+                cl_filter: Some("100".into()),
+                from_turn_id: Some(turn1.id),
+                to_turn_id: Some(turn3.id),
+            },
+        )
+        .unwrap();
+        assert_eq!(range_cl100.files.len(), 1);
+        assert_eq!(range_cl100.files[0].rel_path, "Source/Alpha.cpp");
+
+        // 5. Same from_turn == to_turn normalizes to single turn (turn_range == None)
+        let same_turn = build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t1"),
+            "last-turn",
+            None,
+            168,
+            t0 + 55_000,
+            RecentReportOptions {
+                from_turn_id: Some(turn2.id),
+                to_turn_id: Some(turn2.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(same_turn.turn_range.is_none());
+        assert_eq!(same_turn.turn.as_ref().unwrap().id, turn2.id);
+
+        // 6. compute_recent_file_diff_with_range matches report inline diff for Turn 1..2
+        let fdiff = compute_recent_file_diff_with_range(
+            &store,
+            &MockP4Runner::default(),
+            &ws,
+            None,
+            Some("Source/Alpha.cpp"),
+            None,
+            Some(turn1.id),
+            Some(turn2.id),
+            None,
+            1500,
+        )
+        .unwrap();
+        assert_eq!(fdiff.diff_basis.as_deref(), Some("turn_range"));
+        assert_eq!(fdiff.basis_label.as_deref(), Some("Turns #1–#2 (turn_start)"));
+        assert_eq!(fdiff.added, 3);
+        assert_eq!(fdiff.lines, alpha_1_2.diff.as_ref().unwrap().lines);
+
+        // 7. Invalid flag combinations error cleanly
+        assert!(build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t1"),
+            "last-turn",
+            Some(turn1.id),
+            168,
+            t0 + 55_000,
+            RecentReportOptions {
+                from_turn_id: Some(turn1.id),
+                ..Default::default()
+            },
+        )
+        .is_err());
+        assert!(build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t1"),
+            "last-turn",
+            None,
+            168,
+            t0 + 55_000,
+            RecentReportOptions {
+                to_turn_id: Some(turn2.id),
+                ..Default::default()
+            },
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_range_mid_span_non_hook_edit_multi_terminal_isolation_same_ms_bounds_and_win_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        fs::create_dir_all(root.join("Source")).unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let ws = WorkspaceRecord {
+            id: "ws-edge".into(),
+            name: "worker-edge".into(),
+            root_path: root.to_string_lossy().to_string(),
+            p4client: "client_edge".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2027-01-01T00:00:00Z".into(),
+        };
+        store.upsert_workspace(&ws).unwrap();
+
+        let f_mid = root.join("Source/MidCreated.cpp");
+        let f_shared = root.join("Source/Shared.cpp");
+        fs::write(&f_shared, "int s = 1;\n").unwrap();
+
+        let t0 = 1_700_100_000_000i64;
+        // Turn 1 (t1): touches Shared.cpp; MidCreated.cpp does not exist yet
+        let (t1_1, _) = record_turn_start(&store, &ws, &[], "t1", "claude", 1, t0).unwrap();
+        fs::write(&f_shared, "int s = 2;\n").unwrap();
+        record_turn_end(&store, &ws, &[], "t1", "claude", 1, "done", t0 + 5_000).unwrap();
+
+        // Turn 2 (t1): non-hook creation of MidCreated.cpp (no turn2 baseline, no hook_pre; only revision at turn2 end)
+        let (_t1_2, _) = record_turn_start(&store, &ws, &[], "t1", "claude", 2, t0 + 10_000).unwrap();
+        fs::write(&f_mid, "int mid_v1 = 10;\n").unwrap();
+        let _ = store.insert_file_revision(&FileRevisionRecord {
+            id: 0,
+            workspace_id: ws.id.clone(),
+            depot_path: None,
+            rel_path: "Source/MidCreated.cpp".into(),
+            local_path: f_mid.to_string_lossy().to_string(),
+            blob_sha: Some(store.put_content_blob(b"int mid_v1 = 10;\n").unwrap()),
+            existed: true,
+            is_binary: false,
+            mtime_ms: t0 + 12_000,
+            byte_len: 17,
+            observed_at_ms: t0 + 12_000,
+            terminal_id: Some("t1".into()),
+            turn_num: Some(2),
+            source: "tree_poll".into(),
+        });
+        record_turn_end(&store, &ws, &[], "t1", "claude", 2, "done", t0 + 15_000).unwrap();
+
+        // Turn 3 (t1): starts AFTER MidCreated.cpp exists -> records Turn 3 turn_start baseline with mid_v1!
+        // Then adds mid_v2.
+        let (t1_3, _) = record_turn_start(&store, &ws, &[], "t1", "claude", 3, t0 + 20_000).unwrap();
+        fs::write(&f_mid, "int mid_v1 = 10;\nint mid_v2 = 20;\n").unwrap();
+        record_turn_end(&store, &ws, &[], "t1", "claude", 3, "done", t0 + 25_000).unwrap();
+
+        // Range T1..T3 MUST NOT use Turn 3's polluted turn_start baseline (which would drop mid_v1)!
+        let rep_1_3 = build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            Some("t1"),
+            "last-turn",
+            None,
+            168,
+            t0 + 26_000,
+            RecentReportOptions {
+                include_diffs: true,
+                from_turn_id: Some(t1_1.id),
+                to_turn_id: Some(t1_3.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mid_change = rep_1_3
+            .files
+            .iter()
+            .find(|f| f.rel_path == "Source/MidCreated.cpp")
+            .expect("MidCreated.cpp must appear in T1..T3 range");
+        assert_eq!(
+            mid_change.added, 2,
+            "Turn 3 baseline must NOT swallow Turn 2's mid_v1 line (got added={})",
+            mid_change.added
+        );
+
+        let mid_fdiff = compute_recent_file_diff_with_range(
+            &store,
+            &MockP4Runner::default(),
+            &ws,
+            None,
+            Some("Source/MidCreated.cpp"),
+            None,
+            Some(t1_1.id),
+            Some(t1_3.id),
+            None,
+            1500,
+        )
+        .unwrap();
+        assert_eq!(mid_fdiff.added, 2);
+
+        // Multi-terminal isolation: terminal t2 runs a newer Turn 1 on the SAME workspace + modifies disk
+        let (t2_1, _) = record_turn_start(&store, &ws, &[], "t2", "codex", 1, t0 + 30_000).unwrap();
+        fs::write(&f_mid, "int mid_v1 = 10;\nint mid_v2 = 20;\nint from_t2 = 99;\n").unwrap();
+        record_turn_end(&store, &ws, &[], "t2", "codex", 1, "done", t0 + 35_000).unwrap();
+
+        // Bounded range t1: T1..T3 must NOT leak t2's post-T3 live disk edit AND must report is_to_latest=false!
+        let rep_bounded = build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws),
+            None,
+            "last-turn",
+            None,
+            168,
+            t0 + 40_000,
+            RecentReportOptions {
+                include_diffs: true,
+                from_turn_id: Some(t1_1.id),
+                to_turn_id: Some(t1_3.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_bounded.turn_range.as_ref().unwrap().is_to_latest, false);
+        let mid_bounded = rep_bounded
+            .files
+            .iter()
+            .find(|f| f.rel_path == "Source/MidCreated.cpp")
+            .unwrap();
+        assert_eq!(
+            mid_bounded.added, 2,
+            "bounded t1 range must not leak t2's live disk line"
+        );
+        assert!(
+            !mid_bounded
+                .diff
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .any(|l| l.contains("from_t2")),
+            "post-T3 t2 edit must not appear in T1..T3 diff"
+        );
+
+        // Open-ended file-diff --from-turn t1_1 stays scoped to t1 (resolves to t1_3, NOT t2_1!)
+        let open_ended_fdiff = compute_recent_file_diff_with_range(
+            &store,
+            &MockP4Runner::default(),
+            &ws,
+            None,
+            Some("Source/MidCreated.cpp"),
+            None,
+            Some(t1_1.id),
+            None,
+            None,
+            1500,
+        )
+        .unwrap();
+        assert!(
+            open_ended_fdiff
+                .basis_label
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("Turns #1–#3"),
+            "open-ended file-diff must stay scoped to t1 (Turns #1–#3), got {:?}",
+            open_ended_fdiff.basis_label
+        );
+        let _ = t2_1;
+
+        // Same-millisecond tuple bounding in list_turns_in_range:
+        let same_ms = t0 + 100_000;
+        let (a, _) = store
+            .begin_or_continue_turn("t-ms", "claude", Some(&ws.id), 1, same_ms, 0)
+            .unwrap();
+        store
+            .finish_turn("t-ms", "claude", Some(&ws.id), 1, "done", same_ms)
+            .unwrap();
+        let (b, _) = store
+            .begin_or_continue_turn("t-ms", "claude", Some(&ws.id), 2, same_ms, 0)
+            .unwrap();
+        store
+            .finish_turn("t-ms", "claude", Some(&ws.id), 2, "done", same_ms)
+            .unwrap();
+        let (_c, _) = store
+            .begin_or_continue_turn("t-ms", "claude", Some(&ws.id), 3, same_ms, 0)
+            .unwrap();
+        store
+            .finish_turn("t-ms", "claude", Some(&ws.id), 3, "done", same_ms)
+            .unwrap();
+        let span = store
+            .list_turns_in_range(Some("t-ms"), Some(&ws.id), same_ms, a.id, same_ms, b.id)
+            .unwrap();
+        assert_eq!(
+            span.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![a.id, b.id],
+            "same-ms tuple range [a..b] must exclude turn c"
+        );
+
+        // Windows case-insensitive end-to-end range diff via compute_recent_file_diff_with_range
+        let ws_win = WorkspaceRecord {
+            id: "ws-win".into(),
+            name: "win-ws".into(),
+            root_path: r"C:\Work\Game".into(),
+            p4client: "client_win".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2027-01-01T00:00:00Z".into(),
+        };
+        store.upsert_workspace(&ws_win).unwrap();
+        let sha_v1 = store.put_content_blob(b"line1\n").unwrap();
+        let sha_v2 = store.put_content_blob(b"line1\nline2\n").unwrap();
+        let sha_v3 = store.put_content_blob(b"line1\nline2\nline3\n").unwrap();
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: ws_win.id.clone(),
+                depot_path: None,
+                rel_path: "Source/Player.cpp".into(),
+                local_path: r"C:\Work\Game\Source\Player.cpp".into(),
+                blob_sha: Some(sha_v1),
+                existed: true,
+                is_binary: false,
+                mtime_ms: t0 - 1_000,
+                byte_len: 6,
+                observed_at_ms: t0 - 1_000,
+                terminal_id: Some("tw".into()),
+                turn_num: Some(0),
+                source: "tree_poll".into(),
+            })
+            .unwrap();
+        let (tw1, _) = store
+            .begin_or_continue_turn("tw", "claude", Some(&ws_win.id), 1, t0, 0)
+            .unwrap();
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: ws_win.id.clone(),
+                depot_path: None,
+                rel_path: "Source/Player.cpp".into(),
+                local_path: r"C:\Work\Game\Source\Player.cpp".into(),
+                blob_sha: Some(sha_v2),
+                existed: true,
+                is_binary: false,
+                mtime_ms: t0 + 500,
+                byte_len: 12,
+                observed_at_ms: t0 + 500,
+                terminal_id: Some("tw".into()),
+                turn_num: Some(1),
+                source: "hook_post".into(),
+            })
+            .unwrap();
+        store
+            .finish_turn("tw", "claude", Some(&ws_win.id), 1, "done", t0 + 1_000)
+            .unwrap();
+        let (tw2, _) = store
+            .begin_or_continue_turn("tw", "claude", Some(&ws_win.id), 2, t0 + 2_000, 0)
+            .unwrap();
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: ws_win.id.clone(),
+                depot_path: None,
+                rel_path: "Source/Player.cpp".into(),
+                local_path: r"C:\Work\Game\Source\Player.cpp".into(),
+                blob_sha: Some(sha_v3),
+                existed: true,
+                is_binary: false,
+                mtime_ms: t0 + 2_500,
+                byte_len: 18,
+                observed_at_ms: t0 + 2_500,
+                terminal_id: Some("tw".into()),
+                turn_num: Some(2),
+                source: "hook_post".into(),
+            })
+            .unwrap();
+        store
+            .finish_turn("tw", "claude", Some(&ws_win.id), 2, "done", t0 + 3_000)
+            .unwrap();
+        // Add a newer turn tw3 so tw1..tw2 is a frozen bounded range (no disk I/O on C:\Work\Game)
+        let (_tw3, _) = store
+            .begin_or_continue_turn("tw", "claude", Some(&ws_win.id), 3, t0 + 4_000, 0)
+            .unwrap();
+        store
+            .finish_turn("tw", "claude", Some(&ws_win.id), 3, "done", t0 + 5_000)
+            .unwrap();
+
+        let win_diff = compute_recent_file_diff_with_range(
+            &store,
+            &MockP4Runner::default(),
+            &ws_win,
+            None,
+            Some("source/player.cpp"),
+            None,
+            Some(tw1.id),
+            Some(tw2.id),
+            None,
+            1500,
+        )
+        .unwrap();
+        assert_eq!(win_diff.diff_basis.as_deref(), Some("turn_range"));
+        assert_eq!(win_diff.basis_label.as_deref(), Some("Turns #1–#2 (prior_rev)"));
+        assert_eq!(win_diff.added, 2);
+        assert_eq!(win_diff.deleted, 0);
+        assert!(win_diff.lines.iter().any(|l| l == "+line2"));
+        assert!(win_diff.lines.iter().any(|l| l == "+line3"));
+
+        // 4. Interleaved multi-terminal turn inside a same-terminal span with terminal_filter=None:
+        //    t-a turn 1 -> t-b interleaved turn editing Interleaved.cpp -> t-a turn 2 -> t-a turn 3
+        let ws_mt = WorkspaceRecord {
+            id: "ws-mt-interleave".into(),
+            name: "mt-ws".into(),
+            root_path: root.to_string_lossy().into_owned(),
+            p4client: "client_mt".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2027-01-01T00:00:00Z".into(),
+        };
+        store.upsert_workspace(&ws_mt).unwrap();
+        let sha_a0 = store.put_content_blob(b"a0\n").unwrap();
+        let sha_a1 = store.put_content_blob(b"a0\na1\n").unwrap();
+        let sha_a2 = store.put_content_blob(b"a0\na1\na2\n").unwrap();
+        let sha_b1 = store.put_content_blob(b"b1\n").unwrap();
+        let mt0 = t0 + 100_000;
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: ws_mt.id.clone(),
+                depot_path: None,
+                rel_path: "Source/A.cpp".into(),
+                local_path: root.join("Source/A.cpp").to_string_lossy().into_owned(),
+                blob_sha: Some(sha_a0.clone()),
+                existed: true,
+                is_binary: false,
+                mtime_ms: mt0 - 1_000,
+                byte_len: 3,
+                observed_at_ms: mt0 - 1_000,
+                terminal_id: Some("t-a".into()),
+                turn_num: Some(0),
+                source: "tree_poll".into(),
+            })
+            .unwrap();
+        let (ta1, _) = store
+            .begin_or_continue_turn("t-a", "claude", Some(&ws_mt.id), 1, mt0, 0)
+            .unwrap();
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: ws_mt.id.clone(),
+                depot_path: None,
+                rel_path: "Source/A.cpp".into(),
+                local_path: root.join("Source/A.cpp").to_string_lossy().into_owned(),
+                blob_sha: Some(sha_a1),
+                existed: true,
+                is_binary: false,
+                mtime_ms: mt0 + 200,
+                byte_len: 6,
+                observed_at_ms: mt0 + 200,
+                terminal_id: Some("t-a".into()),
+                turn_num: Some(1),
+                source: "hook_post".into(),
+            })
+            .unwrap();
+        store
+            .finish_turn("t-a", "claude", Some(&ws_mt.id), 1, "done", mt0 + 500)
+            .unwrap();
+
+        // Interleaved turn on t-b strictly between ta1 and ta2!
+        let (_tb1, _) = store
+            .begin_or_continue_turn("t-b", "claude", Some(&ws_mt.id), 1, mt0 + 1_000, 0)
+            .unwrap();
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: ws_mt.id.clone(),
+                depot_path: None,
+                rel_path: "Source/OtherTerm.cpp".into(),
+                local_path: root.join("Source/OtherTerm.cpp").to_string_lossy().into_owned(),
+                blob_sha: Some(sha_b1),
+                existed: true,
+                is_binary: false,
+                mtime_ms: mt0 + 1_200,
+                byte_len: 3,
+                observed_at_ms: mt0 + 1_200,
+                terminal_id: Some("t-b".into()),
+                turn_num: Some(1),
+                source: "hook_post".into(),
+            })
+            .unwrap();
+        store
+            .finish_turn("t-b", "claude", Some(&ws_mt.id), 1, "done", mt0 + 1_500)
+            .unwrap();
+
+        let (ta2, _) = store
+            .begin_or_continue_turn("t-a", "claude", Some(&ws_mt.id), 2, mt0 + 2_000, 0)
+            .unwrap();
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: ws_mt.id.clone(),
+                depot_path: None,
+                rel_path: "Source/A.cpp".into(),
+                local_path: root.join("Source/A.cpp").to_string_lossy().into_owned(),
+                blob_sha: Some(sha_a2.clone()),
+                existed: true,
+                is_binary: false,
+                mtime_ms: mt0 + 2_200,
+                byte_len: 9,
+                observed_at_ms: mt0 + 2_200,
+                terminal_id: Some("t-a".into()),
+                turn_num: Some(2),
+                source: "hook_post".into(),
+            })
+            .unwrap();
+        store
+            .finish_turn("t-a", "claude", Some(&ws_mt.id), 2, "done", mt0 + 2_500)
+            .unwrap();
+        let (_ta3, _) = store
+            .begin_or_continue_turn("t-a", "claude", Some(&ws_mt.id), 3, mt0 + 3_000, 0)
+            .unwrap();
+        store
+            .finish_turn("t-a", "claude", Some(&ws_mt.id), 3, "done", mt0 + 3_500)
+            .unwrap();
+
+        // Query ta1..ta2 with terminal_filter = None: must isolate t-a and exclude t-b's turn & file!
+        let mt_rep = build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws_mt),
+            None,
+            "last-turn",
+            None,
+            168,
+            mt0 + 4_000,
+            RecentReportOptions {
+                from_turn_id: Some(ta1.id),
+                to_turn_id: Some(ta2.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mt_range = mt_rep.turn_range.as_ref().expect("expected turn_range");
+        assert_eq!(
+            mt_range.turn_count, 2,
+            "same-terminal range without --terminal must exclude interleaved t-b turn"
+        );
+        assert!(
+            mt_rep.files.iter().any(|f| f.rel_path == "Source/A.cpp"),
+            "expected Source/A.cpp in range report"
+        );
+        assert!(
+            !mt_rep.files.iter().any(|f| f.rel_path == "Source/OtherTerm.cpp"),
+            "interleaved t-b hook edit must NOT leak into t-a range report"
+        );
+
+        // 5. Materialized-only frozen range (no in-range file_revisions, only prior_rev + turn_file_changes):
+        //    both px recent and px file-diff must recover materialized after-state instead of prior_rev!
+        let sha_m0 = store.put_content_blob(b"m0\n").unwrap();
+        let sha_m2 = store.put_content_blob(b"m0\nm1\nm2\n").unwrap();
+        store
+            .insert_file_revision(&FileRevisionRecord {
+                id: 0,
+                workspace_id: ws_mt.id.clone(),
+                depot_path: None,
+                rel_path: "Source/MaterializedOnly.cpp".into(),
+                local_path: root
+                    .join("Source/MaterializedOnly.cpp")
+                    .to_string_lossy()
+                    .into_owned(),
+                blob_sha: Some(sha_m0.clone()),
+                existed: true,
+                is_binary: false,
+                mtime_ms: mt0 - 500,
+                byte_len: 3,
+                observed_at_ms: mt0 - 500,
+                terminal_id: Some("t-a".into()),
+                turn_num: Some(0),
+                source: "tree_poll".into(),
+            })
+            .unwrap();
+        store
+            .save_materialized_turn_changes(
+                ta2.id,
+                "",
+                2,
+                0,
+                mt0 + 2_500,
+                &[TurnFileChangeRecord {
+                    turn_id: ta2.id,
+                    workspace_id: ws_mt.id.clone(),
+                    depot_path: None,
+                    rel_path: "Source/MaterializedOnly.cpp".into(),
+                    local_path: root
+                        .join("Source/MaterializedOnly.cpp")
+                        .to_string_lossy()
+                        .into_owned(),
+                    cl_number: "".into(),
+                    is_opened: false,
+                    action: "edit".into(),
+                    file_type: "text".into(),
+                    added: 2,
+                    deleted: 0,
+                    is_binary: false,
+                    baseline_source: "prior_rev".into(),
+                    baseline_sha: Some(sha_m0),
+                    existed_before: true,
+                    current_sha: Some(sha_m2),
+                    existed_after: true,
+                    modified_at_ms: Some(mt0 + 2_200),
+                    diff_truncated: false,
+                    diff_lines_json: None,
+                    diff_note: None,
+                }],
+            )
+            .unwrap();
+
+        let mat_rep = build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws_mt),
+            None,
+            "last-turn",
+            None,
+            168,
+            mt0 + 4_000,
+            RecentReportOptions {
+                from_turn_id: Some(ta1.id),
+                to_turn_id: Some(ta2.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mat_file = mat_rep
+            .files
+            .iter()
+            .find(|f| f.rel_path == "Source/MaterializedOnly.cpp")
+            .expect("materialized-only file must appear even when prior_rev exists and in-range revisions were evicted");
+        assert_eq!(mat_file.added, 2);
+        assert_eq!(mat_file.deleted, 0);
+
+        let mat_diff = compute_recent_file_diff_with_range(
+            &store,
+            &MockP4Runner::default(),
+            &ws_mt,
+            None,
+            Some("Source/MaterializedOnly.cpp"),
+            None,
+            Some(ta1.id),
+            Some(ta2.id),
+            None,
+            1500,
+        )
+        .unwrap();
+        assert_eq!(mat_diff.added, 2);
+        assert!(mat_diff.lines.iter().any(|l| l == "+m2"));
+
+        // 6. Degenerate --from-turn X --to-turn X normalizes effective_window to "last-turn"
+        let same_turn_rep = build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws_mt),
+            None,
+            "bogus-window",
+            None,
+            168,
+            mt0 + 4_000,
+            RecentReportOptions {
+                from_turn_id: Some(ta1.id),
+                to_turn_id: Some(ta1.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            same_turn_rep.effective_window, "last-turn",
+            "--from-turn X --to-turn X must normalize effective_window to last-turn"
+        );
+
+        // 7. CL-filtered files_preview & >25-turn range truncation preservation
+        store
+            .save_materialized_turn_changes(
+                ta1.id,
+                "777",
+                1,
+                0,
+                mt0 + 500,
+                &[
+                    TurnFileChangeRecord {
+                        turn_id: ta1.id,
+                        workspace_id: ws_mt.id.clone(),
+                        depot_path: Some("//depot/Game/Source/Cl777.cpp".into()),
+                        rel_path: "Source/Cl777.cpp".into(),
+                        local_path: root.join("Source/Cl777.cpp").to_string_lossy().into_owned(),
+                        cl_number: "777".into(),
+                        is_opened: true,
+                        action: "edit".into(),
+                        file_type: "text".into(),
+                        added: 1,
+                        deleted: 0,
+                        is_binary: false,
+                        baseline_source: "turn_start".into(),
+                        baseline_sha: None,
+                        existed_before: false,
+                        current_sha: Some(sha_a0.clone()),
+                        existed_after: true,
+                        modified_at_ms: Some(mt0 + 250),
+                        diff_truncated: false,
+                        diff_lines_json: None,
+                        diff_note: None,
+                    },
+                    TurnFileChangeRecord {
+                        turn_id: ta1.id,
+                        workspace_id: ws_mt.id.clone(),
+                        depot_path: Some("//depot/Game/Source/Cl888.cpp".into()),
+                        rel_path: "Source/Cl888.cpp".into(),
+                        local_path: root.join("Source/Cl888.cpp").to_string_lossy().into_owned(),
+                        cl_number: "888".into(),
+                        is_opened: true,
+                        action: "edit".into(),
+                        file_type: "text".into(),
+                        added: 5,
+                        deleted: 0,
+                        is_binary: false,
+                        baseline_source: "turn_start".into(),
+                        baseline_sha: None,
+                        existed_before: false,
+                        current_sha: Some(sha_a0.clone()),
+                        existed_after: true,
+                        modified_at_ms: Some(mt0 + 260),
+                        diff_truncated: false,
+                        diff_lines_json: None,
+                        diff_note: None,
+                    },
+                ],
+            )
+            .unwrap();
+        // Add 26 newer turns on t-a so ta1 falls outside the newest 25 (AVAILABLE_TURNS_LIMIT)
+        for idx in 4..=29 {
+            let ts = mt0 + (idx as i64) * 1_000;
+            let _ = store
+                .begin_or_continue_turn("t-a", "claude", Some(&ws_mt.id), idx, ts, 0)
+                .unwrap();
+            store
+                .finish_turn("t-a", "claude", Some(&ws_mt.id), idx, "done", ts + 500)
+                .unwrap();
+        }
+        let deep_cl_rep = build_recent_report_at_with_options(
+            &store,
+            &MockP4Runner::default(),
+            Some(&ws_mt),
+            Some("t-a"),
+            "last-turn",
+            None,
+            168,
+            mt0 + 40_000,
+            RecentReportOptions {
+                from_turn_id: Some(ta1.id),
+                to_turn_id: Some(ta2.id),
+                cl_filter: Some("777".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let deep_range = deep_cl_rep.turn_range.as_ref().expect("expected deep turn_range");
+        assert_eq!(
+            deep_range.from_turn.files_preview,
+            vec!["Cl777.cpp".to_string()],
+            "CL-filtered >25th-turn --from-turn must preserve CL-scoped files_preview"
         );
     }
 }

@@ -32,7 +32,7 @@ const EMPTY_DATA = Object.freeze({
 const selKey = (sel) => {
   if (!sel) return null;
   const b = sel.diffBasis;
-  const basisPart = b ? `${b.mode ?? ""}:${b.turnId ?? ""}:${b.sinceMs ?? ""}` : "";
+  const basisPart = b ? `${b.mode ?? ""}:${b.turnId ?? ""}:${b.fromTurn ?? ""}:${b.toTurn ?? ""}:${b.sinceMs ?? ""}` : "";
   return `${sel.on ?? ""}|${sel.workspaceId}|${sel.depot ?? ""}|${sel.rel ?? ""}|${sel.shelvedCl ?? ""}|${basisPart}`;
 };
 
@@ -219,7 +219,7 @@ export class DiffPane {
 
   hasRecentBasis(sel) {
     const b = sel?.diffBasis;
-    return Boolean(b && (b.turnId != null || b.sinceMs != null));
+    return Boolean(b && (b.turnId != null || b.fromTurn != null || b.sinceMs != null));
   }
 
   effectiveBasisMode(sel) {
@@ -294,6 +294,8 @@ export class DiffPane {
       { header: true, label: "Navigation" },
       { label: "Previous / next hunk", shortcut: "[ / ] · p / n" },
       { label: "Next / previous file", shortcut: "j / k" },
+      { label: "Older / newer turn", shortcut: ", / ." },
+      { label: "Jump to latest turn", shortcut: "0" },
       { header: true, label: "Diff & Review" },
       { label: "Toggle diff basis (Delta / P4 Have)", shortcut: "d" },
       { label: "Unified / Split view", shortcut: "u / s" },
@@ -372,6 +374,24 @@ export class DiffPane {
         cx.stop_propagation();
         this.refresh(cx);
         break;
+      case ",": {
+        cx.stop_propagation();
+        const nav = this.navState();
+        if (nav?.canOlderTurn) this.requestNav("older_turn", cx);
+        break;
+      }
+      case ".": {
+        cx.stop_propagation();
+        const nav = this.navState();
+        if (nav?.canNewerTurn) this.requestNav("newer_turn", cx);
+        break;
+      }
+      case "0": {
+        cx.stop_propagation();
+        const nav = this.navState();
+        if (nav && (nav.isHistoricalTurn || nav.isRange)) this.requestNav("latest_turn", cx);
+        break;
+      }
     }
   }
 
@@ -452,11 +472,17 @@ export class DiffPane {
     const useRecent = this.hasRecentBasis(sel) && effBasis !== "p4_have";
     let basisArg = null;
     if (useRecent) {
-      basisArg = {
-        sinceTurn: sel.diffBasis.turnId ?? null,
-        sinceMs: sel.diffBasis.sinceMs ?? null,
-        relPath: sel.diffBasis.relPath || sel.rel || null,
-      };
+      basisArg = sel.diffBasis.fromTurn != null
+        ? {
+            fromTurn: sel.diffBasis.fromTurn,
+            ...(sel.diffBasis.toTurn != null ? { toTurn: sel.diffBasis.toTurn } : {}),
+            relPath: sel.diffBasis.relPath || sel.rel || null,
+          }
+        : {
+            sinceTurn: sel.diffBasis.turnId ?? null,
+            sinceMs: sel.diffBasis.sinceMs ?? null,
+            relPath: sel.diffBasis.relPath || sel.rel || null,
+          };
     } else if (!sel.depot && sel.rel) {
       basisArg = { relPath: sel.rel };
     }
@@ -631,6 +657,12 @@ export class DiffPane {
     const hunkNum = hunkCount > 0 ? Math.max(1, this.hunkCursor + 1) : 0;
     const spinning = this.loading || this.refreshing;
     const nav = this.navState();
+    const showTurnNav = Boolean(
+      nav &&
+      nav.mode === "last-turn" &&
+      nav.turnLabel &&
+      (nav.canOlderTurn || nav.canNewerTurn || nav.isHistoricalTurn || nav.isRange)
+    );
     const showFileNav = Boolean(nav && nav.total > 1);
     const showReviewedToggle = Boolean(nav && nav.mode && nav.mode !== "all");
     const rawIdx = nav && nav.index != null && nav.index !== "" ? Number(nav.index) : -1;
@@ -657,82 +689,119 @@ export class DiffPane {
         .when(Boolean(iconName), (e) => e.child(svg(PX.icon(iconName)).size(11)))
         .child(label);
 
-    return h_flex().h(30).flex_none().px(12).gap(8).items_center().bg(t.raised).border_b(1).border_color(t.border)
-      .child(div().id("pxd-cl-desc").flex_1().min_w(0).truncate().text_size(11)
+    const basisToggleLabel = showTurnNav
+      ? (nav.isRange ? "Range" : "Turn")
+      : basisLabel;
+
+    return h_flex().id("pxd-toolbar").h(30).flex_none().px(12).gap(8).items_center().bg(t.raised).border_b(1).border_color(t.border)
+      .child(div().id("pxd-cl-desc").flex_1().min_w(64).truncate().text_size(11)
         .text_color(clDescSummary ? t.muted : t.dim)
         .tooltip(leftTip)
         .on_click(() => this.handle.focus())
         .child(leftText))
-      .when(hasBasis, (e) => e.child(
-        h_flex().flex_none().h(22).p(1).gap(1).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
-          .child(segBtn("pxd-basis-recent", recentBasisActive, "clock", basisLabel, `Show ${basisLabel} delta diff (d)`, (_e, cx) => this.setBasisMode("recent", cx)))
-          .child(segBtn("pxd-basis-have", !recentBasisActive, null, altBasisLabel, altBasisTip, (_e, cx) => this.setBasisMode("p4_have", cx)))
-      ))
-      .when(showFileNav, (e) => e.child(
-        h_flex().id("pxd-file-nav").flex_none().h(22).px(4).gap(2).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
-          .child(div().flex_none().px(4).text_size(10.5).text_color(t.muted).child(fileNavLabel))
-          .child(div().id("pxd-prev-file").size(18).flex_none().flex().items_center().justify_center().rounded(4)
-            .text_color(t.dim)
-            .when(canPrev, (el) => el.cursor_pointer()
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .on_click((_e, cx) => this.requestNav("prev", cx)))
-            .when(!canPrev, (el) => el.opacity(0.4))
-            .tooltip(canPrev ? "Previous file (k)" : "At first file")
-            .child(svg(PX.icon("chevron-left")).size(11)))
-          .child(div().id("pxd-next-file").size(18).flex_none().flex().items_center().justify_center().rounded(4)
-            .text_color(t.dim)
-            .when(canNext, (el) => el.cursor_pointer()
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .on_click((_e, cx) => this.requestNav("next", cx)))
-            .when(!canNext, (el) => el.opacity(0.4))
-            .tooltip(canNext ? "Next file (j)" : "At last file")
-            .child(svg(PX.icon("chevron-right")).size(11)))
-      ))
-      .when(showReviewedToggle, (e) => e.child(
-        h_flex().id("pxd-reviewed-toggle").flex_none().h(22).px(6).gap(4).items_center().rounded(5).border_1().cursor_pointer().text_size(10.5)
-          .border_color(nav.reviewed ? t.ansi2 : t.border)
-          .when(Boolean(nav.reviewed), (el) => el.bg(t.ansi2 + "22").text_color(t.ansi2).font_semibold())
-          .when(!nav.reviewed, (el) => el.bg(t.background).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-          .tooltip("Mark/unmark file as reviewed (v)")
-          .on_click((_e, cx) => this.requestNav("toggle_reviewed", cx))
-          .child(svg(PX.icon("check")).size(11))
-          .child(reviewedLabel)
-      ))
-      .when(hunkCount > 0, (e) => e.child(
-        h_flex().flex_none().h(22).px(4).gap(2).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
-          .child(div().flex_none().px(4).text_size(10.5).text_color(t.muted).child(`Hunk ${hunkNum}/${hunkCount}`))
-          .child(div().id("pxd-prev-hunk").size(18).flex_none().flex().items_center().justify_center().rounded(4).cursor_pointer()
-            .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("Previous hunk ([)")
-            .on_click((_e, cx) => this.jumpHunk(-1, cx))
-            .child(svg(PX.icon("chevron-up")).size(11)))
-          .child(div().id("pxd-next-hunk").size(18).flex_none().flex().items_center().justify_center().rounded(4).cursor_pointer()
-            .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("Next hunk (])")
-            .on_click((_e, cx) => this.jumpHunk(1, cx))
-            .child(svg(PX.icon("chevron-down")).size(11)))
-      ))
-      .child(h_flex().flex_none().h(22).p(1).gap(1).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
-        .child(segBtn("pxd-mode-unified", isUnified, "unified", "Unified", "Unified view (u)", (_e, cx) => this.setViewMode("unified", cx)))
-        .child(segBtn("pxd-mode-split", !isUnified, "split", "Split", "Split view (s)", (_e, cx) => this.setViewMode("split", cx))))
-      .child(h_flex().id("pxd-cvd").flex_none().h(22).px(6).gap(4).items_center().rounded(5).border_1().cursor_pointer().text_size(10.5)
-        .border_color(cvd ? c.add : t.border)
-        .when(cvd, (e) => e.bg(c.add + "22").text_color(c.add).font_semibold())
-        .when(!cvd, (e) => e.bg(t.background).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-        .tooltip("Toggle colorblind-safe diff palette (c)")
-        .on_click((_e, cx) => this.toggleCvd(cx))
-        .child(svg(PX.icon("eye")).size(11))
-        .child("CVD"))
-      .child(div().id("pxd-refresh").size(22).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer().text_color(t.dim)
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip("Refresh diff (r)")
-        .on_click((_e, cx) => this.refresh(cx))
-        .child(spinning ? svg(PX.icon("spinner")).size(12).spin(900) : svg(PX.icon("refresh")).size(12)))
-      .child(div().id("pxd-help").size(22).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer().text_color(t.dim)
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip("Keyboard shortcuts (?)")
-        .on_click(() => this.openShortcutsOverlay())
-        .child(svg(PX.icon("help")).size(12)));
+      .child(h_flex().id("pxd-toolbar-controls").min_w(0).flex_shrink(1).h_full().gap(6).items_center().overflow_x_scrollbar()
+        .when(hasBasis, (e) => e.child(
+          h_flex().flex_none().h(22).p(1).gap(1).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
+            .child(segBtn("pxd-basis-recent", recentBasisActive, "clock", basisToggleLabel, `Show ${basisLabel} delta diff (d)`, (_e, cx) => this.setBasisMode("recent", cx)))
+            .child(segBtn("pxd-basis-have", !recentBasisActive, null, altBasisLabel, altBasisTip, (_e, cx) => this.setBasisMode("p4_have", cx)))
+        ))
+        .when(showTurnNav, (e) => e.child(
+          h_flex().id("pxd-turn-nav").flex_none().h(22).px(4).gap(2).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
+            .child(div().id("pxd-older-turn").size(18).flex_none().flex().items_center().justify_center().rounded(4)
+              .text_color(t.dim)
+              .when(Boolean(nav.canOlderTurn), (el) => el.cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => this.requestNav("older_turn", cx)))
+              .when(!nav.canOlderTurn, (el) => el.opacity(0.4))
+              .tooltip(nav.canOlderTurn ? "Older turn (,)" : "At oldest turn")
+              .child(svg(PX.icon("chevron-left")).size(11)))
+            .child(div().flex_none().px(3).text_size(10.5).font_semibold()
+              .text_color(nav.isRange ? t.ansi4 : t.muted)
+              .tooltip(`Active turn scope: ${nav.turnLabel}`)
+              .child(nav.turnLabel))
+            .child(div().id("pxd-newer-turn").size(18).flex_none().flex().items_center().justify_center().rounded(4)
+              .text_color(t.dim)
+              .when(Boolean(nav.canNewerTurn), (el) => el.cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => this.requestNav("newer_turn", cx)))
+              .when(!nav.canNewerTurn, (el) => el.opacity(0.4))
+              .tooltip(nav.canNewerTurn ? "Newer turn (.)" : "At latest turn")
+              .child(svg(PX.icon("chevron-right")).size(11)))
+            .when(Boolean(nav.isHistoricalTurn || nav.isRange), (el) => el.child(
+              h_flex().id("pxd-latest-turn").h(16).px(5).flex_none().items_center().rounded(4).cursor_pointer()
+                .bg(t.ansi4 + "20").text_size(9.5).font_semibold().text_color(t.ansi4)
+                .hover((s) => s.bg(t.ansi4 + "33"))
+                .tooltip("Jump back to latest turn (0)")
+                .on_click((_e, cx) => this.requestNav("latest_turn", cx))
+                .child("Latest")
+            ))
+        ))
+        .when(showFileNav, (e) => e.child(
+          h_flex().id("pxd-file-nav").flex_none().h(22).px(4).gap(2).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
+            .child(div().flex_none().px(4).text_size(10.5).text_color(t.muted).child(fileNavLabel))
+            .child(div().id("pxd-prev-file").size(18).flex_none().flex().items_center().justify_center().rounded(4)
+              .text_color(t.dim)
+              .when(canPrev, (el) => el.cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => this.requestNav("prev", cx)))
+              .when(!canPrev, (el) => el.opacity(0.4))
+              .tooltip(canPrev ? "Previous file (k)" : "At first file")
+              .child(svg(PX.icon("chevron-left")).size(11)))
+            .child(div().id("pxd-next-file").size(18).flex_none().flex().items_center().justify_center().rounded(4)
+              .text_color(t.dim)
+              .when(canNext, (el) => el.cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => this.requestNav("next", cx)))
+              .when(!canNext, (el) => el.opacity(0.4))
+              .tooltip(canNext ? "Next file (j)" : "At last file")
+              .child(svg(PX.icon("chevron-right")).size(11)))
+        ))
+        .when(showReviewedToggle, (e) => e.child(
+          h_flex().id("pxd-reviewed-toggle").flex_none().h(22).px(6).gap(4).items_center().rounded(5).border_1().cursor_pointer().text_size(10.5)
+            .border_color(nav.reviewed ? t.ansi2 : t.border)
+            .when(Boolean(nav.reviewed), (el) => el.bg(t.ansi2 + "22").text_color(t.ansi2).font_semibold())
+            .when(!nav.reviewed, (el) => el.bg(t.background).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+            .tooltip("Mark/unmark file as reviewed (v)")
+            .on_click((_e, cx) => this.requestNav("toggle_reviewed", cx))
+            .child(svg(PX.icon("check")).size(11))
+            .child(reviewedLabel)
+        ))
+        .when(hunkCount > 0, (e) => e.child(
+          h_flex().flex_none().h(22).px(4).gap(2).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
+            .child(div().flex_none().px(4).text_size(10.5).text_color(t.muted).child(`Hunk ${hunkNum}/${hunkCount}`))
+            .child(div().id("pxd-prev-hunk").size(18).flex_none().flex().items_center().justify_center().rounded(4).cursor_pointer()
+              .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("Previous hunk ([)")
+              .on_click((_e, cx) => this.jumpHunk(-1, cx))
+              .child(svg(PX.icon("chevron-up")).size(11)))
+            .child(div().id("pxd-next-hunk").size(18).flex_none().flex().items_center().justify_center().rounded(4).cursor_pointer()
+              .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("Next hunk (])")
+              .on_click((_e, cx) => this.jumpHunk(1, cx))
+              .child(svg(PX.icon("chevron-down")).size(11)))
+        ))
+        .child(h_flex().flex_none().h(22).p(1).gap(1).items_center().rounded(5).border_1().border_color(t.border).bg(t.background)
+          .child(segBtn("pxd-mode-unified", isUnified, "unified", "Unified", "Unified view (u)", (_e, cx) => this.setViewMode("unified", cx)))
+          .child(segBtn("pxd-mode-split", !isUnified, "split", "Split", "Split view (s)", (_e, cx) => this.setViewMode("split", cx))))
+        .child(h_flex().id("pxd-cvd").flex_none().h(22).px(6).gap(4).items_center().rounded(5).border_1().cursor_pointer().text_size(10.5)
+          .border_color(cvd ? c.add : t.border)
+          .when(cvd, (e) => e.bg(c.add + "22").text_color(c.add).font_semibold())
+          .when(!cvd, (e) => e.bg(t.background).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+          .tooltip("Toggle colorblind-safe diff palette (c)")
+          .on_click((_e, cx) => this.toggleCvd(cx))
+          .child(svg(PX.icon("eye")).size(11))
+          .child("CVD"))
+        .child(div().id("pxd-refresh").size(22).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer().text_color(t.dim)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Refresh diff (r)")
+          .on_click((_e, cx) => this.refresh(cx))
+          .child(spinning ? svg(PX.icon("spinner")).size(12).spin(900) : svg(PX.icon("refresh")).size(12)))
+        .child(div().id("pxd-help").size(22).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer().text_color(t.dim)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Keyboard shortcuts (?)")
+          .on_click(() => this.openShortcutsOverlay())
+          .child(svg(PX.icon("help")).size(12)))
+      );
   }
 
   renderProvenanceBar(sel, info, t) {
@@ -761,7 +830,10 @@ export class DiffPane {
           ? "default CL"
           : `CL #${rawClFilter}`)
       : "");
-    const showHistorical = Boolean(recentBasisActive && prov.isHistorical);
+    const showRange = Boolean(recentBasisActive && effectiveSelBasis?.isRange);
+    const rangeTurnsCount = Number(effectiveSelBasis?.rangeTurnCount ?? 0);
+    const rangeBadgeText = rangeTurnsCount > 1 ? `Range · ${rangeTurnsCount} turns` : "Range";
+    const showHistorical = Boolean(recentBasisActive && prov.isHistorical && !showRange);
     const showLiveWorking = Boolean(recentBasisActive && !prov.isHistorical && turnStatus === "working");
     const showLiveBlocked = Boolean(recentBasisActive && !prov.isHistorical && turnStatus === "blocked");
     const historicalText = turnPosition
@@ -781,6 +853,15 @@ export class DiffPane {
           .text_size(10).font_semibold().text_color(t.ansi4)
           .tooltip(`Active scope: ${scopeBadgeText}`)
           .child(div().min_w(0).truncate().child(scopeBadgeText))
+      ))
+      .when(showRange, (e) => e.child(
+        h_flex().id("pxd-range-badge").flex_none().h(18).px(6).gap(4).items_center().rounded(4)
+          .bg(t.ansi4 + "22").text_size(10).font_semibold().text_color(t.ansi4)
+          .tooltip(prov.isHistorical
+            ? "Frozen cumulative multi-turn range diff"
+            : "Cumulative multi-turn range diff through working copy")
+          .child(svg(PX.icon("clock")).size(10))
+          .child(prov.isHistorical ? `${rangeBadgeText} · frozen` : rangeBadgeText)
       ))
       .when(showHistorical, (e) => e.child(
         h_flex().id("pxd-historical-badge").flex_none().h(18).px(6).gap(4).items_center().rounded(4)
@@ -814,12 +895,18 @@ export class DiffPane {
   }
 
   renderEmptyPrompt(t) {
+    const nav = this.navState();
+    const emptyTurn = Boolean(nav && nav.mode === "last-turn" && nav.total === 0 && nav.turnLabel);
+    const title = emptyTurn
+      ? `No changed files in ${nav.turnLabel}`
+      : "Select any file in the P4 Sidecar panel to inspect its diff";
+    const sub = emptyTurn
+      ? "Use , / . to step turns, 0 to jump to Latest, or pick another turn in the P4 Sidecar panel"
+      : "Supports Unified & Split (u / s), hunks ([ / ]), files (j / k), basis (d), reviewed (v), CVD (c), and help (?)";
     return v_flex().size_full().items_center().justify_center().p(24).gap(8)
-      .child(svg(PX.icon("perforce")).size(24).text_color(t.dim))
-      .child(div().text_size(13).font_semibold().text_color(t.muted)
-        .child("Select any file in the P4 Sidecar panel to inspect its diff"))
-      .child(div().text_size(11.5).text_color(t.dim)
-        .child("Supports Unified & Split (u / s), hunks ([ / ]), files (j / k), basis (d), reviewed (v), CVD (c), and help (?)"));
+      .child(svg(PX.icon(emptyTurn ? "clock" : "perforce")).size(24).text_color(t.dim))
+      .child(div().text_size(13).font_semibold().text_color(t.muted).child(title))
+      .child(div().text_size(11.5).text_color(t.dim).child(sub));
   }
 
   renderLoading(rel, t) {

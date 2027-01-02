@@ -9,22 +9,22 @@ Following the exact zero-fork layout-cloning workflow pioneered by `wkruan/herdr
 - **Composable Multi-Facet Filters**: Combine a workspace filter strip with status, CL-kind, and action facets (**`Alerts`**, **`Overlaps`**, **`Locks`**, **`Outdated`**, **`Unresolved`**, **`Binary`**, **`Work`**, **`Review`**, **`Shelved`**, **`Default`**, **`Edit`**, **`Add`**, **`Delete`**, **`Move/Int`**, plus a pinned **`Reset`** pill and `f` preset cycling).
 - **Collapsible Alert Strip**: Surfaces active cross-workspace overlaps (click to jump directly to the file diff) and pending `px approvals` policy gates without crowding the tree.
 
-### Active-Agent Recent & Last-Turn Changes (`Last Turn | 5m | 15m | 1h`)
-- **Mode Strip, Agent Picker & Checkpoint Health**: Displays a live **`Last Turn`** file-count badge (with animated working spinner), auto-latches onto the active Herdr agent terminal, and opens an interactive multi-agent picker (`g`) with **`Auto-latch active terminal`** unpinning and a dismissible amber **`Checkpoint err`** warning if `px checkpoint` fails.
+### Active-Agent Turns & Recent Changes (`Turns | 5m | 15m | 1h`)
+- **Mode Strip, Agent Picker & Checkpoint Health**: Displays a live **`Turns`** file-count badge (with animated working spinner), auto-latches onto the active Herdr agent terminal, and opens an interactive multi-agent picker (`g`) with **`Auto-latch active terminal`** unpinning and a dismissible amber **`Checkpoint err`** warning if `px checkpoint` fails.
 - **Workspace & CL Pre-Filters**: Narrow recent/turn views via the **Recent Scope Strip** (`Auto`, `All WS`, workspace pills, `All CLs`, CL facet pills, **`Reset`**), cycle workspace scope with `W` (**`Auto / All / Active`**), or open the **CL Scope Picker** with `L` (`All CLs`, `default CL`, `CL #N`, `Unopened (local)`, **`Reset workspace & CL scope`**).
-- **CL-Grouped Turn Lists & Turn History Picker (`T`)**: Groups multi-CL turns under clickable `(workspace, CL)` headers with file counts and `+added / −deleted` chips (keyboard stepping skips headers). Step turns with `,` / `.` (or `<` / `>`), open the **Turn History Picker** (`T`) with deltas and timestamps, and jump back with **`Latest`** (`0`).
-- **Risk Continuity, Sorting & Review Progress**: Preserves P4 risk badges, `CL #N` / `default` / `unopened` pills (including hook-tracked files from `shims/hooks/claude-recent-hooks.json` and `pi-extension/p4-herdr.ts`), turn sorting (`o`: **`Alerts/Recent`** → **`CL / Path`** → **`Largest Δ`**), and persisted per-host reviewed checkmarks (`v`) with `reviewed/total` progress.
+- **Inline Collapsible Turn Timeline & Multi-Turn Ranges (`T` / `R`)**: Clicking the bordered turn combobox or pressing `T` in **Turns** mode expands a virtualized **Turn Timeline** directly above the file list (stays open while auditioning turns; pressing `T` in `All CLs` opens the quick Turn History popup without leaving `All CLs`). Every turn row previews its top touched filenames, `+added / −deleted` diffstat pips, CL, relative timestamp, and reviewed progress (`✓`), with a persisted **`Hide 0f`** toggle for empty turns. Compare cumulative multi-turn spans (`Turns #A–#B` or `Since #N → Latest`) via **`Range`** (`R`), **`Since #N →`**, **`Since reviewed`**, or right-clicking any turn row. Step turns with `,` / `.` and jump back with **`Latest`** (`0`).
+- **CL-Grouped Turn Lists, Risk Continuity & Review Progress**: Groups multi-CL turns under clickable `(workspace, CL)` headers with file counts and `+added / −deleted` chips (keyboard stepping skips headers), preserves P4 risk badges and `CL #N` / `default` / `unopened` pills (including hook-tracked files from `shims/hooks/claude-recent-hooks.json` and `pi-extension/p4-herdr.ts`), supports turn sorting (`o`: **`Alerts/Recent`** → **`CL / Path`** → **`Largest Δ`**), and persists per-host reviewed checkmarks (`v`) with `reviewed/total` progress.
 - **Clean Escape Hatch**: Set `PX_DISABLE_RECENT=1` (or `settings.recent_tracking_enabled = false`) to disable recent/turn tracking without affecting standard **All CLs** browsing.
 
 ### Diff Inspection, Provenance & Accessibility
-- **Diff Basis & Provenance Bar (`d`)**: Toggle between **`Δ Turn #N`** (or rolling window delta) and **`P4 Have`** / **`Full File`**. The provenance bar reports exact baseline origin (**`Turn snapshot`**, **`Prior snapshot`**, **`Pre-edit hook`**, **`New file`**, or amber **`P4 have fallback`**) plus turn state (**`Historical · frozen at turn end`** / **`Live · working`** / **`Blocked`**), with one-click basis switching on empty deltas.
+- **Diff Basis & Provenance Bar (`d`)**: Toggle between **`Δ Turn #N`** (or multi-turn range / rolling window delta) and **`P4 Have`** / **`Full File`**. The provenance bar reports exact baseline origin (**`Turn snapshot`**, **`Prior snapshot`**, **`Pre-edit hook`**, **`New file`**, or amber **`P4 have fallback`**) plus turn/range state (**`Range · Nt`** / **`Range · Nt · frozen`** / **`Historical · frozen at turn end`** / **`Live · working`** / **`Blocked`**), with one-click basis switching on empty deltas.
 - **Paired Word Diffs & Syntax Highlighting**: `diff-engine.js` pairs consecutive `-`/`+` edits via bounded LCS (suppressing noisy speckling) over a single-pass syntax highlighter (C++/Unreal, Rust, JS/TS, Python, JSON, INI/TOML/YAML, Shell).
 - **Inline Viewer & Wide Diff Pane (`Enter`)**: Inspect virtualized unified diffs inline (`Hunk i/N`, tall-split toggle), or open the full-width **`Unified | Split`** pane (`u` / `s`) with dual line gutters, cross-file stepping (`j` / `k`), synced reviewed toggling (`v`), and rich metadata cards for binary/locked/unchanged files.
 - **Synced CVD-Safe Palette & Assets**: Toggle the Blue/Amber CVD-safe palette (`c`) synced live across both views (`shared("perforce-sidecar.prefs")` + `localStorage`), backed by **6 JS modules** (`main.js`, `panel.js`, `diff.js`, `px.js`, `recent.js`, `diff-engine.js`), `mod.json`, and **22 Lucide SVG icons**.
 
 ### Context Menus & External Review Launch
 - **From `All CLs`**: Right-click a workspace for **`Inspect turns for workspace <name>`** (plus client/root copy), a changelist for **`Inspect turns for CL #<N>`** / **`Inspect turns for default CL`**, copy CL/description/`px review` command, and **`Open CL #<N> in review tool`** / **`Open default CL in review tool`** (when `settings.review_command` or `PX_REVIEW_CMD` is configured), or a file row for **`Open wide diff pane`**, **`Copy depot path`**, **`Copy local path`**, and **`Copy client (<p4client>)`**.
-- **From `Recent` / `Last Turn`**: Right-click a file for **`Open wide diff pane`**, **`Reveal in All CLs`**, **`Mark as reviewed` / `Unmark reviewed`** (`v`), and depot/relative/local path or client copy actions.
+- **From `Turns` / `Recent`**: Right-click a file for **`Open wide diff pane`**, **`Reveal in All CLs`**, **`Mark as reviewed` / `Unmark reviewed`** (`v`), and depot/relative/local path or client copy actions. Right-click any turn row in the inline **Turn Timeline** for **`Inspect Turn #N only`**, **`Compare Turn #N → Latest`**, **`Compare Turns #A–#B`**, and **`Copy px recent command`**.
 
 ## Keyboard Shortcuts
 
@@ -38,14 +38,15 @@ Following the exact zero-fork layout-cloning workflow pioneered by `wkruan/herdr
 | `Home` / `End` | Jump to the first / last visible file |
 | `←` / `→` or `h` / `l` | Fold / unfold the active changelist or workspace |
 | `Enter` | Open or focus the wide diff pane |
-| `Esc` | Four-stage escape: `Close diff` → `Clear scope` → `All CLs` → `Clear filters` |
+| `Esc` | Unwinds in stages: `Cancel range pick` → `Close turn timeline` → `Exit turn range` → `Close diff` → `Clear scope` → `All CLs` → `Clear filters` |
 
 #### Recent & Turn History
 
 | Key | Action |
 | --- | --- |
-| `t` | Toggle between **Last Turn** and **All CLs** mode |
-| `T` | Open the **Turn History Picker** |
+| `t` | Toggle between **Turns** and **All CLs** mode |
+| `T` | Toggle the inline **Turn Timeline** (in **Turns** mode) or open the **Turn History Picker** (from `All CLs`) |
+| `R` | Toggle **Turn Range** compare mode (`Turns #A–#B`) in **Turns** mode |
 | `L` | Open the **CL Scope Picker** (in recent modes) |
 | `W` | Cycle workspace scope (**`Auto` / `All` / `Active`**) in recent modes |
 | `g` | Open the **Agent Picker** |
@@ -74,6 +75,8 @@ Following the exact zero-fork layout-cloning workflow pioneered by `wkruan/herdr
 | --- | --- |
 | `[` / `]` or `p` / `n` | Jump to previous / next diff hunk |
 | `j` / `k` | Step to next / previous file in the active sidecar list |
+| `,` / `.` | Step to older / newer agent turn |
+| `0` | Jump back to the latest single turn |
 
 #### Diff & Review
 
