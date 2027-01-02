@@ -284,14 +284,28 @@ pub fn build_tree_report_with_settings(
     cached: bool,
     settings: Option<&Settings>,
 ) -> Result<TreeReport> {
-    let workspaces = store.list_workspaces()?;
+    build_tree_report_for_workspace(store, runner, cached, settings, None)
+}
+
+pub fn build_tree_report_for_workspace(
+    store: &Store,
+    runner: &dyn P4Runner,
+    cached: bool,
+    settings: Option<&Settings>,
+    ws_filter: Option<&WorkspaceRecord>,
+) -> Result<TreeReport> {
+    let all_workspaces = store.list_workspaces()?;
+    let target_workspaces: Vec<WorkspaceRecord> = match ws_filter {
+        Some(ws) => vec![ws.clone()],
+        None => all_workspaces.clone(),
+    };
     let mut poll_errors: HashMap<String, String> = HashMap::new();
     let mut polled_diff_stats: HashMap<String, HashMap<String, (usize, usize)>> = HashMap::new();
 
     if !cached {
-        // Poll all workspaces (and each workspace's read-only P4 RPCs + diff -ds) in parallel
-        let polled = crate::watcher::poll_workspaces_parallel(runner, &workspaces, true);
-        for (ws, data) in workspaces.iter().zip(polled.into_iter()) {
+        // Poll target workspaces (and each workspace's read-only P4 RPCs + diff -ds) in parallel
+        let polled = crate::watcher::poll_workspaces_parallel(runner, &target_workspaces, true);
+        for (ws, data) in target_workspaces.iter().zip(polled.into_iter()) {
             let res = crate::watcher::apply_polled_workspace_data(store, ws, &data);
             if let Some(err) = res.error {
                 poll_errors.insert(ws.id.clone(), err);
@@ -303,7 +317,7 @@ pub fn build_tree_report_with_settings(
         let _ = store.recompute_local_overlaps();
         if let Some(s) = settings.filter(|s| s.effective_recent_tracking_enabled()) {
             let now = crate::recent::now_ms();
-            for ws in &workspaces {
+            for ws in &target_workspaces {
                 let _ = crate::recent::snapshot_workspace_files(
                     store,
                     ws,
@@ -329,10 +343,15 @@ pub fn build_tree_report_with_settings(
     let active_overlaps = store.list_active_overlaps()?;
     let pending_approvals = store.list_approvals(Some("pending"))?;
 
-    let ws_by_client: HashMap<String, &WorkspaceRecord> = workspaces
+    let mut ws_by_client: HashMap<String, &WorkspaceRecord> = all_workspaces
         .iter()
         .map(|w| (w.p4client.to_ascii_lowercase(), w))
         .collect();
+    for w in &target_workspaces {
+        ws_by_client
+            .entry(w.p4client.to_ascii_lowercase())
+            .or_insert(w);
+    }
     let cl_by_ws_num: HashMap<(String, String), &ChangelistRecord> = all_cls
         .iter()
         .map(|c| ((c.workspace_id.clone(), c.cl_number.to_string()), c))
@@ -364,8 +383,8 @@ pub fn build_tree_report_with_settings(
             .insert(f.p4client.clone());
     }
 
-    let mut tree_workspaces = Vec::with_capacity(workspaces.len());
-    for ws in &workspaces {
+    let mut tree_workspaces = Vec::with_capacity(target_workspaces.len());
+    for ws in &target_workspaces {
         let ws_files: Vec<&CachedOpenedFile> = all_opened
             .iter()
             .filter(|f| f.p4client.eq_ignore_ascii_case(&ws.p4client))
@@ -566,23 +585,44 @@ pub fn build_tree_report_with_settings(
         });
     }
 
+    let report_overlaps = match ws_filter {
+        Some(ws) => active_overlaps
+            .into_iter()
+            .filter(|ov| {
+                ov.primary_client.eq_ignore_ascii_case(&ws.p4client)
+                    || ov.conflicting_client.eq_ignore_ascii_case(&ws.p4client)
+            })
+            .collect(),
+        None => active_overlaps,
+    };
+
     Ok(TreeReport {
         generated_at: Utc::now().to_rfc3339(),
         cached,
         review_configured: false,
         review_url_template: None,
         workspaces: tree_workspaces,
-        active_overlaps,
+        active_overlaps: report_overlaps,
         pending_approvals,
     })
 }
 
 pub fn cmd_tree(ctx: &AppContext, args: TreeArgs) -> Result<i32> {
-    let mut report = build_tree_report_with_settings(
+    let ws_filter = match ctx.workspace_override {
+        Some(ref key) => Some(
+            ctx.store
+                .get_workspace_by_id_or_name(key)?
+                .ok_or_else(|| anyhow!("workspace `{key}` is not registered; run `px init` first"))?,
+        ),
+        None => None,
+    };
+
+    let mut report = build_tree_report_for_workspace(
         &ctx.store,
         ctx.runner(),
         args.cached,
         Some(&ctx.config.settings),
+        ws_filter.as_ref(),
     )?;
     report.review_configured = ctx.config.settings.effective_review_command().is_some();
     report.review_url_template = ctx.config.settings.effective_review_url_template();
@@ -1400,5 +1440,242 @@ mod tests {
             .expect("tree_poll revision should be recorded");
         assert_eq!(rev.source, "tree_poll");
         assert!(rev.existed);
+    }
+
+    #[test]
+    fn test_build_tree_report_for_workspace_scopes_live_poll_and_preserves_cross_ws_overlaps() {
+        use crate::p4::models::CommandTier;
+        use crate::p4::P4Output;
+        use std::sync::Mutex;
+
+        struct ScopedRecordingRunner {
+            polled_clients: Mutex<Vec<Option<String>>>,
+            ws1_file_path: String,
+        }
+
+        impl P4Runner for ScopedRecordingRunner {
+            fn run_raw(
+                &self,
+                scope: &P4Scope,
+                args: &[String],
+                _stdin_data: Option<&str>,
+                _tier: CommandTier,
+            ) -> Result<P4Output> {
+                self.polled_clients
+                    .lock()
+                    .unwrap()
+                    .push(scope.p4client.clone());
+                if scope.p4client.as_deref() != Some("client_1") {
+                    return Err(anyhow!(
+                        "unexpected p4 poll for non-filtered client: {:?}",
+                        scope.p4client
+                    ));
+                }
+                let joined = args.join(" ");
+                let stdout = if joined.contains("fstat") {
+                    format!(
+                        "... depotFile //depot/Game/Source/Shared.cpp\n\
+                         ... clientFile //client_1/Source/Shared.cpp\n\
+                         ... path {}\n\
+                         ... haveRev 2\n\
+                         ... headRev 2\n\
+                         ... action edit\n\
+                         ... change 101\n\
+                         ... type text\n\n",
+                        self.ws1_file_path
+                    )
+                } else {
+                    String::new()
+                };
+                Ok(P4Output {
+                    exit_code: 0,
+                    stdout,
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root1 = dir.path().join("ws1");
+        let root2 = dir.path().join("ws2");
+        let root3 = dir.path().join("ws3");
+        let root_rev = dir.path().join("ws_rev");
+        fs::create_dir_all(root1.join("Source")).unwrap();
+        fs::create_dir_all(root2.join("Source")).unwrap();
+        fs::create_dir_all(&root3).unwrap();
+        fs::create_dir_all(&root_rev).unwrap();
+
+        let ws1_shared = root1.join("Source/Shared.cpp");
+        fs::write(&ws1_shared, "int shared = 1;\n").unwrap();
+        let ws2_shared = root2.join("Source/Shared.cpp");
+        fs::write(&ws2_shared, "int shared = 2;\n").unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let ws1 = WorkspaceRecord {
+            id: "ws-1".into(),
+            name: "worker-1".into(),
+            root_path: root1.to_string_lossy().to_string(),
+            p4client: "client_1".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        };
+        let ws2 = WorkspaceRecord {
+            id: "ws-2".into(),
+            name: "worker-2".into(),
+            root_path: root2.to_string_lossy().to_string(),
+            p4client: "client_2".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        };
+        let ws3 = WorkspaceRecord {
+            id: "ws-3".into(),
+            name: "worker-3".into(),
+            root_path: root3.to_string_lossy().to_string(),
+            p4client: "client_3".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        };
+        let ws_rev = WorkspaceRecord {
+            id: "ws-rev".into(),
+            name: "reviewer-1".into(),
+            root_path: root_rev.to_string_lossy().to_string(),
+            p4client: "client_rev".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "reviewer".into(),
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        };
+        store.upsert_workspace(&ws1).unwrap();
+        store.upsert_workspace(&ws2).unwrap();
+        store.upsert_workspace(&ws3).unwrap();
+        store.upsert_workspace(&ws_rev).unwrap();
+
+        let mk_open = |client: &str, depot: &str, local: Option<String>| OpenedFile {
+            depot_file: depot.into(),
+            client_file: Some(format!("//{client}/{}", depot.trim_start_matches("//depot/Game/"))),
+            local_path: local,
+            rev: Some(2),
+            have_rev: Some(2),
+            head_rev: Some(2),
+            action: "edit".into(),
+            change: "200".into(),
+            file_type: "text".into(),
+            user: "alex".into(),
+            client: client.into(),
+            our_lock: false,
+            other_lock: false,
+            exclusive: false,
+            unresolved: false,
+            other_opens: vec![],
+        };
+        // Seed cached opens for ws2 (overlaps ws1 on Shared.cpp and ws3 on OtherOnly.cpp),
+        // ws3 (unrelated overlap with ws2), and ws_rev (reviewer, must be excluded from overlap alerts)
+        store
+            .replace_opened_files_for_client(
+                "client_2",
+                &[
+                    mk_open(
+                        "client_2",
+                        "//depot/Game/Source/Shared.cpp",
+                        Some(ws2_shared.to_string_lossy().to_string()),
+                    ),
+                    mk_open("client_2", "//depot/Game/Source/OtherOnly.cpp", None),
+                ],
+            )
+            .unwrap();
+        store
+            .replace_opened_files_for_client(
+                "client_3",
+                &[mk_open("client_3", "//depot/Game/Source/OtherOnly.cpp", None)],
+            )
+            .unwrap();
+        store
+            .replace_opened_files_for_client(
+                "client_rev",
+                &[mk_open("client_rev", "//depot/Game/Source/Shared.cpp", None)],
+            )
+            .unwrap();
+
+        let runner = ScopedRecordingRunner {
+            polled_clients: Mutex::new(Vec::new()),
+            ws1_file_path: ws1_shared.to_string_lossy().to_string(),
+        };
+        let settings = Settings::default();
+        let report =
+            build_tree_report_for_workspace(&store, &runner, false, Some(&settings), Some(&ws1))
+                .unwrap();
+
+        // 1. Live polling ONLY invoked p4 for ws1 (`client_1`), never ws2/ws3/ws_rev
+        let polled = runner.polled_clients.lock().unwrap().clone();
+        assert!(!polled.is_empty(), "expected live p4 calls for ws1");
+        assert!(
+            polled.iter().all(|c| c.as_deref() == Some("client_1")),
+            "expected only client_1 to be polled, got: {polled:?}"
+        );
+
+        // 2. Tree report contains only ws1, with accurate cross-workspace overlap against cached ws2
+        assert_eq!(report.workspaces.len(), 1);
+        assert_eq!(report.workspaces[0].workspace_id, "ws-1");
+        assert!(report.workspaces[0].error.is_none());
+        let shared_file = &report.workspaces[0].changelists[0].files[0];
+        assert_eq!(shared_file.depot_path, "//depot/Game/Source/Shared.cpp");
+        assert_eq!(shared_file.overlaps, vec!["client_2".to_string()]);
+
+        // 3. Report active_overlaps includes ws1<->ws2 overlap and omits unrelated ws2<->ws3 overlap
+        assert_eq!(report.active_overlaps.len(), 1);
+        assert_eq!(
+            report.active_overlaps[0].depot_path,
+            "//depot/Game/Source/Shared.cpp"
+        );
+
+        // 4. Only ws1 received a tree_poll snapshot (ws2 was not snapshotted)
+        let ws1_rev = store
+            .latest_file_revision("ws-1", "Source/Shared.cpp")
+            .unwrap();
+        assert!(ws1_rev.is_some());
+        assert_eq!(ws1_rev.unwrap().source, "tree_poll");
+        assert!(
+            store
+                .latest_file_revision("ws-2", "Source/Shared.cpp")
+                .unwrap()
+                .is_none(),
+            "ws2 should not be snapshotted when ws_filter is Some(ws1)"
+        );
+    }
+
+    #[test]
+    fn test_cmd_tree_rejects_unregistered_workspace_override() {
+        use crate::config::{AppConfig, PolicyConfig};
+        use crate::p4::SystemP4Runner;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let store = Store::open(&db_path).unwrap();
+        let ctx = AppContext {
+            config: AppConfig::default(),
+            policy: PolicyConfig::default(),
+            db_path,
+            store,
+            runner: SystemP4Runner::default(),
+            json: true,
+            workspace_override: Some("missing-ws".into()),
+            cwd: dir.path().to_path_buf(),
+        };
+
+        let err = cmd_tree(&ctx, TreeArgs { cached: true }).unwrap_err();
+        assert!(
+            err.to_string().contains("is not registered"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 const INIT_SQL: &str = include_str!("../../migrations/001_init.sql");
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 pub const PRUNE_INTERVAL_MS: i64 = 15 * 60 * 1000;
 pub const MAX_REVISIONS_PER_FILE: usize = 30;
@@ -265,6 +265,15 @@ pub struct TurnFileChangeRecord {
     pub diff_note: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnClFacetAgg {
+    pub workspace_id: String,
+    pub cl: String,
+    pub turn_count: usize,
+    pub file_count: usize,
+    pub last_activity_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PruneStats {
     pub abandoned_turns_closed: usize,
@@ -273,6 +282,8 @@ pub struct PruneStats {
     pub revisions_deleted: usize,
     pub depot_blobs_deleted: usize,
     pub blobs_deleted: usize,
+    #[serde(default)]
+    pub diff_caches_cleared: usize,
     pub stale_overlaps_deleted: usize,
     pub stale_approvals_deleted: usize,
     pub remaining_blob_bytes: i64,
@@ -398,7 +409,11 @@ impl Store {
                 "CREATE INDEX IF NOT EXISTS idx_agent_turns_ws_cl_time
                      ON agent_turns(workspace_id, cl_number, started_at_ms DESC, id DESC);
                  CREATE INDEX IF NOT EXISTS idx_agent_turns_ws_status_time
-                     ON agent_turns(workspace_id, status, started_at_ms DESC, id DESC);",
+                     ON agent_turns(workspace_id, status, started_at_ms DESC, id DESC);
+                 DROP INDEX IF EXISTS idx_turn_fc_turn;
+                 DROP INDEX IF EXISTS idx_turn_fc_turn_ws_cl;
+                 CREATE INDEX idx_turn_fc_turn_ws_cl
+                     ON turn_file_changes(turn_id, workspace_id, cl_number, is_opened, added, deleted);",
             )?;
             // Pre-v3 databases (both version == 0 pre-versioned DBs and version == 2 DBs)
             // were created with auto_vacuum = NONE (0). Setting PRAGMA auto_vacuum = INCREMENTAL
@@ -725,6 +740,23 @@ impl Store {
             for row in rows {
                 out.push(row?);
             }
+        }
+        Ok(out)
+    }
+
+    pub fn count_opened_files_by_cl(&self, p4client: &str) -> Result<Vec<(String, usize)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cl_number, COUNT(*)
+             FROM opened_files_cache
+             WHERE p4client = ?1
+             GROUP BY cl_number",
+        )?;
+        let rows = stmt.query_map(params![p4client], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -1855,6 +1887,26 @@ impl Store {
         Ok(rec)
     }
 
+    pub fn set_turn_cl_if_empty(&self, turn_id: i64, cl_number: &str) -> Result<bool> {
+        let cl = cl_number.trim();
+        if cl.is_empty() {
+            return Ok(false);
+        }
+        let norm_cl = if cl.eq_ignore_ascii_case("default") {
+            "default"
+        } else {
+            cl
+        };
+        let changed = self.conn.execute(
+            "UPDATE agent_turns
+             SET cl_number = ?1
+             WHERE id = ?2
+               AND (cl_number = '' OR (cl_number = 'default' AND ?1 != 'default'))",
+            params![norm_cl, turn_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn list_turns(
         &self,
         terminal_id: Option<&str>,
@@ -1873,53 +1925,72 @@ impl Store {
     ) -> Result<Vec<AgentTurnRecord>> {
         let mut out = Vec::new();
         let limit_i64 = limit as i64;
-        if let Some(cl) = cl_number.filter(|s| !s.trim().is_empty()) {
+        if let Some(raw_cl) = cl_number.map(str::trim).filter(|s| !s.is_empty()) {
+            let is_unopened = raw_cl.eq_ignore_ascii_case("unopened");
+            let norm_cl = if raw_cl.eq_ignore_ascii_case("default") {
+                "default"
+            } else {
+                raw_cl
+            };
+
+            let mut param_values: Vec<rusqlite::types::Value> = Vec::new();
             let mut sql = String::from(
                 "SELECT t.id, t.terminal_id, t.agent_name, t.workspace_id, t.raw_turn_start, t.raw_turn_end,
                         t.logical_turn, t.status, t.end_state, t.started_at_ms, t.ended_at_ms,
                         t.cl_number, t.file_count, t.added_total, t.deleted_total, t.materialized_at_ms
                  FROM agent_turns t
-                 WHERE (
-                     t.cl_number = ?1
-                     OR EXISTS (
-                         SELECT 1 FROM turn_file_changes fc
-                         WHERE fc.turn_id = t.id AND fc.cl_number = ?1
-                     )
-                 )",
+                 WHERE (",
             );
-            match (terminal_id, workspace_id) {
-                (Some(tid), Some(wid)) => {
-                    sql.push_str(" AND t.terminal_id = ?2 AND t.workspace_id = ?3 ORDER BY t.started_at_ms DESC, t.id DESC LIMIT ?4");
-                    let mut stmt = self.conn.prepare(&sql)?;
-                    let rows = stmt.query_map(params![cl, tid, wid, limit_i64], row_to_agent_turn)?;
-                    for row in rows {
-                        out.push(row?);
-                    }
+
+            if is_unopened {
+                sql.push_str(
+                    "EXISTS (SELECT 1 FROM turn_file_changes fc WHERE fc.turn_id = t.id",
+                );
+                if let Some(wid) = workspace_id {
+                    sql.push_str(" AND fc.workspace_id = ?");
+                    param_values.push(rusqlite::types::Value::Text(wid.to_string()));
                 }
-                (Some(tid), None) => {
-                    sql.push_str(" AND t.terminal_id = ?2 ORDER BY t.started_at_ms DESC, t.id DESC LIMIT ?3");
-                    let mut stmt = self.conn.prepare(&sql)?;
-                    let rows = stmt.query_map(params![cl, tid, limit_i64], row_to_agent_turn)?;
-                    for row in rows {
-                        out.push(row?);
-                    }
+                sql.push_str(
+                    " AND (fc.is_opened = 0 OR fc.cl_number = '')) \
+                     OR t.status IN ('working', 'blocked') \
+                     OR t.materialized_at_ms IS NULL)",
+                );
+            } else {
+                sql.push_str("t.cl_number = ?");
+                param_values.push(rusqlite::types::Value::Text(norm_cl.to_string()));
+                sql.push_str(
+                    " OR EXISTS (SELECT 1 FROM turn_file_changes fc WHERE fc.turn_id = t.id",
+                );
+                if let Some(wid) = workspace_id {
+                    sql.push_str(" AND fc.workspace_id = ?");
+                    param_values.push(rusqlite::types::Value::Text(wid.to_string()));
                 }
-                (None, Some(wid)) => {
-                    sql.push_str(" AND t.workspace_id = ?2 ORDER BY t.started_at_ms DESC, t.id DESC LIMIT ?3");
-                    let mut stmt = self.conn.prepare(&sql)?;
-                    let rows = stmt.query_map(params![cl, wid, limit_i64], row_to_agent_turn)?;
-                    for row in rows {
-                        out.push(row?);
-                    }
-                }
-                (None, None) => {
-                    sql.push_str(" ORDER BY t.started_at_ms DESC, t.id DESC LIMIT ?2");
-                    let mut stmt = self.conn.prepare(&sql)?;
-                    let rows = stmt.query_map(params![cl, limit_i64], row_to_agent_turn)?;
-                    for row in rows {
-                        out.push(row?);
-                    }
-                }
+                sql.push_str(" AND fc.cl_number = ?)");
+                param_values.push(rusqlite::types::Value::Text(norm_cl.to_string()));
+                sql.push_str(
+                    " OR t.status IN ('working', 'blocked') \
+                     OR t.materialized_at_ms IS NULL)",
+                );
+            }
+
+            if let Some(tid) = terminal_id {
+                sql.push_str(" AND t.terminal_id = ?");
+                param_values.push(rusqlite::types::Value::Text(tid.to_string()));
+            }
+            if let Some(wid) = workspace_id {
+                sql.push_str(" AND t.workspace_id = ?");
+                param_values.push(rusqlite::types::Value::Text(wid.to_string()));
+            }
+            sql.push_str(" ORDER BY t.started_at_ms DESC, t.id DESC LIMIT ?");
+            param_values.push(rusqlite::types::Value::Integer(limit_i64));
+
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(param_values.iter()),
+                row_to_agent_turn,
+            )?;
+            for row in rows {
+                out.push(row?);
             }
             return Ok(out);
         }
@@ -2063,68 +2134,278 @@ impl Store {
         cl_number: Option<&str>,
     ) -> Result<Vec<TurnFileChangeRecord>> {
         let mut out = Vec::new();
-        let cl_opt = cl_number.filter(|s| !s.trim().is_empty());
-        match (workspace_id, cl_opt) {
-            (Some(wid), Some(cl)) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT turn_id, workspace_id, cl_number, rel_path, depot_path, local_path,
-                            action, file_type, is_opened, is_binary, existed_before, existed_after,
-                            added, deleted, modified_at_ms, baseline_sha, current_sha, baseline_source,
-                            diff_lines_json, diff_truncated, diff_note
-                     FROM turn_file_changes
-                     WHERE turn_id = ?1 AND workspace_id = ?2 AND cl_number = ?3
-                     ORDER BY modified_at_ms DESC, rel_path ASC",
-                )?;
-                let rows = stmt.query_map(params![turn_id, wid, cl], row_to_turn_file_change)?;
-                for row in rows {
-                    out.push(row?);
-                }
+        let mut sql = String::from(
+            "SELECT turn_id, workspace_id, cl_number, rel_path, depot_path, local_path,
+                    action, file_type, is_opened, is_binary, existed_before, existed_after,
+                    added, deleted, modified_at_ms, baseline_sha, current_sha, baseline_source,
+                    diff_lines_json, diff_truncated, diff_note
+             FROM turn_file_changes
+             WHERE turn_id = ?",
+        );
+        let mut param_values: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Integer(turn_id)];
+
+        if let Some(wid) = workspace_id {
+            sql.push_str(" AND workspace_id = ?");
+            param_values.push(rusqlite::types::Value::Text(wid.to_string()));
+        }
+        if let Some(raw_cl) = cl_number.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw_cl.eq_ignore_ascii_case("unopened") {
+                sql.push_str(" AND (is_opened = 0 OR cl_number = '')");
+            } else if raw_cl.eq_ignore_ascii_case("default") {
+                sql.push_str(" AND cl_number = 'default'");
+            } else {
+                sql.push_str(" AND cl_number = ?");
+                param_values.push(rusqlite::types::Value::Text(raw_cl.to_string()));
             }
-            (Some(wid), None) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT turn_id, workspace_id, cl_number, rel_path, depot_path, local_path,
-                            action, file_type, is_opened, is_binary, existed_before, existed_after,
-                            added, deleted, modified_at_ms, baseline_sha, current_sha, baseline_source,
-                            diff_lines_json, diff_truncated, diff_note
-                     FROM turn_file_changes
-                     WHERE turn_id = ?1 AND workspace_id = ?2
-                     ORDER BY modified_at_ms DESC, rel_path ASC",
-                )?;
-                let rows = stmt.query_map(params![turn_id, wid], row_to_turn_file_change)?;
-                for row in rows {
-                    out.push(row?);
-                }
+        }
+        sql.push_str(" ORDER BY modified_at_ms DESC, rel_path ASC");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(param_values.iter()),
+            row_to_turn_file_change,
+        )?;
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn summarize_turn_file_changes_batch(
+        &self,
+        turn_ids: &[i64],
+        workspace_id: Option<&str>,
+        cl_number: Option<&str>,
+    ) -> Result<std::collections::HashMap<i64, (usize, usize, usize)>> {
+        let mut out = std::collections::HashMap::new();
+        if turn_ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = vec!["?"; turn_ids.len()].join(", ");
+        let mut sql = format!(
+            "SELECT turn_id, COUNT(*), COALESCE(SUM(added), 0), COALESCE(SUM(deleted), 0)
+             FROM turn_file_changes INDEXED BY idx_turn_fc_turn_ws_cl
+             WHERE turn_id IN ({placeholders})"
+        );
+        let mut param_values: Vec<rusqlite::types::Value> = turn_ids
+            .iter()
+            .map(|&id| rusqlite::types::Value::Integer(id))
+            .collect();
+
+        if let Some(wid) = workspace_id {
+            sql.push_str(" AND workspace_id = ?");
+            param_values.push(rusqlite::types::Value::Text(wid.to_string()));
+        }
+        if let Some(raw_cl) = cl_number.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw_cl.eq_ignore_ascii_case("unopened") {
+                sql.push_str(" AND (is_opened = 0 OR cl_number = '')");
+            } else if raw_cl.eq_ignore_ascii_case("default") {
+                sql.push_str(" AND cl_number = 'default'");
+            } else {
+                sql.push_str(" AND cl_number = ?");
+                param_values.push(rusqlite::types::Value::Text(raw_cl.to_string()));
             }
-            (None, Some(cl)) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT turn_id, workspace_id, cl_number, rel_path, depot_path, local_path,
-                            action, file_type, is_opened, is_binary, existed_before, existed_after,
-                            added, deleted, modified_at_ms, baseline_sha, current_sha, baseline_source,
-                            diff_lines_json, diff_truncated, diff_note
-                     FROM turn_file_changes
-                     WHERE turn_id = ?1 AND cl_number = ?2
-                     ORDER BY modified_at_ms DESC, rel_path ASC",
-                )?;
-                let rows = stmt.query_map(params![turn_id, cl], row_to_turn_file_change)?;
-                for row in rows {
-                    out.push(row?);
-                }
+        }
+        sql.push_str(" GROUP BY turn_id");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(param_values.iter()), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                (
+                    r.get::<_, i64>(1)?.max(0) as usize,
+                    r.get::<_, i64>(2)?.max(0) as usize,
+                    r.get::<_, i64>(3)?.max(0) as usize,
+                ),
+            ))
+        })?;
+        for row in rows {
+            let (tid, summary) = row?;
+            out.insert(tid, summary);
+        }
+        Ok(out)
+    }
+
+    pub fn has_file_revisions_after(&self, workspace_id: &str, after_ms: i64) -> Result<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM file_revisions
+                WHERE workspace_id = ?1 AND observed_at_ms > ?2
+             )",
+            params![workspace_id, after_ms],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    pub fn list_file_revision_paths_after(
+        &self,
+        workspace_id: &str,
+        after_ms: i64,
+    ) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT rel_path
+             FROM file_revisions
+             WHERE workspace_id = ?1 AND observed_at_ms > ?2",
+        )?;
+        let rows = stmt.query_map(params![workspace_id, after_ms], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Lightweight metadata projection of `turn_file_changes` for freshness verification
+    /// without reading `diff_lines_json`.
+    pub fn list_turn_file_change_freshness(
+        &self,
+        turn_id: i64,
+        workspace_id: Option<&str>,
+        cl_number: Option<&str>,
+    ) -> Result<Vec<(String, String, String, bool, Option<i64>)>> {
+        let mut out = Vec::new();
+        let mut sql = String::from(
+            "SELECT workspace_id, rel_path, local_path, existed_after, modified_at_ms
+             FROM turn_file_changes
+             WHERE turn_id = ?",
+        );
+        let mut param_values: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Integer(turn_id)];
+        if let Some(wid) = workspace_id {
+            sql.push_str(" AND workspace_id = ?");
+            param_values.push(rusqlite::types::Value::Text(wid.to_string()));
+        }
+        if let Some(raw_cl) = cl_number.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw_cl.eq_ignore_ascii_case("unopened") {
+                sql.push_str(" AND (is_opened = 0 OR cl_number = '')");
+            } else if raw_cl.eq_ignore_ascii_case("default") {
+                sql.push_str(" AND cl_number = 'default'");
+            } else {
+                sql.push_str(" AND cl_number = ?");
+                param_values.push(rusqlite::types::Value::Text(raw_cl.to_string()));
             }
-            (None, None) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT turn_id, workspace_id, cl_number, rel_path, depot_path, local_path,
-                            action, file_type, is_opened, is_binary, existed_before, existed_after,
-                            added, deleted, modified_at_ms, baseline_sha, current_sha, baseline_source,
-                            diff_lines_json, diff_truncated, diff_note
-                     FROM turn_file_changes
-                     WHERE turn_id = ?1
-                     ORDER BY modified_at_ms DESC, rel_path ASC",
-                )?;
-                let rows = stmt.query_map(params![turn_id], row_to_turn_file_change)?;
-                for row in rows {
-                    out.push(row?);
-                }
+        }
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(param_values.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Aggregate `(workspace_id, cl)` turn & file counts across `turn_file_changes` and `agent_turns`
+    /// for cross-facet CL switching (ignoring any active CL filter).
+    pub fn list_turn_cl_facet_aggregates(
+        &self,
+        workspace_id: Option<&str>,
+        terminal_id: Option<&str>,
+    ) -> Result<Vec<TurnClFacetAgg>> {
+        let mut turn_stmt = self.conn.prepare(
+            "SELECT workspace_id, cl_key, COUNT(DISTINCT turn_id) AS turn_count, MAX(activity_ms) AS last_activity_ms
+             FROM (
+                 SELECT fc.workspace_id AS workspace_id,
+                        CASE WHEN fc.is_opened = 0 OR fc.cl_number = '' THEN 'unopened' ELSE fc.cl_number END AS cl_key,
+                        fc.turn_id AS turn_id,
+                        COALESCE(fc.modified_at_ms, t.ended_at_ms, t.started_at_ms) AS activity_ms
+                 FROM turn_file_changes fc
+                 INNER JOIN agent_turns t ON t.id = fc.turn_id
+                 WHERE (?1 IS NULL OR fc.workspace_id = ?1)
+                   AND (?2 IS NULL OR t.terminal_id = ?2)
+                 UNION ALL
+                 SELECT t.workspace_id AS workspace_id,
+                        t.cl_number AS cl_key,
+                        t.id AS turn_id,
+                        COALESCE(t.ended_at_ms, t.started_at_ms) AS activity_ms
+                 FROM agent_turns t
+                 WHERE t.workspace_id IS NOT NULL
+                   AND t.cl_number != ''
+                   AND (?1 IS NULL OR t.workspace_id = ?1)
+                   AND (?2 IS NULL OR t.terminal_id = ?2)
+             )
+             GROUP BY workspace_id, cl_key",
+        )?;
+        let mut map: std::collections::HashMap<(String, String), TurnClFacetAgg> =
+            std::collections::HashMap::new();
+        let turn_rows = turn_stmt.query_map(params![workspace_id, terminal_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.max(0) as usize,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?;
+        for row in turn_rows {
+            let (ws_id, cl, turn_count, last_activity_ms) = row?;
+            map.insert(
+                (ws_id.clone(), cl.clone()),
+                TurnClFacetAgg {
+                    workspace_id: ws_id,
+                    cl,
+                    turn_count,
+                    file_count: 0,
+                    last_activity_ms,
+                },
+            );
+        }
+
+        let mut file_stmt = self.conn.prepare(
+            "SELECT fc.workspace_id,
+                    CASE WHEN fc.is_opened = 0 OR fc.cl_number = '' THEN 'unopened' ELSE fc.cl_number END AS cl_key,
+                    COUNT(DISTINCT fc.rel_path) AS file_count
+             FROM turn_file_changes fc
+             INNER JOIN agent_turns t ON t.id = fc.turn_id
+             WHERE (?1 IS NULL OR fc.workspace_id = ?1)
+               AND (?2 IS NULL OR t.terminal_id = ?2)
+             GROUP BY fc.workspace_id, cl_key",
+        )?;
+        let file_rows = file_stmt.query_map(params![workspace_id, terminal_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.max(0) as usize,
+            ))
+        })?;
+        for row in file_rows {
+            let (ws_id, cl, file_count) = row?;
+            if let Some(entry) = map.get_mut(&(ws_id, cl)) {
+                entry.file_count = file_count;
             }
+        }
+
+        Ok(map.into_values().collect())
+    }
+
+    pub fn list_recent_unopened_revision_stats(
+        &self,
+        workspace_id: &str,
+        since_ms: i64,
+        terminal_id: Option<&str>,
+    ) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rel_path, MAX(observed_at_ms)
+             FROM file_revisions
+             WHERE workspace_id = ?1
+               AND observed_at_ms >= ?2
+               AND depot_path IS NULL
+               AND (?3 IS NULL OR terminal_id = ?3)
+             GROUP BY rel_path",
+        )?;
+        let rows = stmt.query_map(params![workspace_id, since_ms, terminal_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -2330,6 +2611,17 @@ impl Store {
         Ok(total)
     }
 
+    pub fn diff_cache_total_bytes(&self) -> Result<i64> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(CAST(diff_lines_json AS BLOB))), 0)
+             FROM turn_file_changes
+             WHERE diff_lines_json IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(total)
+    }
+
     pub fn prune_recent_history(
         &self,
         retention_hours: u64,
@@ -2362,7 +2654,7 @@ impl Store {
         )?;
         tx.commit()?;
 
-        self.reclaim_pages_after_prune(stats.blobs_deleted);
+        self.reclaim_pages_after_prune(stats.blobs_deleted + stats.diff_caches_cleared);
         Ok(stats)
     }
 
@@ -2419,7 +2711,7 @@ impl Store {
         )?;
         tx.commit()?;
 
-        self.reclaim_pages_after_prune(stats.blobs_deleted);
+        self.reclaim_pages_after_prune(stats.blobs_deleted + stats.diff_caches_cleared);
         Ok(Some(stats))
     }
 
@@ -2497,7 +2789,7 @@ fn prune_recent_history_in_tx(
         params![cutoff_ms],
     )?;
 
-    // 3. Zero-edit turn compaction (>1h old, 0 baselines, 0 in-turn revisions, keep 3 newest per (ws, terminal))
+    // 3. Zero-edit turn compaction (>1h old, 0 baselines, 0 materialized changes, 0 in-turn revisions, keep 3 newest per (ws, terminal))
     stats.zero_edit_turns_deleted += tx.execute(
         "DELETE FROM agent_turns
          WHERE id IN (
@@ -2512,6 +2804,9 @@ fn prune_recent_history_in_tx(
                  WHERE t.status NOT IN ('working', 'blocked')
                    AND NOT EXISTS (
                        SELECT 1 FROM turn_file_baselines tb WHERE tb.turn_id = t.id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM turn_file_changes fc WHERE fc.turn_id = t.id
                    )
                    AND NOT EXISTS (
                        SELECT 1 FROM file_revisions fr
@@ -2608,10 +2903,10 @@ fn prune_recent_history_in_tx(
     // 8. GC unreferenced content_blobs
     stats.blobs_deleted += gc_unreferenced_blobs_tx(tx)?;
 
-    // 9. Hard storage budget enforcement
+    // 9. Hard storage budget enforcement (accounts for content_blobs + cached diff_lines_json)
     if max_storage_bytes > 0 {
         // Stage A: evict oldest 50% of depot_rev_blobs + GC until empty or under budget
-        while blob_bytes_tx(tx)? > max_storage_bytes {
+        while total_storage_bytes_tx(tx)? > max_storage_bytes {
             let depot_count: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM depot_rev_blobs",
                 [],
@@ -2637,9 +2932,42 @@ fn prune_recent_history_in_tx(
             stats.blobs_deleted += gc_unreferenced_blobs_tx(tx)?;
         }
 
+        // Stage A2: clear cached diff_lines_json on oldest completed turns' turn_file_changes
+        // (keeps turn metadata, CL attribution, and file counts intact; diffs remain recomputable from content_blobs)
+        while total_storage_bytes_tx(tx)? > max_storage_bytes {
+            let oldest_turn_with_diffs: Option<i64> = tx
+                .query_row(
+                    "SELECT t.id
+                     FROM agent_turns t
+                     WHERE t.status NOT IN ('working', 'blocked')
+                       AND EXISTS (
+                           SELECT 1 FROM turn_file_changes fc
+                           WHERE fc.turn_id = t.id AND fc.diff_lines_json IS NOT NULL
+                       )
+                     ORDER BY t.started_at_ms ASC, t.id ASC
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(turn_id) = oldest_turn_with_diffs else {
+                break;
+            };
+            let cleared = tx.execute(
+                "UPDATE turn_file_changes
+                 SET diff_lines_json = NULL
+                 WHERE turn_id = ?1 AND diff_lines_json IS NOT NULL",
+                params![turn_id],
+            )?;
+            if cleared == 0 {
+                break;
+            }
+            stats.diff_caches_cleared += cleared;
+        }
+
         // Stage B: evict oldest file_revisions (always preserving single latest per
         // (workspace_id, rel_path) AND any revision belonging to newest/live turn per workspace)
-        while blob_bytes_tx(tx)? > max_storage_bytes {
+        while total_storage_bytes_tx(tx)? > max_storage_bytes {
             let evictable_ids: Vec<i64> = {
                 let mut stmt = tx.prepare(
                     "SELECT fr.id
@@ -2694,7 +3022,7 @@ fn prune_recent_history_in_tx(
 
         // Stage C: evict oldest completed agent_turns (never working/blocked, always preserving
         // at least the 1 most recent completed turn per workspace_id) + GC
-        while blob_bytes_tx(tx)? > max_storage_bytes {
+        while total_storage_bytes_tx(tx)? > max_storage_bytes {
             let oldest_evictable_turn: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM (
@@ -2728,7 +3056,7 @@ fn prune_recent_history_in_tx(
         }
     }
 
-    stats.remaining_blob_bytes = blob_bytes_tx(tx)?;
+    stats.remaining_blob_bytes = total_storage_bytes_tx(tx)?;
     Ok(stats)
 }
 
@@ -2751,6 +3079,18 @@ fn blob_bytes_tx(tx: &Transaction<'_>) -> Result<i64> {
         |r| r.get(0),
     )?;
     Ok(total)
+}
+
+fn total_storage_bytes_tx(tx: &Transaction<'_>) -> Result<i64> {
+    let blob_bytes = blob_bytes_tx(tx)?;
+    let diff_json_bytes: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(LENGTH(CAST(diff_lines_json AS BLOB))), 0)
+         FROM turn_file_changes
+         WHERE diff_lines_json IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(blob_bytes.saturating_add(diff_json_bytes))
 }
 
 fn row_to_depot_rev_blob(r: &rusqlite::Row<'_>) -> rusqlite::Result<DepotRevBlobRecord> {
@@ -4676,5 +5016,616 @@ mod tests {
             store.get_meta("last_prune_ms").unwrap().as_deref(),
             Some(t0.to_string().as_str())
         );
+    }
+
+    #[test]
+    fn test_migrate_v4_to_v5_creates_covering_index_and_uses_it_in_query_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v4_to_v5.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(INIT_SQL).unwrap();
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_turn_fc_turn ON turn_file_changes(turn_id);
+                 DROP INDEX IF EXISTS idx_turn_fc_turn_ws_cl;
+                 DROP INDEX IF EXISTS idx_agent_turns_ws_cl_time;
+                 DROP INDEX IF EXISTS idx_agent_turns_ws_status_time;
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let ver: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 5);
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        for idx in [
+            "idx_agent_turns_ws_cl_time",
+            "idx_agent_turns_ws_status_time",
+            "idx_turn_fc_turn_ws_cl",
+        ] {
+            let found: Option<String> = store
+                .conn
+                .query_row(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![idx],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(
+                found.as_deref(),
+                Some(idx),
+                "expected index {idx} after v4->v5 migration"
+            );
+        }
+
+        let redundant: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_turn_fc_turn'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(
+            redundant.is_none(),
+            "redundant idx_turn_fc_turn should be dropped during v4->v5 migration"
+        );
+
+        // Verify EXPLAIN QUERY PLAN uses covering index idx_turn_fc_turn_ws_cl for turn-led batched CL counts
+        // (without workspace_id, idx_turn_fc_ws_cl cannot be used, so idx_turn_fc_turn_ws_cl makes it covering!)
+        let mut stmt = store
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT turn_id, COUNT(*)
+                 FROM turn_file_changes
+                 WHERE turn_id IN (1, 2) AND cl_number = '101'
+                 GROUP BY turn_id",
+            )
+            .unwrap();
+        let plans: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let joined = plans.join(" | ");
+        assert!(
+            joined.contains("COVERING INDEX idx_turn_fc_turn_ws_cl"),
+            "expected covering index idx_turn_fc_turn_ws_cl in query plan, got: {joined}"
+        );
+
+        // With workspace_id + cl_number, SQLite also uses a covering index (zero table lookup)
+        let mut stmt_ws = store
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT turn_id, COUNT(*)
+                 FROM turn_file_changes
+                 WHERE turn_id IN (1, 2) AND workspace_id = 'ws-1' AND cl_number = '101'
+                 GROUP BY turn_id",
+            )
+            .unwrap();
+        let plans_ws: Vec<String> = stmt_ws
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let joined_ws = plans_ws.join(" | ");
+        assert!(
+            joined_ws.contains("COVERING INDEX"),
+            "expected covering index for workspace-scoped batch count, got: {joined_ws}"
+        );
+    }
+
+    #[test]
+    fn test_count_turn_file_changes_batch_set_cl_and_list_turns_filtered() {
+        let store = Store::open_in_memory().unwrap();
+        let ws1 = sample_ws("ws-1", "client_1", "worker");
+        let ws2 = sample_ws("ws-2", "client_2", "worker");
+        store.upsert_workspace(&ws1).unwrap();
+        store.upsert_workspace(&ws2).unwrap();
+
+        let mk_fc = |turn_id: i64, ws_id: &str, cl: &str, rel: &str, is_opened: bool| {
+            TurnFileChangeRecord {
+                turn_id,
+                workspace_id: ws_id.into(),
+                cl_number: cl.into(),
+                rel_path: rel.into(),
+                depot_path: is_opened.then(|| format!("//depot/Game/{rel}")),
+                local_path: format!("/tmp/{ws_id}/{rel}"),
+                action: "edit".into(),
+                file_type: "text".into(),
+                is_opened,
+                is_binary: false,
+                existed_before: true,
+                existed_after: true,
+                added: 3,
+                deleted: 1,
+                modified_at_ms: Some(10_000),
+                baseline_sha: None,
+                current_sha: None,
+                baseline_source: "turn_start".into(),
+                diff_lines_json: Some("[\"+a\"]".into()),
+                diff_truncated: false,
+                diff_note: None,
+            }
+        };
+
+        // Turn 1: materialized with 2 files in CL 101 + 1 unopened file
+        let t1 = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 1, "done", 10_000)
+            .unwrap();
+        store
+            .save_materialized_turn_changes(
+                t1.id,
+                "101",
+                9,
+                3,
+                10_000,
+                &[
+                    mk_fc(t1.id, "ws-1", "101", "a.cpp", true),
+                    mk_fc(t1.id, "ws-1", "101", "b.cpp", true),
+                    mk_fc(t1.id, "ws-1", "", "scratch.md", false),
+                ],
+            )
+            .unwrap();
+
+        // Turn 2: materialized with 1 file in default CL (ws-1) + 1 file in CL 101 (ws-2)
+        let t2 = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 2, "done", 20_000)
+            .unwrap();
+        store
+            .save_materialized_turn_changes(
+                t2.id,
+                "default",
+                6,
+                2,
+                20_000,
+                &[
+                    mk_fc(t2.id, "ws-1", "default", "c.cpp", true),
+                    mk_fc(t2.id, "ws-2", "101", "d.cpp", true),
+                ],
+            )
+            .unwrap();
+
+        // Turn 3: live turn with empty cl_number (must NOT be dropped by any --cl filter!)
+        let (t3_live, _) = store
+            .begin_or_continue_turn("term-1", "claude", Some("ws-1"), 3, 30_000, 0)
+            .unwrap();
+
+        // Turn 4: completed unmaterialized turn with empty cl_number
+        let t4_unmat = store
+            .finish_turn("term-2", "claude", Some("ws-1"), 1, "done", 25_000)
+            .unwrap();
+
+        // Verify summarize_turn_file_changes_batch across filters
+        let all_counts = store
+            .summarize_turn_file_changes_batch(&[t1.id, t2.id, t3_live.id], None, None)
+            .unwrap();
+        assert_eq!(all_counts.get(&t1.id).map(|s| s.0), Some(3));
+        assert_eq!(all_counts.get(&t2.id).map(|s| s.0), Some(2));
+        assert_eq!(all_counts.get(&t3_live.id), None);
+
+        let cl101_ws1 = store
+            .summarize_turn_file_changes_batch(&[t1.id, t2.id], Some("ws-1"), Some("101"))
+            .unwrap();
+        assert_eq!(cl101_ws1.get(&t1.id).map(|s| s.0), Some(2));
+        assert_eq!(cl101_ws1.get(&t2.id), None);
+
+        let cl101_any_ws = store
+            .summarize_turn_file_changes_batch(&[t1.id, t2.id], None, Some("101"))
+            .unwrap();
+        assert_eq!(cl101_any_ws.get(&t1.id).map(|s| s.0), Some(2));
+        assert_eq!(cl101_any_ws.get(&t2.id).map(|s| s.0), Some(1));
+
+        let unopened_counts = store
+            .summarize_turn_file_changes_batch(&[t1.id, t2.id], Some("ws-1"), Some("UNOPENED"))
+            .unwrap();
+        assert_eq!(unopened_counts.get(&t1.id).map(|s| s.0), Some(1));
+        assert_eq!(unopened_counts.get(&t2.id), None);
+
+        let default_counts = store
+            .summarize_turn_file_changes_batch(&[t1.id, t2.id], Some("ws-1"), Some("DEFAULT"))
+            .unwrap();
+        assert_eq!(default_counts.get(&t1.id), None);
+        assert_eq!(default_counts.get(&t2.id).map(|s| s.0), Some(1));
+
+        // Verify list_turns_filtered includes live/unmaterialized with empty CL and excludes mismatched materialized turns
+        let turns_101 = store
+            .list_turns_filtered(None, Some("ws-1"), Some("101"), 10)
+            .unwrap();
+        let ids_101: Vec<i64> = turns_101.iter().map(|t| t.id).collect();
+        assert!(ids_101.contains(&t1.id));
+        assert!(ids_101.contains(&t3_live.id));
+        assert!(ids_101.contains(&t4_unmat.id));
+        assert!(
+            !ids_101.contains(&t2.id),
+            "materialized ws-1 default turn must not match ws-1 CL 101"
+        );
+
+        let turns_unopened = store
+            .list_turns_filtered(None, Some("ws-1"), Some("unopened"), 10)
+            .unwrap();
+        let ids_unopened: Vec<i64> = turns_unopened.iter().map(|t| t.id).collect();
+        assert!(ids_unopened.contains(&t1.id));
+        assert!(ids_unopened.contains(&t3_live.id));
+        assert!(ids_unopened.contains(&t4_unmat.id));
+        assert!(!ids_unopened.contains(&t2.id));
+
+        // Verify set_turn_cl_if_empty: empty -> default -> 202 (promoted), then 202 NOT overwritten by 303
+        assert!(store.set_turn_cl_if_empty(t3_live.id, "default").unwrap());
+        assert_eq!(
+            store.get_turn_by_id(t3_live.id).unwrap().unwrap().cl_number,
+            "default"
+        );
+        assert!(store.set_turn_cl_if_empty(t3_live.id, "202").unwrap());
+        assert_eq!(
+            store.get_turn_by_id(t3_live.id).unwrap().unwrap().cl_number,
+            "202"
+        );
+        assert!(!store.set_turn_cl_if_empty(t3_live.id, "303").unwrap());
+        assert_eq!(
+            store.get_turn_by_id(t3_live.id).unwrap().unwrap().cl_number,
+            "202"
+        );
+
+        // Even once live turn has pre-seeded cl_number = '202', list_turns_filtered still
+        // includes it for --cl 101 / --cl unopened so multi-CL and live+unopened edits are evaluated!
+        let turns_101_after = store
+            .list_turns_filtered(None, Some("ws-1"), Some("101"), 10)
+            .unwrap();
+        assert!(turns_101_after.iter().any(|t| t.id == t3_live.id));
+        let turns_unopened_after = store
+            .list_turns_filtered(None, Some("ws-1"), Some("unopened"), 10)
+            .unwrap();
+        assert!(turns_unopened_after.iter().any(|t| t.id == t3_live.id));
+        let turns_202_after = store
+            .list_turns_filtered(None, Some("ws-1"), Some("202"), 10)
+            .unwrap();
+        assert!(turns_202_after.iter().any(|t| t.id == t3_live.id));
+    }
+
+    #[test]
+    fn test_migrate_v3_to_v5_pre_v4_schema_and_covering_index_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v3_to_v5.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            // Genuine pre-v4 schema (user_version = 3): agent_turns has NO cl_number, file_count,
+            // added_total, deleted_total, or materialized_at_ms; turn_file_changes does NOT exist yet.
+            conn.execute_batch(
+                "PRAGMA auto_vacuum = INCREMENTAL;
+                 PRAGMA foreign_keys = ON;
+                 CREATE TABLE workspaces (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL UNIQUE,
+                     root_path TEXT NOT NULL,
+                     p4client TEXT NOT NULL UNIQUE,
+                     p4port TEXT NOT NULL,
+                     p4user TEXT NOT NULL,
+                     stream_or_depot TEXT NOT NULL DEFAULT '',
+                     role TEXT NOT NULL DEFAULT 'worker',
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE changelists (
+                     cl_number INTEGER PRIMARY KEY,
+                     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                     session_id TEXT,
+                     task_key TEXT,
+                     status TEXT NOT NULL DEFAULT 'pending',
+                     description TEXT NOT NULL DEFAULT '',
+                     shelved INTEGER NOT NULL DEFAULT 0,
+                     shelved_count INTEGER NOT NULL DEFAULT 0,
+                     opened_count INTEGER NOT NULL DEFAULT 0,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE opened_files_cache (
+                     depot_path TEXT NOT NULL,
+                     p4client TEXT NOT NULL,
+                     p4user TEXT NOT NULL,
+                     action TEXT NOT NULL,
+                     cl_number TEXT NOT NULL DEFAULT 'default',
+                     file_type TEXT NOT NULL DEFAULT '',
+                     have_rev INTEGER,
+                     head_rev INTEGER,
+                     our_lock INTEGER NOT NULL DEFAULT 0,
+                     other_lock INTEGER NOT NULL DEFAULT 0,
+                     exclusive INTEGER NOT NULL DEFAULT 0,
+                     unresolved INTEGER NOT NULL DEFAULT 0,
+                     local_path TEXT,
+                     updated_at TEXT NOT NULL,
+                     PRIMARY KEY (depot_path, p4client)
+                 );
+                 CREATE TABLE agent_turns (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     terminal_id TEXT NOT NULL,
+                     agent_name TEXT NOT NULL DEFAULT '',
+                     workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+                     raw_turn_start INTEGER NOT NULL DEFAULT 0,
+                     raw_turn_end INTEGER,
+                     logical_turn INTEGER NOT NULL DEFAULT 1,
+                     status TEXT NOT NULL DEFAULT 'working',
+                     end_state TEXT,
+                     started_at_ms INTEGER NOT NULL,
+                     ended_at_ms INTEGER
+                 );
+                 CREATE INDEX idx_agent_turns_term_time ON agent_turns(terminal_id, started_at_ms DESC);
+                 CREATE INDEX idx_agent_turns_ws_time ON agent_turns(workspace_id, started_at_ms DESC);
+                 INSERT INTO workspaces (id, name, root_path, p4client, p4port, p4user, updated_at)
+                 VALUES ('ws-1', 'ws-1', '/tmp/ws-1', 'client_1', 'ssl:p4:1666', 'dev', '2026-01-01T00:00:00Z');
+                 INSERT INTO agent_turns (terminal_id, agent_name, workspace_id, raw_turn_start, raw_turn_end, logical_turn, status, end_state, started_at_ms, ended_at_ms)
+                 VALUES ('term-legacy', 'claude', 'ws-1', 1, 1, 1, 'done', 'done', 1000, 2000);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+
+        // Opening via Store::open() must cleanly upgrade v3 -> v5 without "no such column: cl_number"
+        let store = Store::open(&db_path).unwrap();
+        let ver: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 5);
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        // Existing pre-v4 turn is preserved with default values for new columns
+        let legacy_turns = store.list_turns(Some("term-legacy"), Some("ws-1"), 10).unwrap();
+        assert_eq!(legacy_turns.len(), 1);
+        assert_eq!(legacy_turns[0].cl_number, "");
+        assert_eq!(legacy_turns[0].file_count, None);
+        assert_eq!(legacy_turns[0].materialized_at_ms, None);
+
+        // Insert & materialize a new multi-CL turn (CL 100 + unopened) and verify summarize_turn_file_changes_batch
+        let t2 = store
+            .finish_turn("term-legacy", "claude", Some("ws-1"), 2, "done", 5_000)
+            .unwrap();
+        store
+            .save_materialized_turn_changes(
+                t2.id,
+                "100",
+                15,
+                6,
+                5_000,
+                &[
+                    TurnFileChangeRecord {
+                        turn_id: t2.id,
+                        workspace_id: "ws-1".into(),
+                        cl_number: "100".into(),
+                        rel_path: "src/a.cpp".into(),
+                        depot_path: Some("//depot/Game/src/a.cpp".into()),
+                        local_path: "/tmp/ws-1/src/a.cpp".into(),
+                        action: "edit".into(),
+                        file_type: "text".into(),
+                        is_opened: true,
+                        is_binary: false,
+                        existed_before: true,
+                        existed_after: true,
+                        added: 10,
+                        deleted: 4,
+                        modified_at_ms: Some(5_000),
+                        baseline_sha: None,
+                        current_sha: None,
+                        baseline_source: "turn_start".into(),
+                        diff_lines_json: None,
+                        diff_truncated: false,
+                        diff_note: None,
+                    },
+                    TurnFileChangeRecord {
+                        turn_id: t2.id,
+                        workspace_id: "ws-1".into(),
+                        cl_number: "".into(),
+                        rel_path: "notes/local.md".into(),
+                        depot_path: None,
+                        local_path: "/tmp/ws-1/notes/local.md".into(),
+                        action: "add".into(),
+                        file_type: "text".into(),
+                        is_opened: false,
+                        is_binary: false,
+                        existed_before: false,
+                        existed_after: true,
+                        added: 5,
+                        deleted: 2,
+                        modified_at_ms: Some(5_000),
+                        baseline_sha: None,
+                        current_sha: None,
+                        baseline_source: "new_file".into(),
+                        diff_lines_json: None,
+                        diff_truncated: false,
+                        diff_note: None,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let sum_100 = store
+            .summarize_turn_file_changes_batch(&[t2.id], Some("ws-1"), Some("100"))
+            .unwrap();
+        assert_eq!(sum_100.get(&t2.id), Some(&(1, 10, 4)));
+
+        let sum_unopened = store
+            .summarize_turn_file_changes_batch(&[t2.id], Some("ws-1"), Some("unopened"))
+            .unwrap();
+        assert_eq!(sum_unopened.get(&t2.id), Some(&(1, 5, 2)));
+
+        // EXPLAIN QUERY PLAN must use COVERING INDEX idx_turn_fc_turn_ws_cl for BOTH cl_number = '100'
+        // AND --cl unopened (is_opened = 0 OR cl_number = '') with ZERO table seeks!
+        for (label, sql) in [
+            (
+                "cl=100 (with workspace_id, summarize query)",
+                "EXPLAIN QUERY PLAN
+                 SELECT turn_id, COUNT(*), COALESCE(SUM(added), 0), COALESCE(SUM(deleted), 0)
+                 FROM turn_file_changes INDEXED BY idx_turn_fc_turn_ws_cl
+                 WHERE turn_id IN (1, 2) AND workspace_id = 'ws-1' AND cl_number = '100'
+                 GROUP BY turn_id",
+            ),
+            (
+                "cl=100 (no workspace_id, natural planner)",
+                "EXPLAIN QUERY PLAN
+                 SELECT turn_id, COUNT(*), COALESCE(SUM(added), 0), COALESCE(SUM(deleted), 0)
+                 FROM turn_file_changes
+                 WHERE turn_id IN (1, 2) AND cl_number = '100'
+                 GROUP BY turn_id",
+            ),
+            (
+                "cl=unopened (with workspace_id, natural planner)",
+                "EXPLAIN QUERY PLAN
+                 SELECT turn_id, COUNT(*), COALESCE(SUM(added), 0), COALESCE(SUM(deleted), 0)
+                 FROM turn_file_changes
+                 WHERE turn_id IN (1, 2) AND workspace_id = 'ws-1' AND (is_opened = 0 OR cl_number = '')
+                 GROUP BY turn_id",
+            ),
+            (
+                "cl=unopened (no workspace_id, natural planner)",
+                "EXPLAIN QUERY PLAN
+                 SELECT turn_id, COUNT(*), COALESCE(SUM(added), 0), COALESCE(SUM(deleted), 0)
+                 FROM turn_file_changes
+                 WHERE turn_id IN (1, 2) AND (is_opened = 0 OR cl_number = '')
+                 GROUP BY turn_id",
+            ),
+        ] {
+            let mut stmt = store.conn.prepare(sql).unwrap();
+            let plans: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let joined = plans.join(" | ");
+            assert!(
+                joined.contains("COVERING INDEX idx_turn_fc_turn_ws_cl"),
+                "expected COVERING INDEX idx_turn_fc_turn_ws_cl for {label}, got: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_prune_protects_materialized_turns_and_stage_a2_trims_diff_lines_json_before_eviction() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = sample_ws("ws-1", "client_1", "worker");
+        store.upsert_workspace(&ws).unwrap();
+
+        let hour_ms: i64 = 3_600_000;
+        let now_ms: i64 = 100 * hour_ms;
+
+        // 1. Create an older materialized turn (12h ago) with 0 baselines & 0 file_revisions,
+        //    plus 4 newer zero-edit turns (>1h old). Step 3 must NOT compact the materialized turn!
+        let base_sha = store.put_content_blob(b"old\n").unwrap();
+        let cur_sha = store.put_content_blob(b"new\n").unwrap();
+        let huge_diff_json = format!("[\"+{}\"]", "x".repeat(4_000));
+
+        let t_mat_old = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 1, "done", now_ms - 12 * hour_ms)
+            .unwrap();
+        store
+            .save_materialized_turn_changes(
+                t_mat_old.id,
+                "101",
+                1,
+                1,
+                now_ms - 12 * hour_ms,
+                &[TurnFileChangeRecord {
+                    turn_id: t_mat_old.id,
+                    workspace_id: "ws-1".into(),
+                    cl_number: "101".into(),
+                    rel_path: "src/old.cpp".into(),
+                    depot_path: Some("//depot/Game/src/old.cpp".into()),
+                    local_path: "/tmp/ws-1/src/old.cpp".into(),
+                    action: "edit".into(),
+                    file_type: "text".into(),
+                    is_opened: true,
+                    is_binary: false,
+                    existed_before: true,
+                    existed_after: true,
+                    added: 1,
+                    deleted: 1,
+                    modified_at_ms: Some(now_ms - 12 * hour_ms),
+                    baseline_sha: Some(base_sha.clone()),
+                    current_sha: Some(cur_sha.clone()),
+                    baseline_source: "turn_start".into(),
+                    diff_lines_json: Some(huge_diff_json.clone()),
+                    diff_truncated: false,
+                    diff_note: None,
+                }],
+            )
+            .unwrap();
+
+        // Newer materialized turn (2h ago) with a smaller diff cache
+        let t_mat_new = store
+            .finish_turn("term-1", "claude", Some("ws-1"), 2, "done", now_ms - 2 * hour_ms)
+            .unwrap();
+        store
+            .save_materialized_turn_changes(
+                t_mat_new.id,
+                "202",
+                1,
+                0,
+                now_ms - 2 * hour_ms,
+                &[TurnFileChangeRecord {
+                    turn_id: t_mat_new.id,
+                    workspace_id: "ws-1".into(),
+                    cl_number: "202".into(),
+                    rel_path: "src/new.cpp".into(),
+                    depot_path: Some("//depot/Game/src/new.cpp".into()),
+                    local_path: "/tmp/ws-1/src/new.cpp".into(),
+                    action: "edit".into(),
+                    file_type: "text".into(),
+                    is_opened: true,
+                    is_binary: false,
+                    existed_before: true,
+                    existed_after: true,
+                    added: 1,
+                    deleted: 0,
+                    modified_at_ms: Some(now_ms - 2 * hour_ms),
+                    baseline_sha: Some(base_sha.clone()),
+                    current_sha: Some(cur_sha.clone()),
+                    baseline_source: "turn_start".into(),
+                    diff_lines_json: Some("[\"+small\"]".into()),
+                    diff_truncated: false,
+                    diff_note: None,
+                }],
+            )
+            .unwrap();
+
+        // 4 zero-edit turns so t_mat_old would have rn > 3 if Step 3 didn't check turn_file_changes
+        for i in 3..=6i64 {
+            store
+                .finish_turn("term-1", "claude", Some("ws-1"), i, "done", now_ms - (10 - i) * hour_ms)
+                .unwrap();
+        }
+
+        // Budget = 500 bytes: blobs (8 bytes) + new diff (~10 bytes) = ~18 bytes,
+        // while old diff_lines_json is ~4005 bytes -> Stage A2 must clear ONLY t_mat_old's diff_lines_json
+        // without deleting t_mat_old, its metadata row, or content_blobs!
+        assert!(store.diff_cache_total_bytes().unwrap() > 4_000);
+        let stats = store
+            .prune_recent_history_with_budget(168, 50, 500, now_ms)
+            .unwrap();
+
+        assert_eq!(stats.diff_caches_cleared, 1);
+        assert_eq!(stats.turns_deleted, 0, "Stage A2 must avoid evicting turns when clearing diff JSON suffices");
+        assert!(stats.remaining_blob_bytes <= 500);
+        assert!(
+            store.get_turn_by_id(t_mat_old.id).unwrap().is_some(),
+            "Step 3 must protect materialized turns with turn_file_changes rows"
+        );
+
+        let old_fcs = store.list_turn_file_changes(t_mat_old.id, None, None).unwrap();
+        assert_eq!(old_fcs.len(), 1);
+        assert!(old_fcs[0].diff_lines_json.is_none(), "Stage A2 cleared oldest diff_lines_json");
+        assert_eq!(old_fcs[0].added, 1);
+        assert_eq!(old_fcs[0].cl_number, "101");
+
+        // Newer turn's diff_lines_json and all content_blobs remain intact
+        let new_fcs = store.list_turn_file_changes(t_mat_new.id, None, None).unwrap();
+        assert_eq!(new_fcs[0].diff_lines_json.as_deref(), Some("[\"+small\"]"));
+        assert!(store.get_content_blob(&base_sha).unwrap().is_some());
+        assert!(store.get_content_blob(&cur_sha).unwrap().is_some());
     }
 }

@@ -119,7 +119,7 @@ fn test_claim_cl_is_idempotent_per_workspace_and_task() {
     let runner = MockP4Runner::default()
         .with_response("change -i", "Change 205 created.\n")
         .with_response(
-            "changes -s pending -c dev_game_agent_combat -l",
+            "changes -s pending -c dev_game_agent_combat -m 200 -l",
             "... change 205\n... client dev_game_agent_combat\n... user alex\n... status pending\n... desc [px:feat-dash] work\n",
         );
 
@@ -2015,7 +2015,7 @@ fn test_cli_claim_cl_kind_and_init_role_validation() {
 
     let runner = MockP4Runner::default()
         .with_response("change -i", "Change 601 created.\n")
-        .with_response("changes -s pending", "");
+        .with_response("changes -s pending -c dev_peer_1 -m 200 -l", "");
 
     let err = claim_cl_core_with_kind(
         &store,

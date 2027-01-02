@@ -11,6 +11,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Explicit field list for `p4 fstat -T` matching every field read by `ztag::records_to_opened_files`.
+/// Helix Core expands base array tags (`otherOpen`, `otherAction`, `otherChange`, `otherLock`)
+/// to include all indexed entries (`otherOpen0..N`, `otherAction0..N`, `otherChange0..N`, `otherLock0..N`).
+pub const FSTAT_OPENED_FIELDS: &str = "depotFile,clientFile,path,action,change,type,headType,rev,haveRev,headRev,ourLock,otherLock,otherOpen,otherAction,otherChange,unresolved,client,user";
+
+/// Maximum pending/shelved changelists requested per workspace poll (`p4 changes -m`).
+pub const MAX_CHANGES_LIMIT: &str = "200";
+
 #[derive(Debug, Clone, Default)]
 pub struct P4Scope {
     pub p4port: Option<String>,
@@ -233,7 +241,16 @@ impl<'a> P4Client<'a> {
 
     pub fn pending_changes(&self, client: &str) -> Result<Vec<PendingChangelist>> {
         let recs = self.run_ztag(
-            &["changes", "-s", "pending", "-c", client, "-l"],
+            &[
+                "changes",
+                "-s",
+                "pending",
+                "-c",
+                client,
+                "-m",
+                MAX_CHANGES_LIMIT,
+                "-l",
+            ],
             CommandTier::Read,
         )?;
         Ok(ztag::records_to_pending_cls(&recs))
@@ -241,16 +258,28 @@ impl<'a> P4Client<'a> {
 
     pub fn shelved_changes(&self, client: &str) -> Result<Vec<PendingChangelist>> {
         let recs = self.run_ztag(
-            &["changes", "-s", "shelved", "-c", client, "-l"],
+            &[
+                "changes",
+                "-s",
+                "shelved",
+                "-c",
+                client,
+                "-m",
+                MAX_CHANGES_LIMIT,
+                "-l",
+            ],
             CommandTier::Read,
         )?;
         Ok(ztag::records_to_pending_cls(&recs))
     }
 
     pub fn opened_client(&self, client: &str) -> Result<Vec<OpenedFile>> {
-        // Use fstat -Ro -Op when scoped to client to capture locks, otherOpens, have/head revs, local path
+        // Use fstat -Ro -Op -T <fields> when scoped to client to capture locks, otherOpens, have/head revs, local path
         let pattern = format!("//{client}/...");
-        let recs = self.run_ztag(&["fstat", "-Ro", "-Op", &pattern], CommandTier::Read)?;
+        let recs = self.run_ztag(
+            &["fstat", "-Ro", "-Op", "-T", FSTAT_OPENED_FIELDS, &pattern],
+            CommandTier::Read,
+        )?;
         if !recs.is_empty() {
             return Ok(ztag::records_to_opened_files(&recs));
         }
@@ -268,7 +297,7 @@ impl<'a> P4Client<'a> {
     }
 
     pub fn fstat_paths(&self, paths: &[String]) -> Result<Vec<OpenedFile>> {
-        let mut args: Vec<&str> = vec!["fstat", "-Op"];
+        let mut args: Vec<&str> = vec!["fstat", "-Op", "-T", FSTAT_OPENED_FIELDS];
         for p in paths {
             args.push(p.as_str());
         }
@@ -628,6 +657,42 @@ pub(crate) fn p4config_env_overrides(cwd: &Path) -> Vec<(&'static str, String)> 
 mod p4config_env_tests {
     use super::*;
     use std::fs;
+    use std::sync::Mutex;
+
+    struct RecordingP4Runner {
+        calls: Mutex<Vec<Vec<String>>>,
+        stdout: String,
+    }
+
+    impl RecordingP4Runner {
+        fn new(stdout: impl Into<String>) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                stdout: stdout.into(),
+            }
+        }
+
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl P4Runner for RecordingP4Runner {
+        fn run_raw(
+            &self,
+            _scope: &P4Scope,
+            args: &[String],
+            _stdin_data: Option<&str>,
+            _tier: CommandTier,
+        ) -> Result<P4Output> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            Ok(P4Output {
+                exit_code: 0,
+                stdout: self.stdout.clone(),
+                stderr: String::new(),
+            })
+        }
+    }
 
     #[test]
     fn extracts_p4tickets_and_trust_from_p4config() {
@@ -648,5 +713,117 @@ mod p4config_env_tests {
                 ("P4TRUST", "/tmp/p4trust".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn opened_client_and_fstat_paths_pass_field_limit_with_all_required_fields() {
+        let fields: Vec<&str> = FSTAT_OPENED_FIELDS.split(',').collect();
+        for required in [
+            "depotFile",
+            "clientFile",
+            "path",
+            "action",
+            "change",
+            "type",
+            "headType",
+            "rev",
+            "haveRev",
+            "headRev",
+            "ourLock",
+            "otherLock",
+            "otherOpen",
+            "otherAction",
+            "otherChange",
+            "unresolved",
+            "client",
+            "user",
+        ] {
+            assert!(
+                fields.contains(&required),
+                "FSTAT_OPENED_FIELDS missing required field `{required}`"
+            );
+        }
+
+        let runner = RecordingP4Runner::new(
+            "... depotFile //Game/main/Foo.cpp\n... clientFile //ws_combat/Foo.cpp\n... action edit\n... change 101\n... type text\n... haveRev 3\n... headRev 4\n... otherOpen0 maya@ws_other\n... otherAction0 edit\n... otherChange0 102\n\n",
+        );
+        let client = P4Client::new(&runner, P4Scope::default());
+
+        let opened = client.opened_client("ws_combat").unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].other_opens.len(), 1);
+        assert_eq!(opened[0].other_opens[0].change.as_deref(), Some("102"));
+
+        let fstats = client
+            .fstat_paths(&["//Game/main/Foo.cpp".to_string()])
+            .unwrap();
+        assert_eq!(fstats.len(), 1);
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            vec![
+                "-ztag",
+                "fstat",
+                "-Ro",
+                "-Op",
+                "-T",
+                FSTAT_OPENED_FIELDS,
+                "//ws_combat/...",
+            ]
+        );
+        assert_eq!(
+            calls[1],
+            vec![
+                "-ztag",
+                "fstat",
+                "-Op",
+                "-T",
+                FSTAT_OPENED_FIELDS,
+                "//Game/main/Foo.cpp",
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_and_shelved_changes_pass_max_limit_and_client() {
+        let runner = RecordingP4Runner::new("");
+        let client = P4Client::new(&runner, P4Scope::default());
+
+        let _ = client.pending_changes("ws_combat").unwrap();
+        let _ = client.shelved_changes("ws_combat").unwrap();
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            vec![
+                "-ztag",
+                "changes",
+                "-s",
+                "pending",
+                "-c",
+                "ws_combat",
+                "-m",
+                MAX_CHANGES_LIMIT,
+                "-l",
+            ]
+        );
+        assert_eq!(
+            calls[1],
+            vec![
+                "-ztag",
+                "changes",
+                "-s",
+                "shelved",
+                "-c",
+                "ws_combat",
+                "-m",
+                MAX_CHANGES_LIMIT,
+                "-l",
+            ]
+        );
+        assert_eq!(MAX_CHANGES_LIMIT, "200");
     }
 }

@@ -209,8 +209,10 @@ CREATE TABLE IF NOT EXISTS turn_file_changes (
     PRIMARY KEY (turn_id, workspace_id, rel_path)
 );
 
-CREATE INDEX IF NOT EXISTS idx_turn_fc_turn ON turn_file_changes(turn_id);
 CREATE INDEX IF NOT EXISTS idx_turn_fc_ws_cl ON turn_file_changes(workspace_id, cl_number, turn_id DESC);
+-- Note: v4/v5 column-dependent indexes (`idx_agent_turns_ws_cl_time`,
+-- `idx_agent_turns_ws_status_time`, `idx_turn_fc_turn_ws_cl`) are created
+-- post-`ALTER TABLE` in `Store::migrate()` for safe upgrades from pre-v4 databases.
 
 CREATE TABLE IF NOT EXISTS maintenance_meta (
     key TEXT PRIMARY KEY,

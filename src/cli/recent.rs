@@ -76,7 +76,7 @@ pub struct RecentArgs {
     #[arg(long)]
     pub turn_id: Option<i64>,
 
-    /// Filter turns and files to a specific Perforce changelist number (or "default")
+    /// Filter turns and files to a specific Perforce changelist number, "default", or "unopened"
     #[arg(long)]
     pub cl: Option<String>,
 
@@ -347,6 +347,90 @@ pub fn cmd_record_edit(ctx: &AppContext, args: RecordEditArgs) -> Result<i32> {
     Ok(EXIT_OK)
 }
 
+fn format_recent_report_output(report: &crate::recent::RecentReport, json_mode: bool) -> Result<String> {
+    use std::fmt::Write as _;
+
+    if json_mode {
+        return Ok(format!("{}\n", serde_json::to_string(report)?));
+    }
+
+    let mut out = String::new();
+    let cl_header_tag = report
+        .cl_filter
+        .as_deref()
+        .map(|cl| {
+            if cl.eq_ignore_ascii_case("default") || cl.eq_ignore_ascii_case("unopened") {
+                format!(" · cl={cl}")
+            } else {
+                format!(" · CL#{cl}")
+            }
+        })
+        .unwrap_or_default();
+
+    if let Some(ref turn) = report.turn {
+        let live_tag = if turn.is_live { " LIVE" } else { "" };
+        let _ = writeln!(
+            out,
+            "Recent changes · Turn #{} (id={}, {}, terminal={}, agent={}){}{}",
+            turn.logical_turn,
+            turn.id,
+            turn.status,
+            turn.terminal_id,
+            turn.agent_name,
+            live_tag,
+            cl_header_tag
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Recent changes · window={}{}{}",
+            report.effective_window,
+            report
+                .terminal_id
+                .as_deref()
+                .map(|t| format!(" terminal={t}"))
+                .unwrap_or_default(),
+            cl_header_tag
+        );
+    }
+
+    if let Some(ref note) = report.fallback_note {
+        let _ = writeln!(out, "  note: {note}");
+    }
+
+    if report.files.is_empty() {
+        let _ = writeln!(out, "  (no changed files in this window)");
+        return Ok(out);
+    }
+
+    for f in &report.files {
+        let cl_tag = if !f.is_opened {
+            "unopened".to_string()
+        } else if f.cl.is_empty() || f.cl.eq_ignore_ascii_case("default") {
+            "default".to_string()
+        } else {
+            format!("CL#{}", f.cl)
+        };
+        let stat_tag = if f.is_binary {
+            format!("[{}]", f.file_type)
+        } else {
+            format!("+{}/-{}", f.added, f.deleted)
+        };
+        let _ = writeln!(
+            out,
+            "  [{ws}] {action:7} {rel} ({cl}, {stat}, basis={basis})",
+            ws = f.workspace_name,
+            action = f.action,
+            rel = f.rel_path,
+            cl = cl_tag,
+            stat = stat_tag,
+            basis = f.baseline_source,
+        );
+    }
+
+    Ok(out)
+}
+
 pub fn cmd_recent(ctx: &AppContext, args: RecentArgs) -> Result<i32> {
     let ws_filter = match ctx.workspace_override {
         Some(ref key) => Some(
@@ -372,62 +456,8 @@ pub fn cmd_recent(ctx: &AppContext, args: RecentArgs) -> Result<i32> {
         },
     )?;
 
-    if ctx.json {
-        println!("{}", serde_json::to_string(&report)?);
-        return Ok(EXIT_OK);
-    }
-
-    if let Some(ref turn) = report.turn {
-        let live_tag = if turn.is_live { " LIVE" } else { "" };
-        println!(
-            "Recent changes · Turn #{} (id={}, {}, terminal={}, agent={}){}",
-            turn.logical_turn, turn.id, turn.status, turn.terminal_id, turn.agent_name, live_tag
-        );
-    } else {
-        println!(
-            "Recent changes · window={}{}",
-            report.effective_window,
-            report
-                .terminal_id
-                .as_deref()
-                .map(|t| format!(" terminal={t}"))
-                .unwrap_or_default()
-        );
-    }
-
-    if let Some(ref note) = report.fallback_note {
-        println!("  note: {note}");
-    }
-
-    if report.files.is_empty() {
-        println!("  (no changed files in this window)");
-        return Ok(EXIT_OK);
-    }
-
-    for f in &report.files {
-        let cl_tag = if !f.is_opened {
-            "unopened".to_string()
-        } else if f.cl.is_empty() {
-            "default".to_string()
-        } else {
-            format!("CL#{}", f.cl)
-        };
-        let stat_tag = if f.is_binary {
-            format!("[{}]", f.file_type)
-        } else {
-            format!("+{}/-{}", f.added, f.deleted)
-        };
-        println!(
-            "  [{ws}] {action:7} {rel} ({cl}, {stat}, basis={basis})",
-            ws = f.workspace_name,
-            action = f.action,
-            rel = f.rel_path,
-            cl = cl_tag,
-            stat = stat_tag,
-            basis = f.baseline_source,
-        );
-    }
-
+    let rendered = format_recent_report_output(&report, ctx.json)?;
+    print!("{rendered}");
     Ok(EXIT_OK)
 }
 
@@ -620,5 +650,214 @@ mod tests {
             .unwrap(),
             EXIT_OK
         );
+    }
+
+    #[test]
+    fn test_cmd_recent_with_cl_filter_json_and_text() {
+        use crate::p4::models::OpenedFile;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws");
+        fs::create_dir_all(ws_root.join("Source")).unwrap();
+        fs::create_dir_all(ws_root.join("Notes")).unwrap();
+
+        let mut ctx = test_ctx(dir.path(), true);
+        let ws = WorkspaceRecord {
+            id: "ws-cl".into(),
+            name: "worker-cl".into(),
+            root_path: ws_root.to_string_lossy().to_string(),
+            p4client: "client_cl".into(),
+            p4port: "localhost:1666".into(),
+            p4user: "alex".into(),
+            stream_or_depot: "//depot/Game".into(),
+            role: "worker".into(),
+            updated_at: "2026-12-31T00:00:00Z".into(),
+        };
+        ctx.store.upsert_workspace(&ws).unwrap();
+
+        let f100 = ws_root.join("Source/Combat.cpp");
+        let funopen = ws_root.join("Notes/Local.md");
+        fs::write(&f100, "int hp = 1;\n").unwrap();
+        fs::write(&funopen, "note v1\n").unwrap();
+
+        ctx.store
+            .replace_opened_files_for_client(
+                &ws.p4client,
+                &[OpenedFile {
+                    depot_file: "//depot/Game/Source/Combat.cpp".into(),
+                    client_file: Some(format!("//{}/Source/Combat.cpp", ws.p4client)),
+                    local_path: Some(f100.to_string_lossy().to_string()),
+                    rev: Some(1),
+                    action: "edit".into(),
+                    change: "100".into(),
+                    file_type: "text".into(),
+                    user: "alex".into(),
+                    client: ws.p4client.clone(),
+                    have_rev: Some(1),
+                    head_rev: Some(1),
+                    our_lock: false,
+                    other_lock: false,
+                    exclusive: false,
+                    unresolved: false,
+                    other_opens: Vec::new(),
+                }],
+            )
+            .unwrap();
+
+        assert_eq!(
+            cmd_checkpoint(
+                &ctx,
+                CheckpointArgs {
+                    terminal: Some("t-cl".into()),
+                    event: "start".into(),
+                    turn: 1,
+                    state: None,
+                    agent: Some("claude".into()),
+                    cwd: Some(ws_root.clone()),
+                }
+            )
+            .unwrap(),
+            EXIT_OK
+        );
+
+        // Edit both CL 100 opened file and unopened file in the same turn
+        fs::write(&f100, "int hp = 2;\nint bonus = 5;\n").unwrap();
+        assert_eq!(
+            cmd_record_edit(
+                &ctx,
+                RecordEditArgs {
+                    phase: "pre".into(),
+                    path: funopen.clone(),
+                    terminal: Some("t-cl".into()),
+                    agent: Some("claude".into()),
+                    tool: Some("Edit".into()),
+                }
+            )
+            .unwrap(),
+            EXIT_OK
+        );
+        fs::write(&funopen, "note v1\nnote v2\n").unwrap();
+        assert_eq!(
+            cmd_record_edit(
+                &ctx,
+                RecordEditArgs {
+                    phase: "post".into(),
+                    path: funopen.clone(),
+                    terminal: Some("t-cl".into()),
+                    agent: Some("claude".into()),
+                    tool: Some("Edit".into()),
+                }
+            )
+            .unwrap(),
+            EXIT_OK
+        );
+        assert_eq!(
+            cmd_checkpoint(
+                &ctx,
+                CheckpointArgs {
+                    terminal: Some("t-cl".into()),
+                    event: "end".into(),
+                    turn: 1,
+                    state: Some("done".into()),
+                    agent: Some("claude".into()),
+                    cwd: Some(ws_root.clone()),
+                }
+            )
+            .unwrap(),
+            EXIT_OK
+        );
+
+        // Verify underlying filtered reports contain exact expected files
+        let rep_100 = build_recent_report_with_options(
+            &ctx.store,
+            ctx.runner(),
+            Some(&ws),
+            Some("t-cl"),
+            "last-turn",
+            None,
+            ctx.config.settings.recent_retention_hours,
+            RecentReportOptions {
+                include_diffs: false,
+                diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
+                cl_filter: Some("100".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_100.cl_filter.as_deref(), Some("100"));
+        assert_eq!(rep_100.files.len(), 1);
+        assert_eq!(rep_100.files[0].rel_path, "Source/Combat.cpp");
+
+        let rep_unopened = build_recent_report_with_options(
+            &ctx.store,
+            ctx.runner(),
+            Some(&ws),
+            Some("t-cl"),
+            "last-turn",
+            None,
+            ctx.config.settings.recent_retention_hours,
+            RecentReportOptions {
+                include_diffs: false,
+                diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
+                cl_filter: Some("unopened".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_unopened.cl_filter.as_deref(), Some("unopened"));
+        assert_eq!(rep_unopened.files.len(), 1);
+        assert_eq!(rep_unopened.files[0].rel_path, "Notes/Local.md");
+
+        // Verify exact formatted text & JSON outputs emitted by cmd_recent
+        let text_100 = format_recent_report_output(&rep_100, false).unwrap();
+        assert!(text_100.contains("· CL#100"), "text_100={text_100}");
+        assert!(text_100.contains("Source/Combat.cpp (CL#100,"), "text_100={text_100}");
+        assert!(!text_100.contains("Notes/Local.md"), "text_100={text_100}");
+
+        let json_100 = format_recent_report_output(&rep_100, true).unwrap();
+        let parsed_100: serde_json::Value = serde_json::from_str(&json_100).unwrap();
+        assert_eq!(parsed_100["cl_filter"], "100");
+        assert_eq!(parsed_100["files"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed_100["files"][0]["rel_path"], "Source/Combat.cpp");
+
+        let text_unopened = format_recent_report_output(&rep_unopened, false).unwrap();
+        assert!(text_unopened.contains("· cl=unopened"), "text_unopened={text_unopened}");
+        assert!(text_unopened.contains("Notes/Local.md (unopened,"), "text_unopened={text_unopened}");
+        assert!(!text_unopened.contains("Source/Combat.cpp"), "text_unopened={text_unopened}");
+
+        let json_unopened = format_recent_report_output(&rep_unopened, true).unwrap();
+        let parsed_unopened: serde_json::Value = serde_json::from_str(&json_unopened).unwrap();
+        assert_eq!(parsed_unopened["cl_filter"], "unopened");
+        assert_eq!(parsed_unopened["files"][0]["rel_path"], "Notes/Local.md");
+
+        // Verify default CL text formatting prints "(default," rather than "(CL#default,"
+        let mut rep_default = rep_100.clone();
+        rep_default.cl_filter = Some("default".into());
+        rep_default.files[0].cl = "default".into();
+        let text_default = format_recent_report_output(&rep_default, false).unwrap();
+        assert!(text_default.contains("· cl=default"), "text_default={text_default}");
+        assert!(text_default.contains("Source/Combat.cpp (default,"), "text_default={text_default}");
+        assert!(!text_default.contains("CL#default"), "text_default={text_default}");
+
+        // Exercise cmd_recent with cl: Some("100") and cl: Some("unopened") in both JSON and text modes
+        ctx.workspace_override = Some(ws.name.clone());
+        for json_mode in [true, false] {
+            ctx.json = json_mode;
+            for cl in ["100", "unopened"] {
+                assert_eq!(
+                    cmd_recent(
+                        &ctx,
+                        RecentArgs {
+                            terminal: Some("t-cl".into()),
+                            window: "last-turn".into(),
+                            turn_id: None,
+                            cl: Some(cl.into()),
+                            include_diffs: false,
+                            diff_limit: DEFAULT_INLINE_DIFF_LIMIT,
+                        }
+                    )
+                    .unwrap(),
+                    EXIT_OK
+                );
+            }
+        }
     }
 }
