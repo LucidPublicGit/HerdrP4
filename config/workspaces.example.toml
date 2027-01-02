@@ -1,26 +1,59 @@
 # Example multi-workspace configuration for p4-herdr-sidecar (`px`)
-# Copy to ~/.config/p4-herdr/workspaces.toml (or %APPDATA%\p4-herdr\workspaces.toml on Windows)
-# or set PX_CONFIG=/path/to/workspaces.toml.
+#
+# Config resolution precedence:
+#   1. `--config <path>` CLI flag
+#   2. `PX_CONFIG` environment variable
+#   3. `<state_dir>/workspaces.toml`
+#
+# `<state_dir>` resolution precedence:
+#   `PX_HOME` > `%LOCALAPPDATA%\p4-herdr` (Windows) > `$XDG_CONFIG_HOME/p4-herdr`
+#   > `$HOME/.config/p4-herdr` > `.p4-herdr`
+#
+# SQLite DB resolution precedence:
+#   `--db <path>` > `PX_DB` > `settings.db_path` > `<state_dir>/state.db`
+#
+# Per-setting environment variable overrides:
+#   - `PX_REVIEW_CMD`     overrides `settings.review_command`
+#   - `PX_REVIEW_URL`     overrides `settings.review_url_template`
+#   - `PX_DISABLE_RECENT` (`1`, `true`, or `yes`, case-insensitive) forces
+#                         `settings.recent_tracking_enabled = false`
 
 [settings]
-# SQLite database path (defaults to <config_dir>/state.db)
+# SQLite database path (optional; defaults to `<state_dir>/state.db`, overridden by `--db` / `PX_DB`)
 # db_path = "C:\\Users\\dev\\AppData\\Local\\p4-herdr\\state.db"
+
 # Default diff launcher: "auto" | "cli" | "p4v" | "p4merge" | "vscode" | "review" | custom command
 diff_tool = "auto"
-# Optional external review tool command template launched by `px review` (or `PX_REVIEW_CMD`).
+
+# Optional external review tool command template launched by `px review` (overridden by `PX_REVIEW_CMD`).
 # Supported placeholders: {cl} {client} {port} {user} {root} {workspace} {shelved} {diff_file}
 # review_command = "my-review-tool --cl {cl} --cwd {root} --port {port} --client {client} --user {user}"
-# Optional external review URL template for clickable CL links in `px snapshot-html` (or `PX_REVIEW_URL`).
+
+# Optional external review URL template for clickable CL links in `px snapshot-html` (overridden by `PX_REVIEW_URL`).
 # review_url_template = "https://swarm.studio.local/changes/{cl}"
-# Throttled watcher poll interval (seconds). Never poll tightly against Helix Core.
+
+# Throttled watcher poll interval in seconds (default: 15; `px watch` enforces a >= 5s floor)
 poll_interval_secs = 15
-# Cache TTL for read queries (seconds)
+
+# Cache TTL for read queries in seconds (default: 10)
 cache_ttl_secs = 10
-# Optional: enable P4 MCP Server (Helix 2026.1+) metadata bridge
+
+# Optional: enable Helix Core 2026.1+ P4 MCP Server metadata bridge (default: false)
 p4_mcp_enabled = false
 p4_mcp_server_cmd = "p4-mcp-server"
 
-# Paths ignored during `px reconcile-preview` (generated artifacts, build outputs, IDE files)
+# Active-agent recent & last-turn change tracking (`px recent`, `px checkpoint`, `px record-edit`).
+# Set to false here (or export `PX_DISABLE_RECENT=1`) to disable turn/edit tracking completely.
+recent_tracking_enabled = true
+
+# Retention window in hours for pruned turn/file-revision history (default: 168 = 7 days across weekends)
+recent_retention_hours = 168
+
+# Maximum local SQLite blob + diff-cache storage budget in MiB for recent-change tracking (default: 32)
+recent_max_storage_mb = 32
+
+# Paths ignored during `px reconcile-preview` and recent-change snapshot capture
+# (generated build artifacts, IDE state, logs)
 ignore_patterns = [
   "**/Intermediate/**",
   "**/Binaries/**",
@@ -37,6 +70,8 @@ ignore_patterns = [
   "**/.DS_Store",
 ]
 
+# Registered Perforce workspaces (also manageable via `px init` / `px init --from-config`)
+# `role` defaults to "worker" ("worker" | "reviewer" | "integration").
 [[workspaces]]
 id = "ws-agent-combat"
 name = "agent-combat"

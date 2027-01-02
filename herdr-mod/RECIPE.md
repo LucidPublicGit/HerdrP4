@@ -4,68 +4,102 @@ Following the exact zero-fork layout-cloning workflow pioneered by `wkruan/herdr
 
 ## Capabilities (Strictly Read-Only)
 
-- **Multi-Workspace Collapsible Tree (`Workspace -> Pending CL -> File`)**: Queries `px tree --json` across **all** registered Perforce workspaces (`worker` and `reviewer` role badges, `CL #N`, shelved file counts, `+l` lock/overlap/outdated/unresolved badges, and 5-pip `+added / −deleted` diffstat bars).
-- **Active-Agent Recent & Last-Turn Changes (`All CLs | Last Turn | 5m | 15m | 1h`)**: Switch from the full pending-CL tree to recency-scoped change inspection powered by `px recent --json`, `px checkpoint`, and `px file-diff --since-turn/--since-ms`.
-  - **Mode Strip, Multi-Agent Picker & Checkpoint Health**: Shows a live **`Last Turn`** file-count badge (and animated working spinner), latches onto the active Herdr agent terminal, and opens an interactive multi-agent picker (`g`) with **`Auto-latch active terminal`** unpinning and a dismissible amber checkpoint health warning if `px checkpoint` fails. Switching modes or stepping turns preserves selection continuity with automatic first-file selection.
-  - **Turn History Picker & Stepping**: Step across recorded turns with the previous/next turn chevron buttons (`chevron-left` / `chevron-right`, or `,` / `.`), click the turn label (or press `T`) to open the interactive **Turn History Picker**, track your slot via the position indicator (e.g., `2/5`) and **`Historical`** badge, and return immediately via the one-click **`Latest`** button (`0`).
-  - **Diff Basis & Provenance Bar**: Toggle between **`Δ Turn #N`** (or rolling window delta) and **`P4 Have`** / **`Full File`** in both the inline viewer and wide diff pane. A dedicated provenance bar reports honest baseline provenance (**`Turn snapshot`**, **`Prior snapshot`**, **`Pre-edit hook`**, **`New file`**, amber **`P4 have fallback`** warning, plus **`Historical · frozen at turn end`** / **`Live · working`** / **`Blocked`**), paired with guided one-click empty-state basis switching when a basis has no delta.
-  - **P4 Risk Continuity, Sorting & Review Progress**: Recent rows carry full P4 risk badges (**overlaps**, **locks**, **outdated**, **unresolved**), **`CL #N`** / **`default`** / **`unopened`** pills (for hook-tracked files from `shims/hooks/claude-recent-hooks.json` or `pi-extension/p4-herdr.ts`), workspace pills when edits span multiple workspaces, relative timestamps, persisted per-host reviewed checkmarks (`v`) with `reviewed/total` progress, and turn file sorting (**`Alerts/Recent`**, **`CL / Path`**, **`Largest Δ`** via `o`). Files touched in the active turn also display a WCAG 1.4.1 non-color **`T#N`** + clock badge inside the **All CLs** tree, and right-clicking a recent file offers **`Reveal in All CLs`**.
-  - Set `PX_DISABLE_RECENT=1` (or `settings.recent_tracking_enabled = false`) to disable recent/turn tracking without affecting standard CL browsing.
-- **Composable Multi-Facet Filters & Collapsible Alert Strip**: In **All CLs** mode, combine a workspace filter strip with status, changelist-kind, and action facets (**`Alerts`**, **`Overlaps`**, **`Locks`**, **`Outdated`**, **`Unresolved`**, **`Binary`**, **`Work`**, **`Review`**, **`Shelved`**, **`Default`**, **`Edit`**, **`Add`**, **`Delete`**, **`Move/Int`**, plus a pinned **`Reset`** pill and `f` preset cycling). A collapsible consolidated alert strip surfaces active cross-workspace overlaps (click to jump directly to the file diff) and pending `px approvals` policy gates without crowding the tree.
-- **Paired Intra-Line Word Diffs & Syntax Highlighting**: `diff-engine.js` pairs consecutive `-`/`+` edits using bounded LCS to highlight exact changed tokens (while suppressing noisy low-similarity speckling) layered over a lightweight single-pass syntax highlighter (C++/Unreal, Rust, JS/TS, Python, JSON, INI/TOML/YAML, Shell).
-- **Inline Diff Viewer & Wide Diff Pane (`{ view: "diff", space }`)**: Click any file to inspect its virtualized unified diff inline with hunk jump navigation (`Hunk i/N`) and a tall-split toggle, or press `Enter` / click **Expand** to open a full-width right pane following `shared("perforce-sidecar.selection")`. The wide pane adds a persisted **Unified / Split** side-by-side view toggle, dual line-number gutters, cross-file stepping (`j` / `k` and `File i/N`), synced reviewed toggling (`v`), the diff basis & provenance bar, and rich metadata cards for binary/locked/unchanged files.
-- **Synced Colorblind-Safe (CVD) Palette & Lucide SVG Icons**: Toggle the Blue/Amber CVD-safe palette from either the sidecar header or the wide diff toolbar — the setting syncs live across both views via `shared("perforce-sidecar.prefs")` and `localStorage`, paired with crisp Lucide SVG icons throughout.
-- **External Review Tool Launch**: Right-click any changelist row to copy its CL number, description, or `px review` command — and when `settings.review_command` (or `PX_REVIEW_CMD`) is configured, click **Open CL #N in review tool** directly from the context menu.
+### Multi-Workspace Tree & Filters (`All CLs`)
+- **Collapsible Multi-Workspace Tree (`Workspace -> Pending CL -> File`)**: Queries `px tree --json` across every registered workspace with `worker` / `reviewer` role badges, `CL #N`, shelved file counts, `+l` lock / overlap / outdated / unresolved badges, and 5-pip `+added / −deleted` diffstat bars. Files touched in the active turn also display a WCAG 1.4.1 non-color **`T#N`** + clock badge.
+- **Composable Multi-Facet Filters**: Combine a workspace filter strip with status, CL-kind, and action facets (**`Alerts`**, **`Overlaps`**, **`Locks`**, **`Outdated`**, **`Unresolved`**, **`Binary`**, **`Work`**, **`Review`**, **`Shelved`**, **`Default`**, **`Edit`**, **`Add`**, **`Delete`**, **`Move/Int`**, plus a pinned **`Reset`** pill and `f` preset cycling).
+- **Collapsible Alert Strip**: Surfaces active cross-workspace overlaps (click to jump directly to the file diff) and pending `px approvals` policy gates without crowding the tree.
+
+### Active-Agent Recent & Last-Turn Changes (`Last Turn | 5m | 15m | 1h`)
+- **Mode Strip, Agent Picker & Checkpoint Health**: Displays a live **`Last Turn`** file-count badge (with animated working spinner), auto-latches onto the active Herdr agent terminal, and opens an interactive multi-agent picker (`g`) with **`Auto-latch active terminal`** unpinning and a dismissible amber **`Checkpoint err`** warning if `px checkpoint` fails.
+- **Workspace & CL Pre-Filters**: Narrow recent/turn views via the **Recent Scope Strip** (`Auto`, `All WS`, workspace pills, `All CLs`, CL facet pills, **`Reset`**), cycle workspace scope with `W` (**`Auto / All / Active`**), or open the **CL Scope Picker** with `L` (`All CLs`, `default CL`, `CL #N`, `Unopened (local)`, **`Reset workspace & CL scope`**).
+- **CL-Grouped Turn Lists & Turn History Picker (`T`)**: Groups multi-CL turns under clickable `(workspace, CL)` headers with file counts and `+added / −deleted` chips (keyboard stepping skips headers). Step turns with `,` / `.` (or `<` / `>`), open the **Turn History Picker** (`T`) with deltas and timestamps, and jump back with **`Latest`** (`0`).
+- **Risk Continuity, Sorting & Review Progress**: Preserves P4 risk badges, `CL #N` / `default` / `unopened` pills (including hook-tracked files from `shims/hooks/claude-recent-hooks.json` and `pi-extension/p4-herdr.ts`), turn sorting (`o`: **`Alerts/Recent`** → **`CL / Path`** → **`Largest Δ`**), and persisted per-host reviewed checkmarks (`v`) with `reviewed/total` progress.
+- **Clean Escape Hatch**: Set `PX_DISABLE_RECENT=1` (or `settings.recent_tracking_enabled = false`) to disable recent/turn tracking without affecting standard **All CLs** browsing.
+
+### Diff Inspection, Provenance & Accessibility
+- **Diff Basis & Provenance Bar (`d`)**: Toggle between **`Δ Turn #N`** (or rolling window delta) and **`P4 Have`** / **`Full File`**. The provenance bar reports exact baseline origin (**`Turn snapshot`**, **`Prior snapshot`**, **`Pre-edit hook`**, **`New file`**, or amber **`P4 have fallback`**) plus turn state (**`Historical · frozen at turn end`** / **`Live · working`** / **`Blocked`**), with one-click basis switching on empty deltas.
+- **Paired Word Diffs & Syntax Highlighting**: `diff-engine.js` pairs consecutive `-`/`+` edits via bounded LCS (suppressing noisy speckling) over a single-pass syntax highlighter (C++/Unreal, Rust, JS/TS, Python, JSON, INI/TOML/YAML, Shell).
+- **Inline Viewer & Wide Diff Pane (`Enter`)**: Inspect virtualized unified diffs inline (`Hunk i/N`, tall-split toggle), or open the full-width **`Unified | Split`** pane (`u` / `s`) with dual line gutters, cross-file stepping (`j` / `k`), synced reviewed toggling (`v`), and rich metadata cards for binary/locked/unchanged files.
+- **Synced CVD-Safe Palette & Assets**: Toggle the Blue/Amber CVD-safe palette (`c`) synced live across both views (`shared("perforce-sidecar.prefs")` + `localStorage`), backed by **6 JS modules** (`main.js`, `panel.js`, `diff.js`, `px.js`, `recent.js`, `diff-engine.js`), `mod.json`, and **22 Lucide SVG icons**.
+
+### Context Menus & External Review Launch
+- **From `All CLs`**: Right-click a workspace for **`Inspect turns for workspace <name>`** (plus client/root copy), a changelist for **`Inspect turns for CL #<N>`** / **`Inspect turns for default CL`**, copy CL/description/`px review` command, and **`Open CL #<N> in review tool`** / **`Open default CL in review tool`** (when `settings.review_command` or `PX_REVIEW_CMD` is configured), or a file row for **`Open wide diff pane`**, **`Copy depot path`**, **`Copy local path`**, and **`Copy client (<p4client>)`**.
+- **From `Recent` / `Last Turn`**: Right-click a file for **`Open wide diff pane`**, **`Reveal in All CLs`**, **`Mark as reviewed` / `Unmark reviewed`** (`v`), and depot/relative/local path or client copy actions.
 
 ## Keyboard Shortcuts
 
 ### Sidecar Panel (`panel.js`)
 
+#### Navigation
+
 | Key | Action |
 | --- | --- |
-| `↑` / `↓` or `k` / `j` | Move across visible files and load their inline diff |
-| `Home` / `End` | Jump to the first or last visible file |
+| `↓` / `↑` or `j` / `k` | Next / previous file (loads inline diff) |
+| `Home` / `End` | Jump to the first / last visible file |
 | `←` / `→` or `h` / `l` | Fold / unfold the active changelist or workspace |
-| `[` / `]` or `p` / `n` | Jump to previous / next diff hunk |
+| `Enter` | Open or focus the wide diff pane |
+| `Esc` | Four-stage escape: `Close diff` → `Clear scope` → `All CLs` → `Clear filters` |
+
+#### Recent & Turn History
+
+| Key | Action |
+| --- | --- |
 | `t` | Toggle between **Last Turn** and **All CLs** mode |
 | `T` | Open the **Turn History Picker** |
+| `L` | Open the **CL Scope Picker** (in recent modes) |
+| `W` | Cycle workspace scope (**`Auto` / `All` / `Active`**) in recent modes |
 | `g` | Open the **Agent Picker** |
+| `,` / `.` | Step to older / newer agent turn |
+| `0` | Jump to the latest turn |
 | `d` | Toggle diff basis between **`Δ Turn #N`** (turn/window delta) and **`P4 Have`** / **`Full File`** |
-| `,` / `.` | Step to older / newer turn (previous/next chevron buttons) in **Last Turn** mode |
-| `0` | Jump back to the latest turn in **Last Turn** mode |
 | `o` | Cycle recent file sort order (`Alerts/Recent` → `CL / Path` → `Largest Δ`) |
-| `v` | Mark / unmark the selected file as reviewed (persisted per host) |
+| `v` | Mark / unmark the selected file as reviewed (persisted per host, in recent modes) |
+
+#### Diff, Alerts & Display
+
+| Key | Action |
+| --- | --- |
+| `[` / `]` or `p` / `n` | Jump to previous / next diff hunk |
 | `a` / `A` | Jump to next / previous alert file (overlap, lock, outdated, or unresolved) |
 | `f` | Cycle filter presets (`All` → `Alerts` → `Overlaps` → `Work` → `Review` → `Shelved`, or reset custom filters to `All`) |
 | `c` | Toggle colorblind-safe (CVD Blue/Amber) diff palette |
-| `Enter` | Open or focus the wide diff pane |
-| `Esc` | Three-stage escape: close the inline diff viewer first; press again to exit recent mode back to **All CLs**; press again to clear active filters |
 | `r` | Manually refresh all registered workspaces |
-| `?` | Open the keyboard shortcuts overlay |
+| `?` | Show the keyboard shortcuts overlay |
 
 ### Wide Diff Pane (`diff.js`)
+
+#### Navigation
 
 | Key | Action |
 | --- | --- |
 | `[` / `]` or `p` / `n` | Jump to previous / next diff hunk |
 | `j` / `k` | Step to next / previous file in the active sidecar list |
+
+#### Diff & Review
+
+| Key | Action |
+| --- | --- |
 | `d` | Toggle diff basis between **`Δ Turn #N`** (turn/window delta) and **`P4 Have`** / **`Full File`** |
-| `u` | Switch to Unified diff view |
-| `s` | Switch to Side-by-side Split diff view |
-| `v` | Mark / unmark the active file as reviewed |
+| `u` / `s` | Switch to Unified (`u`) or Side-by-side Split (`s`) diff view |
+| `v` | Mark / unmark the active file as reviewed (in recent modes) |
+
+#### Display & Refresh
+
+| Key | Action |
+| --- | --- |
 | `c` | Toggle colorblind-safe (CVD Blue/Amber) diff palette |
 | `r` | Refresh the active file diff |
-| `?` | Open the keyboard shortcuts overlay |
+| `?` | Show the keyboard shortcuts overlay |
 
 ## Install / Hot-Reload
 
-**Fastest (One-Command Installer)** — builds `px`, installs it onto `PATH`, copies all JS modules + `mod.json` + all 22 `*.svg` icons cleanly into Herdr's mods folder (no symlinks), and runs `herdr-app check`:
+**Fastest (One-Command Installer)** — builds `px`, installs it (`%LOCALAPPDATA%\px\bin` + User `PATH` on Windows; `~/.local/bin/px` on macOS/Linux—add `~/.local/bin` to your shell `PATH` if prompted), copies all 6 JS modules + `mod.json` + all 22 `*.svg` icons cleanly into Herdr's mods folder (no symlinks), and runs `herdr-app check`:
 - **Windows (PowerShell)**: `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_herdr_mod.ps1`
 - **macOS / Linux**: `./scripts/install_herdr_mod.sh`
 
 **Manual Steps (or first-time Herdr layout wiring)**:
 
-1. Copy the entire `herdr-mod/mods/perforce-sidecar` directory — including `main.js`, `panel.js`, `diff.js`, `px.js`, `recent.js`, `diff-engine.js`, `mod.json`, and all 22 `*.svg` icons — into:
+1. Copy the entire `herdr-mod/mods/perforce-sidecar` directory — including all 6 JS modules (`main.js`, `panel.js`, `diff.js`, `px.js`, `recent.js`, `diff-engine.js`), `mod.json`, and all 22 `*.svg` icons — into:
    - macOS/Linux: `~/.config/herdr-app/mods/perforce-sidecar`
    - Windows: `%USERPROFILE%\.config\herdr-app\mods\perforce-sidecar`
    > Note: Herdr's hot reload does not follow symlinks or Windows junctions; copy the directory directly. Ensure the rebuilt `px` binary (with `px tree`, `px file-diff`, `px recent`, and `px checkpoint`) is on `PATH`.
@@ -99,3 +133,11 @@ cargo test
 Both mods coexist cleanly:
 - **`wkruan/herdr-app-perforce`** renders the deep P4V-style pending changelist file list and wide diff pane for the focused space's single client.
 - **`perforce-sidecar` (`px`)** surfaces **multi-workspace** change & diff inspection across every registered P4 client simultaneously, along with claimed CL bindings per Herdr terminal (`HC_TERMINAL_ID`), cross-workspace `+l` lock/overlap alerts, and human-in-the-loop policy approval queues.
+
+## Related Docs
+
+- [README](../README.md) — project overview, architecture, and quickstart
+- [Getting Started](../docs/getting-started.md) — installation, workspace registration, and Herdr/agent hook setup
+- [Workflows](../docs/workflows.md) — multi-agent CL claims, turn review, lock/overlap safety, and review handoff
+- [CLI Reference](../docs/cli-reference.md) — complete `px` subcommand, flag, and JSON output reference
+- [Troubleshooting](../docs/troubleshooting.md) — diagnosing `p4`, `px`, checkpoint/hook, and Herdr mod issues

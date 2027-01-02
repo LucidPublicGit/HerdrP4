@@ -1,13 +1,43 @@
 # `px` (`p4-herdr-sidecar`) — Zero-Fork Perforce Sidecar Addon for Herdr
 
-An isolated, Windows-first (cross-platform Rust single-binary) Perforce sidecar addon that integrates with **Herdr** *without forking Herdr*.
+A zero-fork, Windows-first (cross-platform single-binary Rust) Perforce sidecar for parallel coding agents (Claude Code, Codex, Pi, OpenCode) operating across multiple Helix Core workspaces inside **Herdr** panes.
 
-Designed for parallel coding agents (Claude Code, Codex, Pi, OpenCode) operating across multiple synchronized Perforce client workspaces inside Herdr panes.
+Coordinate numbered changelists, `+l` binary locks, cross-workspace overlaps, turn-scoped diffs, and human-gated approvals without modifying Herdr's core binaries.
+
+```mermaid
+flowchart LR
+    Panes["Herdr Agent Panes (Claude / Codex / Pi)"]
+    Hooks["PATH Shims / Hooks / Pi Extension"]
+    CLI["px CLI & px watch (Single Rust Binary)"]
+    DB["Embedded SQLite (state.db)"]
+    P4["Helix Core (p4 / p4d)"]
+    GPUI["Herdr GPUI Sidecar Mod (Read-Only)"]
+    HTML["HTML Companion Workbench (Read-Only)"]
+
+    Panes --> Hooks
+    Hooks -- "guard / record-edit / check-locks" --> CLI
+    Panes -- "hc events & env" --> CLI
+    CLI <--> DB
+    CLI -- "pinned -p/-u/-c" --> P4
+    GPUI -- "px tree / file-diff / recent" --> CLI
+    HTML <-- "px snapshot-html" --> CLI
+```
+
+## Which Surface Should I Use?
+
+| Surface | Best For | Perforce Mode | Start Here |
+| --- | --- | --- | --- |
+| **Herdr GPUI Sidecar (`herdr-mod`)** | Live multi-workspace tree, `All CLs \| Last Turn \| 5m \| 15m \| 1h` diffs, wide `Unified \| Split` diff pane | Strictly read-only | [herdr-mod/RECIPE.md](herdr-mod/RECIPE.md) |
+| **HTML Companion Workbench (`px snapshot-html`)** | Browser review outside Herdr, shareable snapshots, filter qualifiers, guardrails drawer | Strictly read-only | [docs/getting-started.md](docs/getting-started.md) |
+| **`px` CLI** | Workspace/CL scoping, `+l` lock checks, dry-run reconcile, turn diffs, shelve handoff, approvals | Guarded read + scoped write (never autonomous `submit`) | [docs/cli-reference.md](docs/cli-reference.md) |
+| **Pi Extension (`pi-extension/`)** | Automatic `p4 edit`/`p4 add` into active CL, `+l` lock blocking, pre/post turn edit snapshots | Scoped checkout + lock guard | [pi-extension/README.md](pi-extension/README.md) |
+| **Claude Code Hooks & PATH Shims (`shims/`)** | Gate raw `p4` calls through `px guard` and capture fail-open pre/post turn edits | Policy gatekeeper + fail-open hooks | [shims/README.md](shims/README.md) |
 
 ## Quick Start
 
 ### 1. Try the Live Demo in One Command (No Real Helix Server Needed)
-Spins up a local Helix Core 2026.2 server with 4 workspaces, real pending CLs, cross-workspace overlaps, a `+l` binary lock, policy gates, updates the Herdr GPUI sidecar mod, and opens the interactive HTML Companion Workbench in your browser:
+
+Requires `p4` and `p4d` in `.tools/perforce/` (or `PX_P4_BIN` / `PX_P4D_BIN`). Spins up a local Helix Core server with 4 workspaces, pending CLs, cross-workspace overlaps, a `+l` lock, multi-turn history, and policy gates, syncs the Herdr mod, and opens the HTML Workbench (see [demo/README.md](demo/README.md)):
 
 **Windows (PowerShell)**
 ```powershell
@@ -21,57 +51,55 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\open_demo.ps1
 ```
 *(Already running? Pass `--refresh-only`. Clean up with `./demo/cleanup_demo.sh`.)*
 
-### 2. Use HerdrP4 on Your Real Perforce Workspaces (3 Steps)
+### 2. Use on Real Perforce Workspaces (3 Steps)
 
-1. **Install `px` + the Herdr App GPUI Sidecar Mod** (builds `px`, adds it to `PATH`, and copies all mod JS + SVG assets into Herdr's mods folder):
+1. **Install `px` + the Herdr App GPUI Sidecar Mod** (builds `px`, installs it to `%LOCALAPPDATA%\px\bin` + User `PATH` on Windows or `~/.local/bin/px` on macOS/Linux, and copies mod JS + SVG assets into Herdr's mods folder):
    - Windows: `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_herdr_mod.ps1`
    - macOS/Linux: `./scripts/install_herdr_mod.sh`
-   - First-time Herdr App users: wire the `perforce-sidecar` tab once using [herdr-mod/RECIPE.md](herdr-mod/RECIPE.md) (subsequent updates hot-reload automatically).
-
+   - Wire the `perforce-sidecar` tab once using [herdr-mod/RECIPE.md](herdr-mod/RECIPE.md) (subsequent updates hot-reload automatically).
 2. **Register each Perforce client root once** (inside each client folder):
    ```sh
    px init --name agent-combat --role worker
    px init --name review-lead --role reviewer   # optional clean reviewer workspace
    px env --verify-server                       # sanity-check .p4config & Helix connectivity
    ```
-
-3. **Day-to-day workflow (inside Herdr or any terminal)**:
-   - Open **P4 Sidecar** in Herdr's right sidebar to browse `Workspace -> Pending CL -> File` or switch between **`All CLs | Last Turn | 5m | 15m | 1h`** (`t` toggles Last Turn, `,`/`.` steps turns, `d` toggles **`Δ Turn #N`** vs **`P4 Have`** diff basis). In Recent / Last Turn mode, pre-filter by workspace or changelist (`W` toggles workspace scope, `L` opens the CL Scope Picker), inspect CL-grouped turn file lists, jump across turns via the Turn History Picker (`T`) with `+added/-deleted` deltas, or right-click any changelist in `All CLs` -> **"Inspect turns for CL #…"** to drill into that CL's turn history. View paired word-level / syntax-highlighted diffs inline, or press **`Enter`** for the wide **`Unified | Split`** diff pane (`c` toggles CVD-safe Blue/Amber palette, `[`/`]` jumps hunks, `f` cycles filter presets).
-   - Or open the standalone Master-Detail HTML Workbench anytime:
-     ```sh
-     px snapshot-html --refresh -o dashboard.html
-     ```
-   - Inspect active-agent recent & last-turn changes from the CLI (automatic via `px watch` streaming `hc events`, optional Claude Code hooks in `shims/hooks/claude-recent-hooks.json`, and Pi extension `pi-extension/p4-herdr.ts`):
-     ```sh
-     px recent --window last-turn                                    # files changed in the latest agent turn
-     px recent --workspace agent-combat --cl 101 --window last-turn --include-diffs  # CL-scoped turn + inline diffs (--cl <CL|default|unopened>)
-     px tree --workspace agent-combat                                # workspace-scoped pending CL & file tree
-     px file-diff --rel-path Source/Player.cpp --since-turn 42       # isolated unified diff for Turn #42
-     px checkpoint --event start --turn 1 && px checkpoint --event end --turn 1
-     px record-edit --phase pre --path Source/NewHelper.cpp          # fail-open pre/post edit snapshot hook
-     # Escape hatch: set PX_DISABLE_RECENT=1 (or settings.recent_tracking_enabled = false in workspaces.toml)
-     ```
-   - Core CLI guardrails for coding agents:
-     ```sh
-     px claim-cl --task feat-dash --description "Add dash ability"   # idempotent numbered CL
-     px check-locks //depot/Game/Source/Weapons/Weapon.cpp           # exit 3 on +l / overlap
-     px shelve-handoff --cl 101 --reviewer ws-review-lead --execute  # non-destructive review handoff
-     px approvals && px approve <id>                                 # human-in-the-loop submit/sync gate
-     ```
+3. **Run day-to-day guardrails & review** (full playbooks in [docs/workflows.md](docs/workflows.md) and GPUI shortcuts in [herdr-mod/RECIPE.md](herdr-mod/RECIPE.md)):
+   ```sh
+   px claim-cl --task feat-dash --description "Add dash ability"    # idempotent numbered CL
+   px check-locks //depot/Game/Source/Weapons/Weapon.cpp            # exit 3 on +l / overlap
+   px recent --window last-turn                                     # isolated latest-turn edits
+   px shelve-handoff --cl 101 --reviewer ws-review-lead --execute   # non-destructive handoff
+   px approvals && px approve <id>                                  # human-in-the-loop gate
+   px snapshot-html --refresh -o dashboard.html                     # standalone HTML Workbench
+   ```
 
 ## Key Capabilities
-- **Zero-Fork Herdr Integration:** Reads Herdr runtime environment (`HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, `HC_SESSION`), optionally probes `hc ls --json`, and ships a companion read-only GPUI Herdr mod (`herdr-mod/mods/perforce-sidecar/`) extending the layout-clone pattern from [`wkruan/herdr-app-perforce`](https://github.com/wkruan/herdr-app-perforce), with workspace/CL pre-filtering (`W`/`L`), CL-grouped turn diffs, Turn History Picker (`T`) with `+added/-deleted` deltas, and right-click **"Inspect turns for CL #…"** drill-down from `All CLs`.
-- **Workspace & Env Guard (`px init`, `px env`):** Registers workspaces in embedded SQLite, verifies `cwd` against `clientRoot` (Windows case-insensitive & POSIX-aware), flags `.p4config` / `P4CLIENT` drift fast (exit `2`), and probes Helix Core 2026.1+ P4 MCP Server compatibility.
-- **Idempotent Changelist Scoping (`px claim-cl`, `px status`, `px revert-unchanged`):** Creates or reuses a dedicated numbered pending CL per `(workspace, task_key)` instead of leaving edits in `default`.
-- **Cross-Workspace Lock & Overlap Guardrails (`px check-locks`, `px reconcile-preview`):** Cross-references `p4 opened -a`, `p4 fstat -Op`, `+l` exclusive locks, shelved CLs, and registered local workspaces (exit `3` on collision). Previews `p4 reconcile -n` without depot mutation while filtering generated build outputs (`Intermediate/`, `Binaries/`, `Saved/`, `target/`, `*.pdb`, etc.).
-- **Diff, External Review Hook & Non-Destructive Shelve Handoff (`px diff`, `px review`, `px shelve-handoff`):** Emits `p4 describe -du` / `p4 diff -du`, launches P4V / P4Merge / VS Code, or invokes any user-configured external review command template (`settings.review_command` / `PX_REVIEW_CMD` with `{cl}`, `{client}`, `{port}`, `{user}`, `{root}`, `{workspace}`, `{shelved}`, `{diff_file}` placeholders — no shell interpolation). Shelves worker CLs without mutating active edits and prints or executes unshelve handoffs into a designated reviewer workspace.
-- **Policy Guard & Human-in-the-Loop Approvals (`px guard`, `px approvals`, `px approve`, `px deny`):** Inspired by [`agent-sidecar`](https://github.com/agent-sidecar/agent-sidecar) and [`perforce/p4mcp-server`](https://github.com/perforce/p4mcp-server). Blocks autonomous `p4 submit`, unguarded `p4 sync`, bulk `p4 reconcile`, and destructive admin ops (exit `4`) with a one-shot approval queue and SHA-256 hash-chained SQLite audit trail. Includes Windows PowerShell/CMD & POSIX `PATH` shims (`shims/`) and Claude Code `PreToolUse` hook templates.
-- **Active-Agent Recent & Last-Turn Changes (`px recent`, `px checkpoint`, `px record-edit`, `px file-diff --since-turn`):** Tracks per-turn file baselines in local SQLite (`content_blobs`, `file_revisions`, `agent_turns`) and materializes completed turns into `turn_file_changes` (with covering indexes for O(1) past-turn and `--cl <CL|default|unopened>` queries plus inline `--include-diffs`) to isolate edits from a single agent turn — even inside long-lived multi-turn CLs or across blocked permission-prompt resumes. Powered automatically by `px watch` streaming Herdr `hc events` (`working` / `blocked` / `done` turn boundaries), optional fail-open Claude Code hooks (`shims/hooks/claude-recent-hooks.json`), and the Pi extension (`pi-extension/p4-herdr.ts`, which records pre/post edit snapshots including unopened files). Bounded automatic maintenance keeps local history lightweight by default (`settings.recent_retention_hours = 168` [7 days across weekends], bounded blob & diff-cache pruning under `settings.recent_max_storage_mb = 32` MiB, throttled every 15 minutes). Disable anytime with `PX_DISABLE_RECENT=1` or `settings.recent_tracking_enabled = false`.
-- **Throttled Watcher & Companion Surfaces (`px watch`, `px tree`, `px prompt`, `px snapshot-html`):** Low-frequency (`>= 5s`) workspace-scoped polling (including `px tree --workspace <id>`), compact prompt emitter, and live self-contained HTML status/diff dashboard.
+
+- **Zero-Fork Herdr Integration:** Reads `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, and `HC_SESSION`, probes `hc ls --json` / `hc events`, and pairs cleanly alongside `wkruan/herdr-app-perforce` via a strictly read-only GPUI mod ([herdr-mod/RECIPE.md](herdr-mod/RECIPE.md)).
+- **Workspace & Changelist Scoping:** Verifies `cwd` against `clientRoot` (Windows case-insensitive & POSIX-aware), flags `.p4config`/`P4CLIENT` drift fast (exit `2`), and binds idempotent numbered CLs per `(workspace, task_key)` ([docs/cli-reference.md](docs/cli-reference.md)).
+- **Lock, Overlap & Reconcile Guardrails:** Cross-references `p4 opened -a`, `p4 fstat -Op`, `+l` exclusive locks, shelved CLs, and local workspaces (exit `3` on collision), and previews `p4 reconcile -n` while filtering build artifacts (`Intermediate/`, `Binaries/`, `Saved/`, `target/`, `*.pdb`) ([docs/workflows.md](docs/workflows.md)).
+- **Active-Agent Turn Tracking:** Isolates single-turn edits inside long-lived multi-turn CLs via SQLite baselines (`px recent`, `px checkpoint`, `px record-edit`, `px file-diff --since-turn`) with bounded local retention (`PX_DISABLE_RECENT=1` to disable) ([docs/architecture.md](docs/architecture.md)).
+- **Non-Destructive Handoff & Policy Approvals:** Shelves CLs without mutating worker edits, launches user-configured external review tools without shell interpolation (`settings.review_command` / `PX_REVIEW_CMD`), and gates `submit`, unguarded `sync`, bulk `reconcile`, and admin ops (exit `4`) behind a one-shot approval queue and hash-chained SQLite audit log ([docs/architecture.md](docs/architecture.md)).
+
+## Documentation
+
+| Category | Guide | What You'll Find |
+| --- | --- | --- |
+| **Tutorial** | [docs/getting-started.md](docs/getting-started.md) | 5-minute guided walkthrough for the local demo and real Helix Core workspaces |
+| **How-To** | [docs/workflows.md](docs/workflows.md) | Playbooks for multi-agent CL scoping, turn review, shelve handoff, and approval triage |
+| **Runbook** | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptom-to-fix diagnostics for exit codes `2`/`3`/`4`, mod loading, turn tracking, and demo issues |
+| **Reference** | [docs/cli-reference.md](docs/cli-reference.md) | Complete reference for all 22 `px` subcommands, flags, env vars, and TOML config keys |
+| **Explanation** | [docs/architecture.md](docs/architecture.md) | System topology, SQLite schema, turn-tracking model, policy engine, and safety boundaries |
+| **Herdr Mod** | [herdr-mod/RECIPE.md](herdr-mod/RECIPE.md) | One-time zero-fork layout clone, hot-reload copy rules, and full GPUI keyboard shortcuts |
+| **Enforcement** | [shims/README.md](shims/README.md) | Windows/POSIX `p4` PATH shims and Claude Code `PreToolUse` / `PostToolUse` / `Stop` hooks |
+| **Pi Agent** | [pi-extension/README.md](pi-extension/README.md) | Pi auto-checkout, `+l` lock guard, and pre/post turn edit recording (`p4-herdr.ts`) |
+| **Local Demo** | [demo/README.md](demo/README.md) | Self-contained local Helix Core `p4d` sandbox setup, flags, and seeded scenario inventory |
+| **Agents & Repo** | [skills/p4-herdr/SKILL.md](skills/p4-herdr/SKILL.md) · [AGENTS.md](AGENTS.md) | Agent operational workflow skill and repository contributor invariants |
 
 ## Exit Codes
+
 | Code | Meaning |
-|---:|---|
+| ---: | --- |
 | `0` | Clean / success |
 | `1` | Operational / P4 / I/O error |
 | `2` | Env drift, client root mismatch, or hard policy block |
@@ -79,43 +107,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\open_demo.ps1
 | `4` | Human approval required / pending (`px approvals` -> `px approve <id>`) |
 
 ## Build & Test (Offline — No Live Helix Server Required)
+
 ```sh
 cargo build --release
 cargo test
+for f in herdr-mod/mods/perforce-sidecar/*.js; do node --check "$f"; done
+node --test tests/sidecar_js_tests.mjs
 ```
+
 On Windows, `cargo build --release` produces a single self-contained `target\release\px.exe` with SQLite statically bundled (`rusqlite` `bundled` feature).
 
-## Live Local Perforce Demo
-Requires `p4` and `p4d` in `.tools/perforce/` (or `PX_P4_BIN` / `PX_P4D_BIN`):
-
-### Windows (PowerShell)
-```powershell
-# One-command build + mod sync + live demo + open HTML workbench:
-powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\open_demo.ps1
-
-# Fast-refresh an already-running demo:
-powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\open_demo.ps1 -RefreshOnly
-
-# Clean up when finished:
-powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\cleanup_demo.ps1
-```
-
-### macOS / Linux (Bash)
-```sh
-# One-command build + mod sync + live demo + open HTML workbench:
-./demo/open_demo.sh
-
-# Clean up when finished:
-./demo/cleanup_demo.sh
-```
-
 ## Repo Layout
+
 ```text
+├── AGENTS.md         # Repository invariants & offline verification guide for agents
 ├── Cargo.toml
-├── config/
-│   ├── workspaces.example.toml
-│   ├── policy.example.toml
-│   └── p4mcp-gateway.example.json
+├── config/           # Example workspaces.toml, policy.toml, and p4mcp-gateway.json
+├── docs/             # Diátaxis documentation suite (getting-started, workflows, troubleshooting, cli-reference, architecture)
 ├── migrations/001_init.sql
 ├── src/
 │   ├── cli/          # px subcommands & exit codes
@@ -126,10 +134,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\demo\cleanup_demo.ps1
 │   └── ui/           # prompt emitter, P4V/IDE diff launcher, Master-Detail HTML workbench
 ├── herdr-mod/        # Zero-fork Herdr App GPUI mod + RECIPE.md
 ├── scripts/          # One-command px + Herdr mod installers (.ps1 / .sh)
-├── shims/            # Windows (.ps1/.cmd) & POSIX PATH shims + PreToolUse hook templates
+├── shims/            # Windows (.ps1/.cmd) & POSIX PATH shims + Claude Code hook templates
 ├── skills/           # Agent skill (`skills/p4-herdr/SKILL.md`)
 ├── pi-extension/     # Pi auto-checkout & lock-guard extension (`p4-herdr.ts`)
-├── demo/             # One-command local Helix Core 2026.2 multi-workspace demo scripts
+├── demo/             # One-command local Helix Core multi-workspace demo scripts
 └── tests/            # Offline Rust & Node JS unit/integration test suites + fixtures
 ```
 
@@ -149,4 +157,3 @@ This project builds on patterns, conventions, and ecosystem tooling from the fol
 ## License
 
 Licensed under the [MIT License](LICENSE).
-
